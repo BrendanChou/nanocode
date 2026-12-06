@@ -37,10 +37,15 @@ pub const GATE_DELTA_FAMILY: &str = "gatelog_delta";
 
 pub const GATE_DELTA_VERSION: u8 = 1;
 
-const GATE_DELTA_RELEASES: [(u8, Option<&str>); 1] = [(GATE_DELTA_VERSION, Some("build-79b2d1e"))];
+pub const GATE_DELTA_WINDOW_VERSION: u8 = 2;
+
+const GATE_DELTA_RELEASES: [(u8, Option<&str>); 2] = [
+    (GATE_DELTA_VERSION, Some("build-79b2d1e")),
+    (GATE_DELTA_WINDOW_VERSION, None),
+];
 
 /// Whether sole SQLite stores write delta rows by default: not until a release reads them.
-pub const DEFAULT_GATE_DELTA: Option<u8> = Some(GATE_DELTA_VERSION);
+pub const DEFAULT_GATE_DELTA: Option<u8> = Some(GATE_DELTA_WINDOW_VERSION);
 
 #[must_use]
 pub fn gate_delta_releases() -> Vec<(u8, Option<&'static str>)> {

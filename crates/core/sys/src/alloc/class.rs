@@ -6,7 +6,7 @@ const LINEAR_CLASSES: usize = LINEAR_BYTES_MAX / BLOCK_ALIGN_BYTES;
 const LINEAR_SHIFT: usize = LINEAR_BYTES_MAX.trailing_zeros() as usize;
 const CLASSES_PER_DOUBLING_SHIFT: usize = 2;
 const CLASSES_PER_DOUBLING: usize = 1 << CLASSES_PER_DOUBLING_SHIFT;
-pub const SMALL_BYTES_MAX: usize = 256 << 10;
+pub const SMALL_BYTES_MAX: usize = 16 << 10;
 pub const CLASSES: usize = class_of(SMALL_BYTES_MAX) + 1;
 const PAGE_BLOCKS_MIN: usize = 8;
 const DIRECT_BYTES_MAX: usize = 1024;
@@ -98,8 +98,13 @@ pub const fn small_bytes(size: usize, align: usize) -> Option<usize> {
         };
     }
     let wide = if size > align { size } else { align };
-    if wide > SLICE_BYTES {
+    if wide > SMALL_BYTES_MAX {
         return None;
     }
-    Some(wide.next_power_of_two())
+    let rounded = wide.next_power_of_two();
+    if rounded <= SMALL_BYTES_MAX {
+        Some(rounded)
+    } else {
+        None
+    }
 }

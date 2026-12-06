@@ -429,6 +429,8 @@ pub(super) fn restore(
                     wire: entry.wire.then(|| {
                         Arc::clone(wire.as_ref().expect("a wire block has its request body"))
                     }),
+                    wire_check: None,
+                    frame_len: None,
                 },
                 dictionary,
                 (Arc::clone(&index), named.into_boxed_slice()),

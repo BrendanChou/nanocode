@@ -36,6 +36,7 @@ gatelog_log 1 read build-8afb98b
 gatelog_shard 2 read build-8afb98b
 gatelog_snapshot 8 read build-1d16897 deployed 2026-12-06
 gatelog_delta 1 read build-79b2d1e deployed 2026-12-06
+gatelog_delta 2 unreleased
 gatelog_codex_turn 1 read build-79b2d1e deployed 2026-12-06
 gatelog_cells 1 read build-5716e5d
 gatelog_cells 2 read build-37c503f
@@ -57,7 +58,7 @@ default durability_state 11
 default claude_state 3
 default claude_fold_cold 3
 default gatelog_snapshot 8
-default gatelog_delta 1
+default gatelog_delta 2
 default gatelog_codex_turn 1
 default session_checkpoint nanocode-session-checkpoint/1
 default antigravity_state antigravity.v2

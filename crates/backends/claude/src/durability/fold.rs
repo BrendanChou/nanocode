@@ -289,6 +289,8 @@ struct KeptBody {
     bash: bool,
     clearable: Box<[u64]>,
     wire: Option<Arc<wire_text::WireText>>,
+    wire_check: Option<u64>,
+    frame_len: Option<usize>,
 }
 
 fn clearable_bits(results: &[Results]) -> Box<[u64]> {
@@ -302,7 +304,7 @@ fn clearable_bits(results: &[Results]) -> Box<[u64]> {
     bits.into_boxed_slice()
 }
 
-struct ColdIndexes {
+pub(crate) struct ColdIndexes {
     indexes: Box<[u8]>,
     index_ends: Box<[u32]>,
 }
@@ -552,6 +554,11 @@ impl ColdBlock {
                 .and_then(wire_check)
                 .expect("a wire cold block body holds its messages' check");
         }
+        if let Some(kept) = &self.body
+            && let Some(check) = kept.wire_check
+        {
+            return check;
+        }
         combined_check(self.slot_checks())
     }
 
@@ -610,7 +617,67 @@ impl ColdBlock {
         {
             return kept.source.read();
         }
+        if let Some(kept) = &self.body
+            && let (Some(check), Some(frame_len)) = (kept.wire_check, kept.frame_len)
+        {
+            let raw = kept.source.read();
+            if raw.len() >= 16 + frame_len {
+                let mut out = Vec::with_capacity(raw.len() - frame_len + 8);
+                out.extend_from_slice(&raw[..8]);
+                out.extend_from_slice(&8_u64.to_le_bytes());
+                out.extend_from_slice(&check.to_le_bytes());
+                out.extend_from_slice(&raw[16 + frame_len..]);
+                return out;
+            }
+        }
         pack_columns_framed(self, &combined_check(self.slot_checks()).to_le_bytes())
+    }
+
+    pub(crate) fn wire_body_len(self: &Arc<Self>) -> u64 {
+        if let Some(kept) = &self.body {
+            if kept.wire.is_some() {
+                return kept.source.len() as u64;
+            }
+            if kept.wire_check.is_some()
+                && let Some(frame_len) = kept.frame_len
+            {
+                return (kept.source.len() - frame_len + 8) as u64;
+            }
+        }
+        self.wire_body().len() as u64
+    }
+
+    pub(crate) fn read_cold_indexes_transient(&self) -> Option<ColdIndexes> {
+        if self.shared.is_some() || self.indexes.get().is_some() {
+            return None;
+        }
+        let blob = self.external_indexes.as_ref()?;
+        Some(unpack_indexes(
+            &blob
+                .read()
+                .expect("external cold block indexes are readable"),
+        ))
+    }
+
+    pub(crate) fn known_index_with<'a>(
+        &'a self,
+        slot: u16,
+        transient: Option<&'a ColdIndexes>,
+    ) -> Option<&'a [u8]> {
+        if let Some((index, messages)) = &self.shared {
+            return index.get(messages[usize::from(slot)]);
+        }
+        let cold = transient.unwrap_or_else(|| self.cold_indexes());
+        let idx = usize::from(slot);
+        let start = idx
+            .checked_sub(1)
+            .map_or(0, |prev| cold.index_ends[prev] as usize);
+        let index = &cold.indexes[start..cold.index_ends[idx] as usize];
+        if !index.is_empty() || self.known {
+            Some(index)
+        } else {
+            None
+        }
     }
 }
 
@@ -690,6 +757,20 @@ impl ColdBuilder {
         let plain_len = u32::try_from(self.plain.len()).expect("cold block fits u32");
         let slots = u16::try_from(self.ends.len()).expect("a cold block's slots fit u16");
         let bash = memchr::memmem::find(&self.plain, BASH.as_bytes()).is_some();
+        let frame_len = compressed.len();
+        let wire_check_val = {
+            let mut start = 0_usize;
+            let mut checks = Vec::with_capacity(self.ends.len());
+            for &end in &self.ends {
+                let check = nanocode_backend_claude_client::message_check(
+                    std::str::from_utf8(&self.plain[start..end as usize])
+                        .expect("a cold block stores utf-8 message json"),
+                );
+                start = end as usize;
+                checks.push(check);
+            }
+            combined_check(&checks)
+        };
         let columns = Columns {
             compressed,
             ends: self.ends.as_slice().into(),
@@ -724,6 +805,8 @@ impl ColdBuilder {
                     bash,
                     clearable: clearable_bits(&columns.results),
                     wire: None,
+                    wire_check: Some(wire_check_val),
+                    frame_len: Some(frame_len),
                 }),
                 indexes,
                 external_indexes,
@@ -2967,6 +3050,17 @@ impl ClaudeFold {
         self.messages
             .iter()
             .any(|kept| matches!(kept, Kept::Cold(..)))
+    }
+
+    /// Exact lower bound on the encoded FoldCold section size (bytes of sealed cold blocks).
+    /// Zero allocations; lets close() skip harvest_wire()/measure()/Sections::of() when
+    /// live_min + cold_lower_bound >= live.stored().
+    pub(crate) fn cold_lower_bound(&self) -> u64 {
+        let mut total = 0_u64;
+        for run in &self.messages.cold {
+            total = total.saturating_add(run.block.body_len());
+        }
+        total
     }
 
     pub(crate) fn pack_split(

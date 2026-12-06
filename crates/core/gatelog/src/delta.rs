@@ -1,19 +1,53 @@
 use nanocode_digest::xxh64;
 use nanocode_durability_core::StoreError;
 
-use crate::dictionary::{self, LEVEL_MAX};
+use crate::dictionary;
 use crate::sql::invalid;
 use crate::wire::{
     CHECK_BYTES, Decoded, Kind, UnwrappedGate, WireError, decode_plain, flags_kind, put_var,
     record_plain, rewrap_compressed_gate, rewrap_plain_gate, take_var, unwrap_compressed_gate,
-    unwrap_plain_gate,
+    unwrap_compressed_gate_known, unwrap_plain_gate,
 };
 
 pub(crate) const DELTA_MARK: u8 = 0x44;
+pub(crate) const DELTA_WINDOW_MARK: u8 = 0x45;
+pub(crate) const DELTA_WINDOW_MAX: usize = 64 * 1024;
+const DELTA_LEVEL: i32 = 4;
 
-pub const KEYFRAME_EVERY: u64 = 32;
+pub const KEYFRAME_EVERY: u64 = 128;
+const FAST_DELTA_MAX: usize = 240;
 
 const CHAIN_MAX: u64 = KEYFRAME_EVERY - 1;
+
+#[must_use]
+pub(crate) const fn is_delta(body: &[u8]) -> bool {
+    matches!(body.first(), Some(&DELTA_MARK | &DELTA_WINDOW_MARK))
+}
+
+#[must_use]
+pub fn append_window(window: &[u8], plain: &[u8]) -> Vec<u8> {
+    if plain.len() >= DELTA_WINDOW_MAX {
+        return plain[plain.len() - DELTA_WINDOW_MAX..].to_vec();
+    }
+    let keep = window.len().min(DELTA_WINDOW_MAX - plain.len());
+    let mut next = Vec::with_capacity(keep + plain.len());
+    next.extend_from_slice(&window[window.len() - keep..]);
+    next.extend_from_slice(plain);
+    next
+}
+
+fn push_window(window: &mut Vec<u8>, plain: &[u8]) {
+    if plain.len() >= DELTA_WINDOW_MAX {
+        window.clear();
+        window.extend_from_slice(&plain[plain.len() - DELTA_WINDOW_MAX..]);
+        return;
+    }
+    let overflow = (window.len() + plain.len()).saturating_sub(DELTA_WINDOW_MAX);
+    if overflow > 0 {
+        window.drain(..overflow);
+    }
+    window.extend_from_slice(plain);
+}
 
 #[must_use]
 pub(crate) const fn keyframe_floor(seq: u64) -> u64 {
@@ -29,9 +63,33 @@ pub(crate) const fn keyframed(seq: u64) -> bool {
     seq % KEYFRAME_EVERY == 1
 }
 
+std::thread_local! {
+    static DICT_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
+}
+
 fn joined(dictionary: u64, previous: &[u8]) -> Result<Vec<u8>, WireError> {
     let dictionary = dictionary::shipped(dictionary).ok_or(WireError::Dictionary(dictionary))?;
     Ok([dictionary.bytes(), previous].concat())
+}
+
+fn with_joined<T>(
+    dictionary: u64,
+    previous: &[u8],
+    f: impl FnOnce(&[u8]) -> T,
+) -> Result<T, WireError> {
+    let dictionary = dictionary::shipped(dictionary).ok_or(WireError::Dictionary(dictionary))?;
+    Ok(DICT_SCRATCH.with(|cell| {
+        let mut buf = cell.take();
+        buf.clear();
+        buf.reserve(dictionary.bytes().len() + previous.len());
+        buf.extend_from_slice(dictionary.bytes());
+        buf.extend_from_slice(previous);
+        let out = f(&buf);
+        if buf.capacity() <= 256 * 1024 {
+            cell.set(buf);
+        }
+        out
+    }))
 }
 
 fn plain_check(session_key: u64, plain: &[u8]) -> u64 {
@@ -94,24 +152,35 @@ impl PlainGate {
     }
 }
 
-pub(crate) struct Delta {
-    pub(crate) row: Option<Vec<u8>>,
-    pub(crate) plain: Option<Vec<u8>>,
+pub struct Delta {
+    pub row: Option<Vec<u8>>,
+    pub plain: Option<Vec<u8>>,
 }
 
-pub(crate) fn encode(session_key: u64, record: &[u8], previous: Option<&[u8]>) -> Delta {
-    let Some(previous) = previous else {
+pub fn encode(
+    session_key: u64,
+    record: &[u8],
+    known_plain: Option<(u8, &[u8])>,
+    previous: Option<(&[u8], &[u8])>,
+) -> Delta {
+    let Some((last_plain, window)) = previous else {
         return Delta {
             row: None,
-            plain: record_plain(session_key, record),
+            plain: known_plain
+                .map(|(_, p)| p.to_vec())
+                .or_else(|| record_plain(session_key, record)),
         };
     };
-    let Some(gate) = unwrap_compressed_gate(session_key, record)
+    let Some(gate) = known_plain
+        .and_then(|(level, plain)| unwrap_compressed_gate_known(record, level, plain))
+        .or_else(|| unwrap_compressed_gate(session_key, record))
         .or_else(|| unwrap_plain_gate(session_key, record))
     else {
         return Delta {
             row: None,
-            plain: record_plain(session_key, record),
+            plain: known_plain
+                .map(|(_, p)| p.to_vec())
+                .or_else(|| record_plain(session_key, record)),
         };
     };
     if crate::sim::sections_verified() {
@@ -126,31 +195,55 @@ pub(crate) fn encode(session_key: u64, record: &[u8], previous: Option<&[u8]>) -
             gate.seq
         );
     }
-    let row = joined(gate.dictionary, previous)
+    let use_window = crate::formats::gate_delta_default()
+        >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
+    let build_row = |mark: u8, frame: Vec<u8>| -> Vec<u8> {
+        let mut row = Vec::with_capacity(frame.len() + 56);
+        row.extend_from_slice(&[mark, gate.version, gate.flags, gate.level]);
+        put_var(&mut row, gate.epoch);
+        put_var(&mut row, gate.seq);
+        put_var(&mut row, gate.turn);
+        put_var(&mut row, gate.dictionary);
+        put_var(&mut row, gate.plain.len() as u64);
+        put_var(&mut row, record.len() as u64);
+        put_var(&mut row, frame.len() as u64);
+        row.extend_from_slice(&frame);
+        row.extend_from_slice(&plain_check(session_key, &gate.plain).to_le_bytes());
+        row.extend_from_slice(&record[record.len() - CHECK_BYTES..]);
+        row
+    };
+    // Fast path: compress against only the previous gate at level 1 (~6 us).
+    // If it already compresses to <= FAST_DELTA_MAX bytes (repetitive sessions),
+    // skip priming the 64 KiB rolling window completely!
+    let fast = with_joined(gate.dictionary, last_plain, |dictionary| {
+        nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, 1)
+    })
         .ok()
-        .and_then(|dictionary| {
-            nanocode_zstd::compress_with_dictionary(&gate.plain, &dictionary, LEVEL_MAX).ok()
-        })
-        .map(|frame| {
-            let mut row = Vec::with_capacity(frame.len() + 56);
-            row.extend_from_slice(&[DELTA_MARK, gate.version, gate.flags, gate.level]);
-            put_var(&mut row, gate.epoch);
-            put_var(&mut row, gate.seq);
-            put_var(&mut row, gate.turn);
-            put_var(&mut row, gate.dictionary);
-            put_var(&mut row, gate.plain.len() as u64);
-            put_var(&mut row, record.len() as u64);
-            put_var(&mut row, frame.len() as u64);
-            row.extend_from_slice(&frame);
-            row.extend_from_slice(&plain_check(session_key, &gate.plain).to_le_bytes());
-            row.extend_from_slice(&record[record.len() - CHECK_BYTES..]);
-            row
-        })
+        .and_then(Result::ok)
+        .map(|frame| build_row(DELTA_MARK, frame))
         .filter(|row| row.len() < record.len());
+    let (row, used_dict) = if fast.as_ref().is_some_and(|r| r.len() <= FAST_DELTA_MAX) {
+        (fast, last_plain)
+    } else if use_window {
+        let deep = with_joined(gate.dictionary, window, |dictionary| {
+            nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, DELTA_LEVEL)
+        })
+        .ok()
+        .and_then(Result::ok)
+        .map(|frame| build_row(DELTA_WINDOW_MARK, frame))
+        .filter(|row| row.len() < record.len());
+        match (deep, fast) {
+            (Some(d), Some(f)) if d.len() < f.len() => (Some(d), window),
+            (Some(d), None) => (Some(d), window),
+            (_, f) => (f, last_plain),
+        }
+    } else {
+        (fast, last_plain)
+    };
     if crate::sim::sections_verified()
         && let Some(row) = &row
     {
-        refuses_stale(session_key, record, row, previous, &gate.plain);
+        refuses_stale(session_key, record, row, used_dict, &gate.plain);
     }
     Delta {
         row,
@@ -186,7 +279,7 @@ pub(crate) fn decode(
         .get(..4)
         .and_then(|head| <[u8; 4]>::try_from(head).ok())
         .ok_or(WireError::Truncated)?;
-    if mark != DELTA_MARK {
+    if mark != DELTA_MARK && mark != DELTA_WINDOW_MARK {
         return Err(WireError::Tag {
             what: "delta gate row",
             byte: mark,
@@ -266,6 +359,7 @@ enum Previous {
 pub(crate) struct Undelta {
     session_key: u64,
     previous: Previous,
+    window: Vec<u8>,
     seq: u64,
     chain: u64,
     orphan: bool,
@@ -276,6 +370,7 @@ impl Undelta {
         Self {
             session_key,
             previous: Previous::None,
+            window: Vec::new(),
             seq: 0,
             chain: 0,
             orphan: false,
@@ -291,7 +386,7 @@ impl Undelta {
         seq: u64,
         body: &'b [u8],
     ) -> Result<Undone<'s>, StoreError> {
-        if body.first() != Some(&DELTA_MARK) {
+        if !is_delta(body) {
             match &mut self.previous {
                 Previous::Record(held) => {
                     held.clear();
@@ -299,11 +394,13 @@ impl Undelta {
                 }
                 previous => *previous = Previous::Record(body.to_vec()),
             }
+            self.window.clear();
             self.seq = seq;
             self.chain = 0;
             return Ok(Undone::Record(body));
         }
         let follows = self.seq.checked_add(1) == Some(seq);
+        let windowed = body.first() == Some(&DELTA_WINDOW_MARK);
         let decoded = match &self.previous {
             Previous::Record(record) if follows => {
                 let previous = record_plain(self.session_key, record).ok_or_else(|| {
@@ -311,10 +408,14 @@ impl Undelta {
                         "delta gate {seq} follows a gate that does not read as a record"
                     ))
                 })?;
-                decode(self.session_key, body, &previous)
+                self.window.clear();
+                push_window(&mut self.window, &previous);
+                let dict = if windowed { &self.window[..] } else { &previous[..] };
+                decode(self.session_key, body, dict)
             }
             Previous::Plain(previous) if follows => {
-                decode(self.session_key, body, previous.plain())
+                let dict = if windowed { &self.window[..] } else { previous.plain() };
+                decode(self.session_key, body, dict)
             }
             _ => {
                 self.orphan = matches!(self.previous, Previous::None);
@@ -340,6 +441,7 @@ impl Undelta {
                 "gates_delta_compaction: compaction gate {seq} is stored as a delta"
             );
         }
+        push_window(&mut self.window, decoded.plain());
         self.previous = Previous::Plain(decoded);
         self.seq = seq;
         let Previous::Plain(gate) = &self.previous else {

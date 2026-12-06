@@ -791,6 +791,7 @@ impl Store for RealSql {
                 turn: 0,
             },
             bytes: gate.to_vec(),
+            plain_bytes: None,
             chunks: chunks
                 .iter()
                 .map(|chunk| gatelog::ChunkRow {

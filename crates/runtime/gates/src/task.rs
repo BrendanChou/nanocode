@@ -259,6 +259,10 @@ impl GateTask {
         owned!(self, |session| session.snapshot_due(gates, bytes))
     }
 
+    pub(crate) async fn snapshot_budget(&self) -> Result<Option<u64>, GatesError> {
+        owned!(self, |session| session.snapshot_budget())
+    }
+
     pub(crate) async fn visit<R: Send + 'static>(
         &self,
         extract: Arc<dyn Extract>,

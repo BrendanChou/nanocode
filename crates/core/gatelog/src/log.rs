@@ -7,7 +7,7 @@ use nanocode_durability_core::{
 
 use std::sync::atomic::Ordering;
 
-use crate::delta::{DELTA_MARK, Undelta, Undone, keyframe_floor, keyframed};
+use crate::delta::{Undelta, Undone, append_window, is_delta, keyframe_floor, keyframed};
 use crate::formats::{LOG_FAMILY, LOG_VERSION};
 use crate::sql::{Rows, SqlGates, invalid, signed, unsigned};
 use crate::store::{
@@ -342,17 +342,24 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             let previous = self
                 .deltas
                 .get(&session.key())
-                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
-            crate::delta::encode(
+                .filter(|(at, _, _)| !whole && at.checked_add(1) == Some(seq));
+            let encoded = crate::delta::encode(
                 session.key(),
                 &gate.bytes,
-                previous.as_ref().map(|(_, plain)| &**plain),
-            )
+                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                previous.as_ref().map(|(_, last_len, buf)| {
+                    let win: &[u8] = buf;
+                    let tail = &win[win.len().saturating_sub(*last_len)..];
+                    (tail, win)
+                }),
+            );
+            (previous, encoded)
         });
         let stored: &[u8] = delta
             .as_ref()
-            .and_then(|delta| delta.row.as_deref())
+            .and_then(|(_, delta)| delta.row.as_deref())
             .unwrap_or(&gate.bytes);
+        let stored_len = stored.len() as u64;
         let mut answer = None;
         let simple =
             gate.chunks.is_empty() && templates.is_empty() && uploads.is_empty() && deferred == 0;
@@ -419,17 +426,32 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             (
                 Ok(()),
                 Some(1),
-                Some(crate::delta::Delta {
-                    plain: Some(plain), ..
-                }),
+                Some((
+                    previous,
+                    crate::delta::Delta {
+                        plain: Some(plain), ..
+                    },
+                )),
             ) => {
+                let last_len = plain.len().min(crate::delta::DELTA_WINDOW_MAX);
+                let next = if crate::formats::gate_delta_default()
+                    >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION)
+                {
+                    let prev = previous.as_ref().map_or(&[][..], |(_, _, buf)| &**buf);
+                    append_window(prev, &plain)
+                } else {
+                    plain
+                };
                 self.deltas
-                    .insert(session.key(), (seq, std::sync::Arc::from(plain)));
+                    .insert(session.key(), (seq, last_len, std::sync::Arc::from(next)));
             }
             (_, _, None) => {}
             _ => {
                 self.deltas.remove_if(&session.key(), |_| true);
             }
+        }
+        if matches!((&ran, answer.map(|[gates, _, _]| gates)), (Ok(()), Some(1))) {
+            self.last_stored.insert(session.key(), stored_len);
         }
         match ran {
             Ok(()) => {}
@@ -510,17 +532,24 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             let previous = self
                 .deltas
                 .get(&session.key())
-                .filter(|(at, _)| !whole && at.checked_add(1) == Some(seq));
-            crate::delta::encode(
+                .filter(|(at, _, _)| !whole && at.checked_add(1) == Some(seq));
+            let encoded = crate::delta::encode(
                 session.key(),
                 &gate.bytes,
-                previous.as_ref().map(|(_, plain)| &**plain),
-            )
+                gate.plain_bytes.as_ref().map(|(lvl, buf)| (*lvl, buf.as_slice())),
+                previous.as_ref().map(|(_, last_len, buf)| {
+                    let win: &[u8] = buf;
+                    let tail = &win[win.len().saturating_sub(*last_len)..];
+                    (tail, win)
+                }),
+            );
+            (previous, encoded)
         });
         let stored: &[u8] = delta
             .as_ref()
-            .and_then(|delta| delta.row.as_deref())
+            .and_then(|(_, delta)| delta.row.as_deref())
             .unwrap_or(&gate.bytes);
+        let stored_len = stored.len() as u64;
         let simple = gate.chunks.is_empty() && deferred == 0 && self.checked.load(Ordering::Acquire);
         let hashes: Vec<&[u8]> = gate.chunks.iter().map(|row| row.hash.as_slice()).collect();
         let bodies: Vec<&[u8]> = gate.chunks.iter().map(|row| row.body.as_slice()).collect();
@@ -634,12 +663,22 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             (
                 Ok(()),
                 Some(1),
-                Some(crate::delta::Delta {
-                    plain: Some(plain), ..
-                }),
+                Some((
+                    previous,
+                    crate::delta::Delta {
+                        plain: Some(plain), ..
+                    },
+                )),
             ) => {
+                let last_len = plain.len();
+                let prev_win = previous.as_ref().map_or(&[][..], |(_, _, buf)| buf.as_ref());
+                let window = crate::delta::append_window(prev_win, &plain);
                 self.deltas
-                    .insert(session.key(), (seq, std::sync::Arc::from(plain)));
+                    .insert(session.key(), (seq, last_len, std::sync::Arc::from(window)));
+                self.last_stored.insert(session.key(), stored_len);
+            }
+            (Ok(()), Some(1), None) => {
+                self.last_stored.insert(session.key(), stored_len);
             }
             (_, _, None) => {}
             _ => {
@@ -2259,7 +2298,7 @@ impl<'s> LiveRows<'s> {
             )));
         }
         let body = self.rows.bytes(columns, 4)?;
-        if body.first() != Some(&DELTA_MARK)
+        if !is_delta(&body)
             && body
                 .get(1)
                 .is_some_and(|&b| Kind::from_byte(b & 0b11) == Some(Kind::Compaction))

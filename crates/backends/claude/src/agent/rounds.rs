@@ -1838,7 +1838,11 @@ pub(super) fn run_rounds<'a>(
             }
             conversation.messages.refill(&pending);
             state.round_lists.put(pending);
-            state.cursor_lists.put(std::mem::take(&mut cursor.pending));
+            let mut cp = std::mem::take(&mut cursor.pending);
+            if cp.len() > 1024 {
+                cp = Default::default();
+            }
+            state.cursor_lists.put(cp);
             conversation.previous_message_id = previous_message_id;
             conversation.summary.clear();
             conversation.pending_continuation = false;

@@ -967,6 +967,15 @@ impl GateSession {
             return Ok(false);
         }
         let (head_last, head_root) = (head.last, head.root);
+        let due = self.take_due();
+        if !due && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced) {
+            let writer = self.writer()?;
+            let live = writer.live();
+            let stored = live.stored();
+            if Kept::written_lower_bound(&snapshot, live, &self.chunks) >= stored {
+                return Ok(false);
+            }
+        }
         let turns = Some(self.sealed_turns(extract).await?);
         let Some(check) = self.head_check(head_last, head_root).await? else {
             return Ok(false);
@@ -990,8 +999,8 @@ impl GateSession {
             &self.chunks,
         )
         .map_err(GatesError::Facts)?;
-        if !self.take_due()
-            && sealed.required_len >= stored
+        if !due
+            && sealed.written() >= stored
             && !crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced)
         {
             return Ok(false);
@@ -2188,6 +2197,16 @@ impl FactLog for GateFactLog {
         })
     }
 
+    fn snapshot_budget(&self) -> StoreFuture<'_, Result<Option<u64>, StoreError>> {
+        Box::pin(async move {
+            if !self.config.store.keeps_snapshots() {
+                return Ok(Some(0));
+            }
+            let task = self.task().await.map_err(stored)?;
+            task.snapshot_budget().await.map_err(stored)
+        })
+    }
+
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {
         Box::pin(self.appended(&self.frontier, Some(after), write))
     }
@@ -2248,6 +2267,10 @@ impl FactLog for GateReader {
 
     fn snapshot_due(&self, gates: u64, bytes: u64) -> StoreFuture<'_, Result<bool, StoreError>> {
         self.log.snapshot_due(gates, bytes)
+    }
+
+    fn snapshot_budget(&self) -> StoreFuture<'_, Result<Option<u64>, StoreError>> {
+        self.log.snapshot_budget()
     }
 
     fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>> {

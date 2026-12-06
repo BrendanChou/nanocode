@@ -13,12 +13,12 @@ use super::segment::{
 };
 
 const PAGE_SCAN_MAX: usize = 8;
-const COLLECT_PAGES_MIN: usize = 32;
+const COLLECT_PAGES_MIN: usize = 8;
 const COLLECT_LIVE_DIVISOR: usize = 4;
 /// A thread collects the blocks other threads freed into its pages at least every this many new pages, however
 /// many pages it holds: COLLECT_LIVE_DIVISOR alone let a thread holding N pages leave remote frees uncollected
 /// (allocated, unusable) for N / 4 new pages, which on a long-lived thread holding gigabytes is never.
-const COLLECT_PAGES_MAX: usize = 256;
+const COLLECT_PAGES_MAX: usize = 32;
 const DIRTY_SLICES_MAX: usize = 4;
 const HEAD_RETIRE_SLICES_MIN: usize = 4;
 const SHRINK_IN_PLACE_DIVISOR: usize = 2;

@@ -21,11 +21,15 @@ struct Write {
 #[derive(Default)]
 struct Tables {
     records: HashMap<(String, String), Arc<str>>,
+    record_order: std::collections::VecDeque<(String, String)>,
     states: HashMap<String, StoredState>,
     owners: HashMap<String, OwnerToken>,
     created: Vec<String>,
     events: HashMap<String, Vec<StoredEvent>>,
+    next_event_seq: HashMap<String, u64>,
     summaries: HashMap<String, (u64, Option<StateSummary>)>,
+    max_events: Option<usize>,
+    max_records: Option<usize>,
 }
 
 impl Tables {
@@ -91,10 +95,16 @@ impl Tables {
             staged.insert(record.key.clone(), record.value.as_str());
         }
         let first_event = self
-            .events
+            .next_event_seq
             .get(state_id)
-            .and_then(|events| events.last())
-            .map_or(Some(1), |last| last.seq.checked_add(1))
+            .copied()
+            .or_else(|| {
+                self.events
+                    .get(state_id)
+                    .and_then(|events| events.last())
+                    .and_then(|last| last.seq.checked_add(1))
+            })
+            .or(Some(1))
             .filter(|first| first.checked_add(events.len() as u64).is_some())
             .ok_or_else(|| {
                 StoreError::NotCommitted("in-memory durability event sequence overflow".to_owned())
@@ -105,7 +115,18 @@ impl Tables {
             if record.value.is_empty() {
                 self.records.remove(&key);
             } else {
-                self.records.entry(key).or_insert(record.value.into_arc());
+                let inserted = !self.records.contains_key(&key);
+                self.records
+                    .entry(key.clone())
+                    .or_insert(record.value.into_arc());
+                if inserted && let Some(limit) = self.max_records {
+                    self.record_order.push_back(key);
+                    while self.record_order.len() > limit {
+                        if let Some(evicted) = self.record_order.pop_front() {
+                            self.records.remove(&evicted);
+                        }
+                    }
+                }
             }
         }
         let state = self.states.entry(state_id.to_owned()).or_default();
@@ -121,6 +142,16 @@ impl Tables {
             revision,
             event,
         }));
+        if count > 0 {
+            self.next_event_seq
+                .insert(state_id.to_owned(), first_event + count);
+            if let Some(limit) = self.max_events
+                && stored.len() > limit
+            {
+                let drop_count = stored.len() - limit;
+                stored.drain(..drop_count);
+            }
+        }
         assert!(
             count == 0 || stored.last().map(|last| last.seq) == Some(first_event + count - 1),
             "a commit's events take consecutive sequence numbers from its first"
@@ -351,6 +382,18 @@ pub struct MemoryStore {
 impl MemoryStore {
     pub fn new() -> crate::Result<Self> {
         Ok(Self::with_owner(false))
+    }
+
+    pub(crate) fn new_bounded(max_events: usize, max_records: usize) -> crate::Result<Self> {
+        let tables = Tables {
+            max_events: Some(max_events),
+            max_records: Some(max_records),
+            ..Tables::default()
+        };
+        Ok(Self {
+            tables: nanocode_sync::Mailbox::new(tables),
+            owned: false,
+        })
     }
 
     pub fn owned() -> crate::Result<Self> {

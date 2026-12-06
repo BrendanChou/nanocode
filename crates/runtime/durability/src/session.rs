@@ -2881,9 +2881,14 @@ impl Driver {
             next.seal_receipts()?;
         }
         self.settle_committed();
-        let (committed, noted) = (&self.committed, &self.committed_records);
-        let records =
-            next.stage_records_unless(&|key| committed.contains(key) || noted.contains(key));
+        let records = if self.store.facts_only()
+            && matches!(self.checkpoints, Checkpoints::Unread)
+        {
+            Vec::new()
+        } else {
+            let (committed, noted) = (&self.committed, &self.committed_records);
+            next.stage_records_unless(&|key| committed.contains(key) || noted.contains(key))
+        };
         self.committed.renew();
         if let Some(session) = next.session_mut() {
             session.touch();
@@ -3714,7 +3719,9 @@ impl DurableSession {
                 "session record does not describe its state".into(),
             ));
         }
-        let terminal_receipt_limit = terminal_receipt_limit.or(store.terminal_receipt_limit);
+        let terminal_receipt_limit = terminal_receipt_limit
+            .or(store.terminal_receipt_limit)
+            .or_else(|| store.facts_only().then_some(32));
         let described = seed.record().cloned();
         let seeded = seed.seeded();
         if let Some(record) = described.as_ref()

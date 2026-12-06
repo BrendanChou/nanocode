@@ -50,36 +50,40 @@ const fn parameters(
     }
 }
 
-const LEVELS: [[Parameters; 3]; 4] = [
+const LEVELS: [[Parameters; 4]; 4] = [
     [
         parameters(19, 13, 14, 7, Strategy::Fast),
         parameters(20, 15, 16, 6, Strategy::Fast),
         parameters(21, 16, 17, 5, Strategy::DoubleFast),
+        parameters(21, 16, 16, 3, Strategy::Lazy),
     ],
     [
         parameters(18, 13, 14, 6, Strategy::Fast),
         parameters(18, 14, 14, 5, Strategy::DoubleFast),
         parameters(18, 16, 16, 4, Strategy::DoubleFast),
+        parameters(18, 16, 16, 3, Strategy::Lazy),
     ],
     [
         parameters(17, 12, 13, 6, Strategy::Fast),
         parameters(17, 13, 15, 5, Strategy::Fast),
         parameters(17, 15, 16, 5, Strategy::DoubleFast),
+        parameters(17, 16, 16, 3, Strategy::Lazy),
     ],
     [
         parameters(14, 14, 15, 5, Strategy::Fast),
         parameters(14, 14, 15, 4, Strategy::Fast),
         parameters(14, 14, 15, 4, Strategy::DoubleFast),
+        parameters(15, 15, 15, 3, Strategy::Lazy),
     ],
 ];
 
-pub const LEVELS_SUPPORTED: std::ops::RangeInclusive<i32> = 1..=3;
+pub const LEVELS_SUPPORTED: std::ops::RangeInclusive<i32> = 1..=4;
 
 fn choose(level: i32, content: usize, dictionary: usize) -> Result<Parameters> {
     let level = if level == 0 { LEVEL_DEFAULT } else { level };
     if !LEVELS_SUPPORTED.contains(&level) {
         return Err(Error::InvalidParameter(
-            "the encoder implements compression levels 1 to 3 and 0 for the default",
+            "the encoder implements compression levels 1 to 4 and 0 for the default",
         ));
     }
     let total = content + dictionary;
@@ -321,7 +325,10 @@ pub fn compress_with_dictionary(content: &[u8], dictionary: &[u8], level: i32) -
             out.len() - frame_start <= content.len() + blocks * BLOCK_HEADER_SIZE,
             "a frame is never larger than its raw blocks"
         );
-        if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content.len() > 8 * 1024 {
+        if chosen.hash_log > 13
+            || matches!(chosen.strategy, Strategy::DoubleFast | Strategy::Lazy)
+            || content.len() > 8 * 1024
+        {
             scratch.encoder = None;
         }
         if scratch.data.capacity() > 16 * 1024 {
@@ -368,7 +375,10 @@ fn compress_joined(
             out.len() - frame_start <= content + blocks * BLOCK_HEADER_SIZE,
             "a frame is never larger than its raw blocks"
         );
-        if chosen.hash_log > 13 || chosen.strategy == Strategy::DoubleFast || content > 8 * 1024 {
+        if chosen.hash_log > 13
+            || matches!(chosen.strategy, Strategy::DoubleFast | Strategy::Lazy)
+            || content > 8 * 1024
+        {
             scratch.encoder = None;
         }
     });

@@ -16,8 +16,8 @@ pub const KIND_LARGE: usize = 2;
 const LARGE_HEADER_BYTES: usize = 4096;
 const ABANDONED_SLOTS: usize = 1024;
 const SEGMENT_CACHE_SLOTS: usize = 16;
-const LARGE_CACHE_SLOTS: usize = 16;
-const LARGE_CACHE_BYTES_MAX: usize = 8 << 20;
+const LARGE_CACHE_SLOTS: usize = 6;
+const LARGE_CACHE_BYTES_MAX: usize = 256 << 10;
 const LARGE_CACHE_FIT: usize = 2;
 const LARGE_UNITS_LIMIT: usize = SEGMENT_BYTES;
 

@@ -1549,6 +1549,10 @@ pub trait WireMessage {
         None
     }
 
+    fn external_wire(&self) -> Option<(Arc<ExternalChunk>, std::ops::Range<usize>)> {
+        None
+    }
+
     fn adopt_wire(&self, _slice: nanocode_sync::SharedStr) {}
 
     fn adopt_wire_external(
@@ -1655,6 +1659,10 @@ impl<T: WireMessage + ?Sized> WireMessage for &T {
 
     fn shared_wire(&self) -> Option<nanocode_sync::SharedStr> {
         (**self).shared_wire()
+    }
+
+    fn external_wire(&self) -> Option<(Arc<ExternalChunk>, std::ops::Range<usize>)> {
+        (**self).external_wire()
     }
 
     fn adopt_wire(&self, slice: nanocode_sync::SharedStr) {
@@ -4483,11 +4491,32 @@ impl transport::layer::BodySource for JoinedSource {
                 self.0.as_slice()
             }
         }
+        thread_local! {
+            static SCRATCH_POOL: std::cell::RefCell<Option<Arc<Vec<u8>>>> =
+                const { std::cell::RefCell::new(None) };
+        }
+
         struct JoinedStream {
             joined: Arc<Joined>,
             step: usize,
             scratch: Arc<Vec<u8>>,
             decoder: nanocode_zstd::StreamingDecoder,
+        }
+
+        impl Drop for JoinedStream {
+            fn drop(&mut self) {
+                if Arc::strong_count(&self.scratch) == 1
+                    && self.scratch.capacity() > 0
+                    && self.scratch.capacity() <= 384 * 1024
+                {
+                    let recycled = std::mem::replace(&mut self.scratch, Arc::new(Vec::new()));
+                    let _ = SCRATCH_POOL.try_with(|slot| {
+                        if let Ok(mut guard) = slot.try_borrow_mut() {
+                            *guard = Some(recycled);
+                        }
+                    });
+                }
+            }
         }
         impl nanocode_sync::Stream for JoinedStream {
             type Item = Result<nanocode_bytes::Bytes, transport::layer::Error>;
@@ -4583,10 +4612,24 @@ impl transport::layer::BodySource for JoinedSource {
                 }
             }
         }
+        let has_external = self
+            .0
+            .sealed
+            .iter()
+            .any(|chunk| matches!(chunk, wire_cache::SealedChunk::External(_)));
+        let scratch = if has_external {
+            SCRATCH_POOL
+                .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| Arc::new(Vec::with_capacity(288 * 1024)))
+        } else {
+            Arc::new(Vec::new())
+        };
         Box::pin(JoinedStream {
             joined: Arc::clone(&self.0),
             step: 0,
-            scratch: Arc::new(Vec::new()),
+            scratch,
             decoder: nanocode_zstd::StreamingDecoder::default(),
         })
     }

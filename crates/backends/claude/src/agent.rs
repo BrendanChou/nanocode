@@ -3534,7 +3534,6 @@ impl WireScratch {
             }
         }
         if dirty {
-            self.dirty = true;
             self.floor_dirty = true;
         }
     }
@@ -6280,8 +6279,12 @@ impl State {
         if scratch.floor_dirty {
             crate::sim::wire_rebuilt();
         }
-        let prev_stamp_matched = !scratch.dirty && scratch.sent.wire_stamp() == current_stamp;
+        let prev_stamp_matched =
+            !scratch.dirty && !scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
+        let prev_floor_shareable =
+            !scratch.dirty && scratch.floor_dirty && scratch.sent.wire_stamp() == current_stamp;
         let incremental = !scratch.dirty
+            && !scratch.floor_dirty
             && scratch.sent.wire_stamp() == current_stamp
             && source_stamp.is_some()
             && scratch.source_stamp == source_stamp
@@ -6438,7 +6441,7 @@ impl State {
             && messages.len() >= lineage.source_len
             && effort_updates == lineage.effort_updates;
         let can_share = !extends_lineage
-            && prev_stamp_matched
+            && (prev_stamp_matched || prev_floor_shareable)
             && reusable
             && !changes_any
             && !any_paged
@@ -8176,7 +8179,25 @@ impl State {
         for shutdown in &self.adapter_shutdown {
             shutdown().await;
         }
-        self.harvest_wire();
+        if let Some(facts) = self.facts() {
+            let budget = facts.close_wire_budget().await.ok().flatten();
+            if budget == Some(0) {
+                facts.mark_skip_close_snapshot();
+            } else if let Some(limit) = budget {
+                let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
+                if !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
+                    && let Some(section) =
+                        self.wire_cache.harvest_wire_body_within(unverified, Some(limit))
+                {
+                    facts.keep_wire_body(section);
+                }
+                if let Some(seed) = self.wire_cache.harvest_seed(unverified) {
+                    facts.seed_wire(seed);
+                }
+            } else {
+                self.harvest_wire();
+            }
+        }
         if let Some(policy) = &self.policy {
             policy.shutdown().await?;
         }

@@ -357,6 +357,10 @@ pub trait GateStore: MaybeSend + MaybeSync {
         false
     }
 
+    fn last_stored_bytes(&self, _session: &Session) -> Option<u64> {
+        None
+    }
+
     fn reads_snapshots(&self) -> bool {
         self.keeps_snapshots()
     }

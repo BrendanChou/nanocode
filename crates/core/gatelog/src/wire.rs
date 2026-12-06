@@ -258,6 +258,7 @@ pub struct Encoded {
     pub bytes: Vec<u8>,
     pub chunks: Vec<ChunkRow>,
     pub plain: usize,
+    pub plain_bytes: Option<(u8, Vec<u8>)>,
 }
 
 impl Encoded {
@@ -628,16 +629,15 @@ pub fn encode(
     if !chunks.is_empty() {
         flags |= CHUNKED;
     }
-    let (body, dictionary) = match codec {
-        Codec::Plain => (plain, None),
+    let (body, dictionary, kept_plain) = match codec {
+        Codec::Plain => (plain, None, None),
         Codec::Zstd { level, dictionary } => {
             let frame = dictionary::compress(&plain, dictionary, level)?;
             if chunks.is_empty() && frame.len() + var_len(dictionary.id()) >= plain_len {
-                (plain, None)
+                (plain, None, None)
             } else {
-                drop(plain);
                 flags |= COMPRESSED;
-                (frame, Some(dictionary.id()))
+                (frame, Some(dictionary.id()), Some((level.get() as u8, plain)))
             }
         }
     };
@@ -678,6 +678,7 @@ pub fn encode(
         bytes,
         chunks,
         plain: plain_len,
+        plain_bytes: kept_plain,
     })
 }
 
@@ -1724,6 +1725,41 @@ pub(crate) fn compressed_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>
     }
     let dictionary = dictionary::shipped(dictionary_id)?;
     dictionary::decompress(body, dictionary, Some(plain_len)).ok()
+}
+
+pub(crate) fn unwrap_compressed_gate_known(
+    bytes: &[u8],
+    level: u8,
+    plain: &[u8],
+) -> Option<UnwrappedGate> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8().ok()?;
+    if version != BASE_VERSION && version != VERSION {
+        return None;
+    }
+    let flags = reader.u8().ok()?;
+    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
+        return None;
+    }
+    let _kind = Kind::from_byte(flags & KIND_BITS)?;
+    let epoch = reader.var().ok()?;
+    let seq = reader.var().ok()?;
+    let turn = reader.var().ok()?;
+    let dictionary_id = reader.var().ok()?;
+    let plain_len = reader.var().ok()?;
+    if plain.len() as u64 != plain_len {
+        return None;
+    }
+    Some(UnwrappedGate {
+        version,
+        flags,
+        level,
+        epoch,
+        seq,
+        turn,
+        dictionary: dictionary_id,
+        plain: plain.to_vec(),
+    })
 }
 
 pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {

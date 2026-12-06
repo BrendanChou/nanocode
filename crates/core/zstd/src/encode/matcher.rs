@@ -11,6 +11,7 @@ pub(crate) const MATCH_MIN: usize = 3;
 pub(crate) enum Strategy {
     Fast,
     DoubleFast,
+    Lazy,
 }
 
 #[inline]
@@ -155,13 +156,13 @@ impl Matcher {
     ) -> Self {
         let short = match strategy {
             Strategy::Fast => Vec::new(),
-            Strategy::DoubleFast => vec![0; 1 << chain_log],
+            Strategy::DoubleFast | Strategy::Lazy => vec![0; 1 << chain_log],
         };
         Self {
             strategy,
             hash_log,
             chain_log,
-            match_bytes: match_min.clamp(4, 7),
+            match_bytes: match_min.clamp(3, 7),
             long: vec![0; 1 << hash_log],
             short,
             distance_max,
@@ -182,12 +183,12 @@ impl Matcher {
         self.strategy = strategy;
         self.hash_log = hash_log;
         self.chain_log = chain_log;
-        self.match_bytes = match_min.clamp(4, 7);
+        self.match_bytes = match_min.clamp(3, 7);
         self.distance_max = distance_max;
         let long_len = 1_usize << hash_log;
         let short_len = match strategy {
             Strategy::Fast => 0,
-            Strategy::DoubleFast => 1_usize << chain_log,
+            Strategy::DoubleFast | Strategy::Lazy => 1_usize << chain_log,
         };
         let next_base = self
             .base
@@ -223,12 +224,12 @@ impl Matcher {
         self.strategy = strategy;
         self.hash_log = hash_log;
         self.chain_log = chain_log;
-        self.match_bytes = match_min.clamp(4, 7);
+        self.match_bytes = match_min.clamp(3, 7);
         self.distance_max = distance_max;
         let long_len = 1_usize << hash_log;
         let short_len = match strategy {
             Strategy::Fast => 0,
-            Strategy::DoubleFast => 1_usize << chain_log,
+            Strategy::DoubleFast | Strategy::Lazy => 1_usize << chain_log,
         };
         self.long.clear();
         self.long.resize(long_len, 0);
@@ -274,7 +275,6 @@ impl Matcher {
         }
         (long_entries, short_entries)
     }
-
     pub(crate) fn prime(&mut self, data: &[u8], end: usize) {
         self.prime_range(data, 0, end);
     }
@@ -298,6 +298,12 @@ impl Matcher {
                     self.short[hash(word, self.match_bytes, self.chain_log)] =
                         (position as u32).wrapping_add(base);
                 }
+                Strategy::Lazy => {
+                    let chain_mask = self.short.len() - 1;
+                    let slot = hash(word, self.match_bytes, self.hash_log);
+                    self.short[position & chain_mask] = self.long[slot];
+                    self.long[slot] = (position as u32).wrapping_add(base);
+                }
             }
         }
     }
@@ -319,6 +325,7 @@ impl Matcher {
         match self.strategy {
             Strategy::Fast => self.fast(data, start, end, emitter),
             Strategy::DoubleFast => self.double_fast(data, start, end, emitter),
+            Strategy::Lazy => self.lazy(data, start, end, emitter),
         }
     }
 
@@ -479,6 +486,135 @@ impl Matcher {
                     anchor = position;
                 }
             }
+        }
+        emitter.tail(data, anchor, end);
+    }
+
+    fn lazy(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
+        const MAX_DEPTH: usize = 48;
+        let mut anchor = start;
+        let mut position = start;
+        let limit = end.saturating_sub(HASH_READ_SIZE);
+        let head_log = self.hash_log;
+        let head_mask = self.long.len() - 1;
+        let chain_mask = self.short.len() - 1;
+        let bytes = self.match_bytes;
+        let distance_max = self.distance_max;
+        let base = self.base;
+        let head = &mut self.long;
+        let chain = &mut self.short;
+        let min_m = bytes as usize;
+
+        let find_best = |pos: usize,
+                         head: &mut [u32],
+                         chain: &mut [u32],
+                         repeats: [u32; 3],
+                         no_lits: bool|
+         -> (usize, usize) {
+            let mut best_len = min_m - 1;
+            let mut best_off = 0_usize;
+            let rep_slice = if no_lits {
+                [repeats[1], repeats[2], repeats[0].saturating_sub(1)]
+            } else {
+                repeats
+            };
+            for rep in rep_slice {
+                if rep > 0 && repeat_at(distance_max, data, pos, rep) {
+                    let off = rep as usize;
+                    let len = 4 + common(data, pos - off + 4, pos + 4, end);
+                    if len > best_len {
+                        best_len = len;
+                        best_off = off;
+                    }
+                }
+            }
+            let word = read64(data, pos);
+            let slot = hash(word, bytes, head_log) & head_mask;
+            let mut cand_raw = head[slot];
+            chain[pos & chain_mask] = cand_raw;
+            head[slot] = (pos as u32).wrapping_add(base);
+            let w_mask = if min_m == 3 { 0x00FF_FFFF_u32 } else { u32::MAX };
+            let w32 = (word as u32) & w_mask;
+            let mut depth = 0_usize;
+            let mut prev_pos = pos;
+            while depth < MAX_DEPTH {
+                let cand = cand_raw.wrapping_sub(base) as usize;
+                if cand >= prev_pos || !reaches(distance_max, cand, pos) {
+                    break;
+                }
+                if (read32(data, cand) & w_mask) == w32 {
+                    let len = min_m + common(data, cand + min_m, pos + min_m, end);
+                    let off = pos - cand;
+                    if len > best_len || (len == best_len && (best_off == 0 || off < best_off)) {
+                        best_len = len;
+                        best_off = off;
+                        if pos + best_len >= end {
+                            break;
+                        }
+                    }
+                }
+                if pos - cand > chain_mask {
+                    break;
+                }
+                prev_pos = cand;
+                cand_raw = chain[cand & chain_mask];
+                depth += 1;
+            }
+            if best_off == 0 || (best_len == 3 && best_off > 4096) {
+                (0, 0)
+            } else {
+                (best_len, best_off)
+            }
+        };
+
+        let mut next_insert = start;
+        while position <= limit {
+            while next_insert < position {
+                let w = read64(data, next_insert);
+                let s = hash(w, bytes, head_log) & head_mask;
+                chain[next_insert & chain_mask] = head[s];
+                head[s] = (next_insert as u32).wrapping_add(base);
+                next_insert += 1;
+            }
+            let (mut len, mut off) = find_best(
+                position,
+                head,
+                chain,
+                emitter.repeats,
+                position == anchor,
+            );
+            next_insert = position + 1;
+            if len == 0 {
+                position += 1;
+                continue;
+            }
+            let mut match_pos = position;
+            while match_pos + 1 <= limit && len < 64 {
+                let (len2, off2) = find_best(
+                    match_pos + 1,
+                    head,
+                    chain,
+                    emitter.repeats,
+                    false,
+                );
+                next_insert = match_pos + 2;
+                if len2 >= len + 2 || (len2 == len + 1 && off2 < off) {
+                    match_pos += 1;
+                    len = len2;
+                    off = off2;
+                } else {
+                    break;
+                }
+            }
+            let mut earlier = match_pos - off;
+            while match_pos > anchor && earlier > 0 && data[match_pos - 1] == data[earlier - 1] {
+                match_pos -= 1;
+                earlier -= 1;
+                len += 1;
+            }
+            emitter.emit(data, anchor, match_pos, match_pos - earlier, len);
+            position = match_pos + len;
+            anchor = position;
         }
         emitter.tail(data, anchor, end);
     }

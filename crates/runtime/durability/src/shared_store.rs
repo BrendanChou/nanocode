@@ -251,7 +251,7 @@ impl SharedStore {
         let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
         if facts_only {
-            let payloads = crate::MemoryStore::new()?;
+            let payloads = crate::MemoryStore::new_bounded(64, 128)?;
             spawn_driver(drive_grouped(
                 FactsOnly {
                     facts: store,

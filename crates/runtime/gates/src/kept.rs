@@ -195,6 +195,55 @@ impl Kept {
         .map(Some)
     }
 
+    pub(crate) fn live_snapshot_budget(live: &LiveContext, chunks: &Chunks) -> Option<u64> {
+        if chunks.holds() {
+            return None;
+        }
+        let parts = live.sections_streaming()?;
+        let mut live_min = usize::try_from(parts.cold.section_len()).unwrap_or(usize::MAX);
+        if !parts.index_regions().is_empty() {
+            live_min = live_min.saturating_add(parts.index.len());
+        }
+        if !sections::chunks_pay(live_min) {
+            return None;
+        }
+        Some(live.stored().saturating_sub(live_min as u64))
+    }
+
+    /// Exact lower bound on Sealed::written() when no prior chunk table exists (!chunks.known)
+    /// and the raw sections already exceed the chunking threshold (chunks_pay).
+    /// Lets facts::persist_snapshot skip sealed_turns and Kept::encode when the snapshot
+    /// cannot possibly be smaller than live.stored().
+    pub(crate) fn written_lower_bound(
+        fold: &Snapshot,
+        live: &LiveContext,
+        chunks: &Chunks,
+    ) -> u64 {
+        if chunks.holds() {
+            return 0;
+        }
+        let Some(live_sections) = live.sections_streaming() else {
+            return 0;
+        };
+        let cold_len = usize::try_from(live_sections.cold.section_len()).unwrap_or(usize::MAX);
+        let mut total = cold_len;
+        if !live_sections.index_regions().is_empty() {
+            total = total.saturating_add(live_sections.index.len());
+        }
+        if let Some(Packed::Deferred(source)) = &fold.packed
+            && let Ok(Some(Split { sections, .. })) = source.split()
+        {
+            for (_, sec) in &sections {
+                total = total.saturating_add(usize::try_from(sec.section_len()).unwrap_or(usize::MAX));
+            }
+        }
+        if sections::chunks_pay(total) {
+            total as u64
+        } else {
+            0
+        }
+    }
+
     pub(crate) fn encode(
         mut self,
         session_key: u64,

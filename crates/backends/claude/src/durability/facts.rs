@@ -112,6 +112,7 @@ struct Owner {
     synced_stamp: Option<crate::WireStamp>,
     wire_seed: Option<Arc<[u8]>>,
     wire_body: Option<nanocode_backend_claude_client::WireBodySection>,
+    skip_close_snapshot: bool,
 }
 
 fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
@@ -439,6 +440,18 @@ impl Owner {
         let Some(folded) = self.folded.take() else {
             return Ok(());
         };
+        if self.skip_close_snapshot {
+            self.synced = SyncedLog::default();
+            self.synced_stamp = None;
+            return Ok(());
+        }
+        if let Ok(Some(budget)) = self.log.snapshot_budget().await
+            && (budget == 0 || folded.state().cold_lower_bound() >= budget)
+        {
+            self.synced = SyncedLog::default();
+            self.synced_stamp = None;
+            return Ok(());
+        }
         let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await
         {
             Ok((folded, _)) => folded,
@@ -553,6 +566,7 @@ impl ClaudeFacts {
             synced_stamp: None,
             wire_seed: None,
             wire_body: None,
+            skip_close_snapshot: false,
         };
         Ok(Self {
             initial: nanocode_sync::Slot::new(Some(owner)),
@@ -701,6 +715,37 @@ impl ClaudeFacts {
         }
         self.run(move |owner| Box::pin(owner.snapshot_due(gates, bytes)))
             .await?
+    }
+
+    pub(crate) async fn close_wire_budget(&self) -> Result<Option<u64>> {
+        if self.jobs.get().is_none() {
+            return Ok(None);
+        }
+        self.run(|owner| {
+            Box::pin(async move {
+                let Some(budget) = owner.log.snapshot_budget().await.map_err(store_error)? else {
+                    return Ok(None);
+                };
+                if budget == 0 {
+                    return Ok(Some(0));
+                }
+                let cold = owner
+                    .folded
+                    .as_ref()
+                    .map_or(0, |f| f.state().cold_lower_bound());
+                Ok(Some(budget.saturating_sub(cold)))
+            })
+        })
+        .await?
+    }
+
+    pub(crate) fn mark_skip_close_snapshot(&self) {
+        if let Ok(jobs) = self.channel() {
+            let job: Job = Box::new(move |owner| {
+                Box::pin(async move { owner.skip_close_snapshot = true })
+            });
+            drop(jobs.send(job));
+        }
     }
 
     pub(crate) async fn snapshot(&self) -> Result<bool> {

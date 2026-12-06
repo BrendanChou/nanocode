@@ -6,7 +6,7 @@ mod native {
     use nanocode_sync::{Atom, AtomMap, ExternalStore};
 
     const SHARDS: usize = 64;
-    const RAM_CAP: usize = 2 * 1024 * 1024;
+const RAM_CAP: usize = 512 * 1024;
     const COMPRESS_MIN: usize = 1024;
     const COMPRESS_LEVEL: i32 = 1;
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];

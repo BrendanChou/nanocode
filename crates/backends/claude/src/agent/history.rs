@@ -2754,6 +2754,16 @@ impl WireMessage for HistoryMessage {
         }
     }
 
+    fn external_wire(&self) -> Option<(Arc<crate::ExternalChunk>, std::ops::Range<usize>)> {
+        if self.is_cleared() || self.0.content().is_some() {
+            return None;
+        }
+        let chunk = self.0.external_chunk.load_full()?;
+        let start = self.0.external_start.load(Ordering::Acquire) as usize;
+        let end = self.0.external_end.load(Ordering::Acquire) as usize;
+        Some((chunk, start..end))
+    }
+
     fn adopt_wire(&self, slice: SharedStr) {
         if self.has_cleared_bit() {
             return;

@@ -304,7 +304,8 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) checked: AtomicBool,
     pub(crate) has_partitioned: AtomicU8,
     pub(crate) known_templates: AtomMap<Hash, ()>,
-    pub(crate) deltas: AtomMap<u64, (u64, Arc<[u8]>)>,
+    pub(crate) deltas: AtomMap<u64, (u64, usize, Arc<[u8]>)>,
+    pub(crate) last_stored: AtomMap<u64, u64>,
     pub(crate) spill: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) row_reader: Option<Arc<nanocode_sync::Rows>>,
@@ -348,6 +349,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
+            last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
@@ -380,6 +382,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
+            last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
@@ -411,6 +414,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
             deltas: AtomMap::new(),
+            last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
@@ -520,6 +524,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn keeps_snapshots(&self) -> bool {
         matches!(self.layout, Layout::Sole(_) | Layout::Log(_))
+    }
+
+    fn last_stored_bytes(&self, session: &Session) -> Option<u64> {
+        self.last_stored.get(&session.key())
     }
 
     fn reads_snapshots(&self) -> bool {

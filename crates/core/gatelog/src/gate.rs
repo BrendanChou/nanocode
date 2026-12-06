@@ -786,6 +786,14 @@ impl Writer {
     }
 
     pub fn committed(&mut self, head: Head) -> Result<Committed, WriterError> {
+        self.committed_stored(head, None)
+    }
+
+    pub fn committed_stored(
+        &mut self,
+        head: Head,
+        stored_bytes: Option<u64>,
+    ) -> Result<Committed, WriterError> {
         let Some(Sending {
             gate,
             entries,
@@ -826,7 +834,8 @@ impl Writer {
             })
             .collect();
         self.previous = decoded.entries.last().cloned();
-        self.live.apply_stored(decoded, gate.bytes.len() as u64)?;
+        self.live
+            .apply_stored(decoded, stored_bytes.unwrap_or(gate.bytes.len() as u64))?;
         self.live.claimed(head);
         self.turn = then;
         Ok(Committed {

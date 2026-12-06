@@ -585,6 +585,14 @@ impl GateSession {
             && !crate::sim::mutated(crate::sim::Mutation::SnapshotDuePriced)
     }
 
+    pub(crate) fn snapshot_budget(&self) -> Result<Option<u64>, GatesError> {
+        if crate::sim::mutated(crate::sim::Mutation::SnapshotUnpriced) {
+            return Ok(None);
+        }
+        let live = self.writer()?.live();
+        Ok(crate::kept::Kept::live_snapshot_budget(live, &self.chunks))
+    }
+
     pub(crate) const fn kept_at(&mut self, last: u64) {
         self.checkpoint_seq = last;
         self.checkpoint_bytes = 0;
@@ -1131,7 +1139,8 @@ impl GateSession {
                     self.lane = lane;
                     claiming?;
                 }
-                let mut committed = self.writing()?.committed(head)?;
+                let stored_bytes = self.store.last_stored_bytes(&self.session);
+                let mut committed = self.writing()?.committed_stored(head, stored_bytes)?;
                 self.last_check = gate_check.map(|check| (head.last, check));
                 self.snapshot_absent_at = None;
                 self.keep_recent(std::mem::take(&mut committed.chunks), committed.compressed);

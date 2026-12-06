@@ -141,6 +141,12 @@ pub trait FactLog: Send + Sync {
     fn snapshot_due(&self, _gates: u64, _bytes: u64) -> StoreFuture<'_, Result<bool, StoreError>> {
         Box::pin(async { Ok(false) })
     }
+
+    /// Remaining byte budget for Fold sections before a snapshot's written size exceeds
+    /// live.stored() when no prior chunks exist; None when unbounded or unknown.
+    fn snapshot_budget(&self) -> StoreFuture<'_, Result<Option<u64>, StoreError>> {
+        Box::pin(async { Ok(None) })
+    }
 }
 
 struct Forward<'a>(&'a mut dyn FactSink);

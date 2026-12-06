@@ -13,7 +13,7 @@ pub(crate) struct FoldCold {
     index: Vec<u8>,
     index_cut: usize,
     blocks: Vec<Arc<ColdBlock>>,
-    wired: Vec<Option<Vec<u8>>>,
+    wired: Vec<bool>,
     frames_len: u64,
     settled: Option<(u64, u64)>,
 }
@@ -25,7 +25,9 @@ struct Writing {
     last: Option<(*const ColdBlock, u32)>,
     records: Records,
     index: Vec<u8>,
-    marks: Vec<usize>,
+    index_area: Vec<u8>,
+    index_lens: Vec<u8>,
+    index_cut: usize,
     loose: Vec<Raw>,
     loose_bytes: usize,
     loose_block: Option<u32>,
@@ -89,9 +91,36 @@ impl Writing {
         }
         self.index.extend_from_slice(entry);
         if self.records.at % v7::FOLD_COLD_INDEX_GROUP == 0 {
-            self.marks.push(self.index.len());
+            self.flush_index_group()?;
         }
         Ok(())
+    }
+
+    fn flush_index_group(&mut self) -> Result<(), FoldError> {
+        let compressed = frame(&self.index)?;
+        self.index_cut = self.index_area.len();
+        self.index_lens
+            .extend_from_slice(&len32(compressed.len())?.to_le_bytes());
+        self.index_area.extend_from_slice(&compressed);
+        self.index.clear();
+        Ok(())
+    }
+
+    fn finish_index(&mut self) -> Result<(Vec<u8>, usize), FoldError> {
+        if self.index.is_empty() && self.index_lens.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+        if !self.index.is_empty() {
+            self.flush_index_group()?;
+        }
+        self.index.shrink_to_fit();
+        let count = self.index_lens.len() / 4;
+        let mut area = std::mem::take(&mut self.index_area);
+        area.extend_from_slice(&self.index_lens);
+        area.extend_from_slice(&len32(count)?.to_le_bytes());
+        self.index_lens.clear();
+        self.index_lens.shrink_to_fit();
+        Ok((area, self.index_cut))
     }
 
     fn cold(&mut self, block: &Arc<ColdBlock>, slot: u16, entry: &[u8]) -> Result<(), FoldError> {
@@ -196,22 +225,54 @@ impl FoldCold {
             ..Writing::default()
         };
         let mut start = 0;
+        let mut cached_indexes: Option<(*const ColdBlock, super::ColdIndexes)> = None;
         for ((kept, &end), &borrowed) in messages.iter().zip(&packing.ends).zip(&packing.borrowed) {
-            let entry = match borrowed {
-                true => kept
-                    .own_index()
-                    .expect("a borrowed index stays on its message"),
-                false => &packing.indexes[start..end],
-            };
+            let prev_start = start;
             start = end;
             match &kept {
                 Kept::Indexed(_) => writing.record(v7::RECORD_INDEXED, 0, 0, 0, &[])?,
-                Kept::Cold(block, slot) => writing.cold(block, *slot, entry)?,
-                Kept::Raw(raw) => writing.loose((**raw).clone(), entry)?,
-                Kept::Message(boxed) => writing.loose(Raw::of(&boxed.0), entry)?,
+                Kept::Cold(block, slot) => {
+                    let entry = if borrowed {
+                        let ptr = Arc::as_ptr(block);
+                        if cached_indexes.as_ref().map(|(p, _)| *p) != Some(ptr) {
+                            cached_indexes = block
+                                .read_cold_indexes_transient()
+                                .map(|idx| (ptr, idx));
+                        }
+                        let transient = cached_indexes
+                            .as_ref()
+                            .filter(|(p, _)| *p == ptr)
+                            .map(|(_, idx)| idx);
+                        block
+                            .known_index_with(*slot, transient)
+                            .expect("a borrowed index stays on its message")
+                    } else {
+                        &packing.indexes[prev_start..end]
+                    };
+                    writing.cold(block, *slot, entry)?
+                }
+                Kept::Raw(raw) => {
+                    let entry = if borrowed {
+                        kept.own_index()
+                            .expect("a borrowed index stays on its message")
+                    } else {
+                        &packing.indexes[prev_start..end]
+                    };
+                    writing.loose((**raw).clone(), entry)?
+                }
+                Kept::Message(boxed) => {
+                    let entry = if borrowed {
+                        kept.own_index()
+                            .expect("a borrowed index stays on its message")
+                    } else {
+                        &packing.indexes[prev_start..end]
+                    };
+                    writing.loose(Raw::of(&boxed.0), entry)?
+                }
             }
         }
         writing.flush();
+        let (index, index_cut) = writing.finish_index()?;
         let blocks = writing
             .blocks
             .into_iter()
@@ -219,16 +280,17 @@ impl FoldCold {
             .collect::<Vec<_>>();
         let wired = match wire {
             Some(checks) => wired(&blocks, &writing.places, &writing.records, checks),
-            _ => vec![None; blocks.len()],
+            _ => vec![false; blocks.len()],
         };
         let records = frame(&writing.records.finish())?;
-        let (index, index_cut) = grouped(&writing.index, &writing.marks)?;
         let mut table = Vec::with_capacity(blocks.len() * v7::FOLD_COLD_BLOCK);
         let mut frames_len: u64 = 0;
-        for (block, wire) in blocks.iter().zip(&wired) {
-            let body_len = wire
-                .as_ref()
-                .map_or_else(|| block.body_len(), |body| body.len() as u64);
+        for (block, &is_wired) in blocks.iter().zip(&wired) {
+            let body_len = if is_wired {
+                block.wire_body_len()
+            } else {
+                block.body_len()
+            };
             table.extend_from_slice(&frames_len.to_le_bytes());
             table.extend_from_slice(
                 &u32::try_from(body_len)
@@ -245,13 +307,13 @@ impl FoldCold {
                 v7::BLOCK_BASH
             } else {
                 0
-            } | if wire.is_some() { v7::BLOCK_WIRE } else { 0 };
+            } | if is_wired { v7::BLOCK_WIRE } else { 0 };
             table.extend_from_slice(&bash.to_le_bytes());
             table.extend_from_slice(&0_u32.to_le_bytes());
             frames_len += body_len;
         }
-        let settled = wired.iter().any(Option::is_some).then(|| {
-            let trailing = wired.iter().rev().take_while(|wire| wire.is_none()).count();
+        let settled = wired.iter().any(|&w| w).then(|| {
+            let trailing = wired.iter().rev().take_while(|&&w| !w).count();
             let settled = (blocks.len() - trailing).min(writing.loose_from.unwrap_or(usize::MAX));
             let frames = table
                 .get(settled * v7::FOLD_COLD_BLOCK..settled * v7::FOLD_COLD_BLOCK + 8)
@@ -261,7 +323,7 @@ impl FoldCold {
             ((settled * v7::FOLD_COLD_BLOCK) as u64, frames)
         });
         let mut head = [0_u8; v7::FOLD_COLD_HEAD];
-        head[0] = match wired.iter().any(Option::is_some) {
+        head[0] = match wired.iter().any(|&w| w) {
             true => v7::FOLD_COLD_WIRE_VERSION,
             false => v7::FOLD_COLD_VERSION,
         };
@@ -308,9 +370,11 @@ impl FoldCold {
         write(&self.records)?;
         write(&self.index)?;
         for (block, wire) in self.blocks.iter().zip(&self.wired) {
-            match wire {
-                Some(body) => write(body)?,
-                None => write(&block.body())?,
+            if *wire {
+                let body = block.wire_body();
+                write(&body)?;
+            } else {
+                write(&block.body())?;
             }
         }
         Ok(())
@@ -322,7 +386,7 @@ fn wired(
     places: &[(u32, u16)],
     records: &Records,
     checks: &[u64],
-) -> Vec<Option<Vec<u8>>> {
+) -> Vec<bool> {
     let mut named: Vec<Vec<u32>> = blocks
         .iter()
         .map(|block| vec![u32::MAX; block.slots()])
@@ -341,53 +405,32 @@ fn wired(
         message += 1;
     }
     let unchecked = crate::sim::mutated(crate::sim::Mutation::SnapshotWireUnchecked);
-    let wired: Vec<Option<Vec<u8>>> = blocks
+    let wired: Vec<bool> = blocks
         .iter()
         .zip(named)
         .map(|(block, named)| {
             if unchecked {
-                return Some(block.wire_body());
+                return true;
             }
             if named.contains(&u32::MAX) {
-                return None;
+                return false;
             }
             let mut wired = Vec::with_capacity(named.len());
             for &message in &named {
-                wired.push(*checks.get(message as usize)?);
+                let Some(&c) = checks.get(message as usize) else {
+                    return false;
+                };
+                wired.push(c);
             }
-            (super::combined_check(&wired) == block.wire_check()).then(|| block.wire_body())
+            super::combined_check(&wired) == block.wire_check()
         })
         .collect();
-    crate::sim::record_wired(wired.iter().filter(|wire| wire.is_some()).count());
+    crate::sim::record_wired(wired.iter().filter(|&&w| w).count());
     wired
 }
 
 const fn flags(clearable: bool) -> u8 {
     v7::RECORD_INDEX_KNOWN | if clearable { v7::RECORD_CLEARABLE } else { 0 }
-}
-
-fn grouped(index: &[u8], marks: &[usize]) -> Result<(Vec<u8>, usize), FoldError> {
-    if index.is_empty() && marks.is_empty() {
-        return Ok((Vec::new(), 0));
-    }
-    let mut ends = marks.to_vec();
-    if ends.last() != Some(&index.len()) {
-        ends.push(index.len());
-    }
-    let mut area = Vec::new();
-    let mut lens = Vec::with_capacity(ends.len() * 4 + 4);
-    let (mut start, mut cut) = (0, 0);
-    for end in ends {
-        let frame = frame(&index[start..end])?;
-        cut = area.len();
-        lens.extend_from_slice(&len32(frame.len())?.to_le_bytes());
-        area.extend_from_slice(&frame);
-        start = end;
-    }
-    let count = lens.len() / 4;
-    area.extend_from_slice(&lens);
-    area.extend_from_slice(&len32(count)?.to_le_bytes());
-    Ok((area, cut))
 }
 
 fn frame(bytes: &[u8]) -> Result<Vec<u8>, FoldError> {
