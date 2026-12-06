@@ -8,14 +8,16 @@ pub struct Blake3Instructions(Kind);
 
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 #[derive(Clone, Copy, Debug)]
 enum Kind {}
 
 #[cfg(not(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 )))]
 #[expect(clippy::missing_const_for_fn)]
 impl Blake3Instructions {
@@ -47,13 +49,15 @@ impl Blake3Instructions {
 
 #[cfg(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 use lanes::Kind;
 
 #[cfg(any(
     target_arch = "x86_64",
-    all(target_arch = "aarch64", target_endian = "little")
+    all(target_arch = "aarch64", target_endian = "little"),
+    all(target_arch = "wasm32", target_feature = "simd128")
 ))]
 mod lanes {
     use super::{BLOCK_BYTES, Blake3Instructions, CHAINING_BYTES, CHAINING_WORDS, CHUNK_BYTES};
@@ -93,6 +97,8 @@ mod lanes {
         Avx512,
         #[cfg(target_arch = "aarch64")]
         Neon,
+        #[cfg(target_arch = "wasm32")]
+        Simd128,
     }
 
     impl Blake3Instructions {
@@ -116,6 +122,10 @@ mod lanes {
                     return None;
                 }
                 Some(Self(Kind::Neon))
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                Some(Self(Kind::Simd128))
             }
         }
 
@@ -236,6 +246,8 @@ mod lanes {
             Kind::Avx512 => unsafe { x86::hash_many_avx512(inputs, lanes, outputs) },
             #[cfg(target_arch = "aarch64")]
             Kind::Neon => unsafe { neon::hash_many(inputs, lanes, outputs) },
+            #[cfg(target_arch = "wasm32")]
+            Kind::Simd128 => simd128::hash_many(inputs, lanes, outputs),
         }
     }
 
@@ -1026,6 +1038,148 @@ mod lanes {
         }
 
         #[target_feature(enable = "neon")]
+        fn hash4<const BLOCKS: usize>(
+            inputs: [&[[u8; BLOCK_BYTES]; BLOCKS]; LANES_MIN],
+            lanes: Lanes,
+            outputs: &mut [[u8; CHAINING_BYTES]; LANES_MIN],
+        ) {
+            let mut h = [set1(0); CHAINING_WORDS];
+            for (vector, word) in h.iter_mut().zip(lanes.key) {
+                *vector = set1(word);
+            }
+            let (counter_low, counter_high) = lanes.counter_words::<LANES_MIN>();
+            let counter_low = set4(counter_low);
+            let counter_high = set4(counter_high);
+            for block in 0..BLOCKS {
+                let m = message(blocks_at(&inputs, block));
+                lanes_compress!(
+                    h,
+                    m,
+                    counter_low,
+                    counter_high,
+                    lanes.block_flags(block, BLOCKS)
+                );
+            }
+            let low = transpose([h[0], h[1], h[2], h[3]]);
+            let high = transpose([h[4], h[5], h[6], h[7]]);
+            for (lane, output) in outputs.iter_mut().enumerate() {
+                let halves = output.as_chunks_mut::<LOAD_BYTES>().0;
+                store(low[lane], &mut halves[0]);
+                store(high[lane], &mut halves[1]);
+            }
+        }
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    mod simd128 {
+        use super::{
+            BLOCK_BYTES, CHAINING_BYTES, CHAINING_WORDS, IV, LANES_MIN, Lanes, MESSAGE_SCHEDULE,
+            array, blocks_at,
+        };
+        use core::arch::wasm32::*;
+
+        const LOAD_BYTES: usize = 16;
+
+        pub(super) fn hash_many<const BLOCKS: usize>(
+            inputs: &[[[u8; BLOCK_BYTES]; BLOCKS]],
+            mut lanes: Lanes,
+            outputs: &mut [[u8; CHAINING_BYTES]],
+        ) {
+            let (groups, inputs_rest) = inputs.as_chunks::<LANES_MIN>();
+            let (output_groups, outputs_rest) = outputs.as_chunks_mut::<LANES_MIN>();
+            for (group, output) in groups.iter().zip(output_groups) {
+                hash4(group.each_ref(), lanes, output);
+                lanes = lanes.advanced(LANES_MIN);
+            }
+            if let Some(last) = inputs_rest.len().checked_sub(1) {
+                let mut padded = [[0u8; CHAINING_BYTES]; LANES_MIN];
+                hash4(
+                    array::from_fn(|lane| &inputs_rest[lane.min(last)]),
+                    lanes,
+                    &mut padded,
+                );
+                outputs_rest.copy_from_slice(&padded[..inputs_rest.len()]);
+            }
+        }
+
+        #[inline]
+        fn load(bytes: &[u8; LOAD_BYTES]) -> v128 {
+            unsafe { v128_load(bytes.as_ptr().cast()) }
+        }
+
+        #[inline]
+        fn store(vector: v128, bytes: &mut [u8; LOAD_BYTES]) {
+            unsafe { v128_store(bytes.as_mut_ptr().cast(), vector) }
+        }
+
+        #[inline]
+        fn add(left: v128, right: v128) -> v128 {
+            u32x4_add(left, right)
+        }
+
+        #[inline]
+        fn xor(left: v128, right: v128) -> v128 {
+            v128_xor(left, right)
+        }
+
+        #[inline]
+        fn set1(word: u32) -> v128 {
+            u32x4_splat(word)
+        }
+
+        #[inline]
+        fn set4(words: [u32; LANES_MIN]) -> v128 {
+            u32x4(words[0], words[1], words[2], words[3])
+        }
+
+        #[inline]
+        fn rot16(vector: v128) -> v128 {
+            i8x16_shuffle::<2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13>(vector, vector)
+        }
+
+        #[inline]
+        fn rot12(vector: v128) -> v128 {
+            v128_or(u32x4_shr(vector, 12), u32x4_shl(vector, 20))
+        }
+
+        #[inline]
+        fn rot8(vector: v128) -> v128 {
+            i8x16_shuffle::<1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12>(vector, vector)
+        }
+
+        #[inline]
+        fn rot7(vector: v128) -> v128 {
+            v128_or(u32x4_shr(vector, 7), u32x4_shl(vector, 25))
+        }
+
+        #[inline]
+        fn transpose(vectors: [v128; LANES_MIN]) -> [v128; LANES_MIN] {
+            let ab_01 = i32x4_shuffle::<0, 4, 1, 5>(vectors[0], vectors[1]);
+            let ab_23 = i32x4_shuffle::<2, 6, 3, 7>(vectors[0], vectors[1]);
+            let cd_01 = i32x4_shuffle::<0, 4, 1, 5>(vectors[2], vectors[3]);
+            let cd_23 = i32x4_shuffle::<2, 6, 3, 7>(vectors[2], vectors[3]);
+            [
+                i64x2_shuffle::<0, 2>(ab_01, cd_01),
+                i64x2_shuffle::<1, 3>(ab_01, cd_01),
+                i64x2_shuffle::<0, 2>(ab_23, cd_23),
+                i64x2_shuffle::<1, 3>(ab_23, cd_23),
+            ]
+        }
+
+        #[inline]
+        fn message(blocks: [&[u8; BLOCK_BYTES]; LANES_MIN]) -> [v128; 16] {
+            let mut message = [u32x4_splat(0); 16];
+            for (lane, block) in blocks.iter().enumerate() {
+                for (quarter, bytes) in block.as_chunks::<LOAD_BYTES>().0.iter().enumerate() {
+                    message[quarter * LANES_MIN + lane] = load(bytes);
+                }
+            }
+            for square in message.as_chunks_mut::<LANES_MIN>().0 {
+                *square = transpose(*square);
+            }
+            message
+        }
+
         fn hash4<const BLOCKS: usize>(
             inputs: [&[[u8; BLOCK_BYTES]; BLOCKS]; LANES_MIN],
             lanes: Lanes,
