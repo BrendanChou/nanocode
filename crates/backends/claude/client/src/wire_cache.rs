@@ -716,7 +716,7 @@ struct Layouts {
     stamp: Option<WireStamp>,
 }
 
-const CHUNK_TARGET: usize = 256 * 1024;
+const CHUNK_TARGET: usize = 128 * 1024;
 static NEXT_SEALED_ID: AtomicU64 = AtomicU64::new(1);
 
 const WIRE_BODY_VERSION: u8 = 1;
@@ -743,335 +743,10 @@ struct SectionFrameChecks {
     spilled: std::sync::OnceLock<nanocode_sync::ExternalBlob>,
 }
 
-const COMPACT_MIN_INTERN: usize = 96;
-const COMPACT_MIN_STRUCT_INTERN: usize = 48;
-const COMPACT_POOL_MAX_BYTES: usize = 2 * 1024 * 1024;
-const COMPACT_POOL_MAX_ENTRIES: usize = 512;
-const COMPACT_UNIQUE_BUDGET: usize = 4 * 1024 * 1024;
-const PLAIN_WIRE_RAM_BUDGET: usize = 2_600_000;
-const OP_INTERN_BIT: u32 = 1 << 31;
-
-pub(crate) struct CompactChunk {
-    len: usize,
-    unique: Box<[u8]>,
-    pool_bytes: Box<[u8]>,
-    pool_ranges: Box<[(u32, u32)]>,
-    ops: Box<[u32]>,
-}
-
-impl CompactChunk {
-    fn from_parts(len: usize, unique: Vec<u8>, pool: &[Arc<[u8]>], raw_ops: &[u32]) -> Self {
-        let mut pool_bytes = Vec::with_capacity(pool.iter().map(|s| s.len()).sum());
-        let mut pool_ranges: Vec<(u32, u32)> = Vec::with_capacity(pool.len());
-        let mut single_id: Vec<Option<u32>> = vec![None; pool.len()];
-        let mut run_map: std::collections::HashMap<Vec<u32>, u32> = std::collections::HashMap::new();
-        let mut ops = Vec::with_capacity(raw_ops.len());
-        let mut i = 0_usize;
-        while i < raw_ops.len() {
-            let op = raw_ops[i];
-            if op & OP_INTERN_BIT == 0 {
-                ops.push(op);
-                i += 1;
-                continue;
-            }
-            let start = i;
-            while i < raw_ops.len() && (raw_ops[i] & OP_INTERN_BIT) != 0 {
-                i += 1;
-            }
-            if i - start == 1 {
-                let idx = (op & !OP_INTERN_BIT) as usize;
-                let id = match single_id[idx] {
-                    Some(id) => id,
-                    None => {
-                        let s = &pool[idx];
-                        let off = pool_bytes.len() as u32;
-                        pool_bytes.extend_from_slice(s);
-                        let end = pool_bytes.len() as u32;
-                        let id = pool_ranges.len() as u32;
-                        pool_ranges.push((off, end));
-                        single_id[idx] = Some(id);
-                        id
-                    }
-                };
-                ops.push(OP_INTERN_BIT | id);
-            } else {
-                let seq = &raw_ops[start..i];
-                let id = if let Some(&existing) = run_map.get(seq) {
-                    existing
-                } else {
-                    let off = pool_bytes.len() as u32;
-                    for &r in seq {
-                        let s = &pool[(r & !OP_INTERN_BIT) as usize];
-                        pool_bytes.extend_from_slice(s);
-                    }
-                    let end = pool_bytes.len() as u32;
-                    let id = pool_ranges.len() as u32;
-                    pool_ranges.push((off, end));
-                    run_map.insert(seq.to_vec(), id);
-                    id
-                };
-                ops.push(OP_INTERN_BIT | id);
-            }
-        }
-        Self {
-            len,
-            unique: unique.into_boxed_slice(),
-            pool_bytes: pool_bytes.into_boxed_slice(),
-            pool_ranges: pool_ranges.into_boxed_slice(),
-            ops: ops.into_boxed_slice(),
-        }
-    }
-
-    fn write_into(&self, dst: &mut Vec<u8>) {
-        if dst.len() < self.len {
-            dst.resize(self.len, 0);
-        } else {
-            dst.truncate(self.len);
-        }
-        let dst = dst.as_mut_slice();
-        let pool_bytes = &self.pool_bytes;
-        let pool_ranges = &self.pool_ranges;
-        let unique = &self.unique;
-        let mut out = 0_usize;
-        let mut u_at = 0_usize;
-        for &op in &self.ops {
-            if op & OP_INTERN_BIT != 0 {
-                let (start, end) = pool_ranges[(op & !OP_INTERN_BIT) as usize];
-                let s = &pool_bytes[start as usize..end as usize];
-                let n = s.len();
-                dst[out..out + n].copy_from_slice(s);
-                out += n;
-            } else {
-                let n = op as usize;
-                dst[out..out + n].copy_from_slice(&unique[u_at..u_at + n]);
-                u_at += n;
-                out += n;
-            }
-        }
-        debug_assert_eq!(out, self.len);
-    }
-
-    fn read_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(self.len);
-        self.write_into(&mut out);
-        out
-    }
-
-    fn unique_bytes(&self) -> usize {
-        self.unique.len()
-            + self.pool_bytes.len()
-            + self.pool_ranges.len() * std::mem::size_of::<(u32, u32)>()
-            + self.ops.len() * std::mem::size_of::<u32>()
-    }
-}
-
-#[derive(Default)]
-struct InternPool {
-    entries: std::collections::HashMap<(u64, u32), Arc<[u8]>>,
-    seen: std::collections::HashSet<(u64, u32)>,
-    bytes: usize,
-    compact_bytes: usize,
-}
-
-impl InternPool {
-    fn get_or_intern(&mut self, slice: &[u8], require_repeat: bool) -> Option<Arc<[u8]>> {
-        let len = u32::try_from(slice.len()).ok()?;
-        let key = (nanocode_digest::xxh64(slice, 0x9E37_79B9_7F4A_7C15), len);
-        if let Some(existing) = self.entries.get(&key) {
-            if existing.as_ref() == slice {
-                return Some(Arc::clone(existing));
-            }
-            return None;
-        }
-        if require_repeat && !self.seen.contains(&key) {
-            if self.seen.len() < 4096 {
-                self.seen.insert(key);
-            }
-            return None;
-        }
-        if self.entries.len() >= COMPACT_POOL_MAX_ENTRIES
-            || self.bytes + slice.len() > COMPACT_POOL_MAX_BYTES
-        {
-            return None;
-        }
-        self.seen.remove(&key);
-        let shared: Arc<[u8]> = Arc::from(slice);
-        self.bytes += slice.len();
-        self.entries.insert(key, Arc::clone(&shared));
-        Some(shared)
-    }
-
-    fn compact(&mut self, data: &[u8]) -> Option<Arc<CompactChunk>> {
-        if data.is_empty() {
-            return None;
-        }
-        let mut unique = Vec::with_capacity(data.len() / 8);
-        let mut pool: Vec<Arc<[u8]>> = Vec::with_capacity(16);
-        let mut pool_idx: std::collections::HashMap<*const u8, u32> =
-            std::collections::HashMap::with_capacity(16);
-        let mut ops: Vec<u32> = Vec::with_capacity(128);
-        let mut cursor = 0_usize;
-        let mut i = 0_usize;
-        let mut saved = 0_usize;
-
-        let push_unique = |unique: &mut Vec<u8>, ops: &mut Vec<u32>, slice: &[u8]| {
-            if slice.is_empty() {
-                return;
-            }
-            unique.extend_from_slice(slice);
-            let n = slice.len() as u32;
-            if let Some(last) = ops.last_mut()
-                && (*last & OP_INTERN_BIT) == 0
-            {
-                *last += n;
-            } else {
-                ops.push(n);
-            }
-        };
-
-        fn push_intern(
-            pool: &mut Vec<Arc<[u8]>>,
-            pool_idx: &mut std::collections::HashMap<*const u8, u32>,
-            ops: &mut Vec<u32>,
-            shared: Arc<[u8]>,
-        ) {
-            let ptr = shared.as_ptr();
-            let idx = *pool_idx.entry(ptr).or_insert_with(|| {
-                let id = pool.len() as u32;
-                pool.push(shared);
-                id
-            });
-            ops.push(OP_INTERN_BIT | idx);
-        }
-
-        let flush_gap = |pool_self: &mut Self,
-                         unique: &mut Vec<u8>,
-                         pool: &mut Vec<Arc<[u8]>>,
-                         pool_idx: &mut std::collections::HashMap<*const u8, u32>,
-                         ops: &mut Vec<u32>,
-                         saved: &mut usize,
-                         gap: &[u8]| {
-            if gap.len() >= COMPACT_MIN_STRUCT_INTERN
-                && let Some(shared) = pool_self.get_or_intern(gap, true)
-            {
-                *saved += gap.len();
-                push_intern(pool, pool_idx, ops, shared);
-            } else {
-                push_unique(unique, ops, gap);
-            }
-        };
-
-        while i < data.len() {
-            let Some(q) = memchr::memchr(b'"', &data[i..]) else {
-                break;
-            };
-            let str_start = i + q + 1;
-            let mut j = str_start;
-            let str_end = loop {
-                let Some(off) = memchr::memchr2(b'"', b'\\', &data[j..]) else {
-                    break data.len();
-                };
-                j += off;
-                if data[j] == b'\\' {
-                    j = (j + 2).min(data.len());
-                } else {
-                    break j;
-                }
-            };
-            let str_len = str_end.saturating_sub(str_start);
-            if str_len > 0
-                && str_len <= 40
-                && data[str_start..str_end].iter().any(u8::is_ascii_digit)
-            {
-                // Short digit-bearing token (e.g. tool_use_id, message id):
-                // flush everything since the previous dynamic token as one constant span,
-                // then emit only this dynamic token as unique.
-                flush_gap(
-                    self,
-                    &mut unique,
-                    &mut pool,
-                    &mut pool_idx,
-                    &mut ops,
-                    &mut saved,
-                    &data[cursor..str_start],
-                );
-                push_unique(&mut unique, &mut ops, &data[str_start..str_end]);
-                cursor = str_end;
-            } else if str_len >= COMPACT_MIN_STRUCT_INTERN {
-                let full = &data[str_start..str_end];
-                if str_len >= COMPACT_MIN_INTERN
-                    && let Some(shared) = self.get_or_intern(full, str_len < 512)
-                {
-                    flush_gap(
-                        self,
-                        &mut unique,
-                        &mut pool,
-                        &mut pool_idx,
-                        &mut ops,
-                        &mut saved,
-                        &data[cursor..str_start],
-                    );
-                    saved += str_len;
-                    push_intern(&mut pool, &mut pool_idx, &mut ops, shared);
-                    cursor = str_end;
-                } else if str_len <= 1024 {
-                    // Split around short ASCII digit runs (turn numbers, batch IDs, counts)
-                    // so the surrounding constant spans merge and intern cleanly.
-                    let mut s = str_start;
-                    while s < str_end {
-                        if data[s].is_ascii_digit() {
-                            let d_start = s;
-                            while s < str_end && data[s].is_ascii_digit() {
-                                s += 1;
-                            }
-                            if s - d_start <= 20 {
-                                flush_gap(
-                                    self,
-                                    &mut unique,
-                                    &mut pool,
-                                    &mut pool_idx,
-                                    &mut ops,
-                                    &mut saved,
-                                    &data[cursor..d_start],
-                                );
-                                push_unique(&mut unique, &mut ops, &data[d_start..s]);
-                                cursor = s;
-                            }
-                        } else {
-                            s += 1;
-                        }
-                    }
-                }
-            }
-            i = (str_end + 1).min(data.len());
-        }
-        flush_gap(
-            self,
-            &mut unique,
-            &mut pool,
-            &mut pool_idx,
-            &mut ops,
-            &mut saved,
-            &data[cursor..],
-        );
-        if saved < data.len() / 2 {
-            return None;
-        }
-        let chunk = CompactChunk::from_parts(data.len(), unique, &pool, &ops);
-        let cost = chunk.unique_bytes();
-        if cost * 2 > data.len() || self.compact_bytes + cost > COMPACT_UNIQUE_BUDGET {
-            return None;
-        }
-        self.compact_bytes += cost;
-        Some(Arc::new(chunk))
-    }
-}
-
 enum ExternalChunkSource {
     Wire(Arc<dyn WireChunkStore>),
     Blob(nanocode_sync::ExternalBlob),
     Frame(Arc<nanocode_sync::ExternalBlob>),
-    Compact(Arc<CompactChunk>),
     SectionFrame {
         section: nanocode_sync::SectionBytes,
         range: Range<usize>,
@@ -1101,15 +776,6 @@ impl ExternalChunk {
             id: blob.id(),
             len: blob.len(),
             source: ExternalChunkSource::Blob(blob),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn from_compact(id: u64, compact: Arc<CompactChunk>) -> Self {
-        Self {
-            id,
-            len: compact.len,
-            source: ExternalChunkSource::Compact(compact),
         }
     }
 
@@ -1237,10 +903,6 @@ impl ExternalChunk {
                 let plain = inflate(&frame, self.len)?;
                 String::from_utf8(plain).ok().map(Arc::from)
             }
-            ExternalChunkSource::Compact(compact) => {
-                let plain = compact.read_bytes();
-                String::from_utf8(plain).ok().map(Arc::from)
-            }
             ExternalChunkSource::SectionFrame { section, range, .. } => {
                 let frame = section.read(range.clone())?;
                 let plain = inflate(&frame, self.len)?;
@@ -1255,7 +917,6 @@ impl ExternalChunk {
             ExternalChunkSource::Wire(store) => store.read_range(self.id, range),
             ExternalChunkSource::Blob(_)
             | ExternalChunkSource::Frame(_)
-            | ExternalChunkSource::Compact(_)
             | ExternalChunkSource::SectionFrame { .. } => {
                 self.read()?.get(range).map(str::to_owned)
             }
@@ -1271,7 +932,6 @@ impl ExternalChunk {
                 let frame = blob.read()?;
                 inflate(&frame, self.len)
             }
-            ExternalChunkSource::Compact(compact) => Some(compact.read_bytes()),
             ExternalChunkSource::SectionFrame { section, range, .. } => {
                 let frame = section.read(range.clone())?;
                 inflate(&frame, self.len)
@@ -1301,10 +961,6 @@ impl ExternalChunk {
             ExternalChunkSource::Blob(blob) => {
                 dst.resize(blob.len(), 0);
                 blob.read_at(0, dst)
-            }
-            ExternalChunkSource::Compact(compact) => {
-                compact.write_into(dst);
-                true
             }
             ExternalChunkSource::Frame(blob) => {
                 let Some(frame) = blob.read() else {
@@ -1597,7 +1253,6 @@ pub(crate) struct CachedBody {
     checks: Vec<u64>,
     planted: Option<(usize, usize, usize, u64)>,
     stamp: Option<WireStamp>,
-    intern: InternPool,
 }
 
 impl CachedBody {
@@ -2140,21 +1795,6 @@ impl CachedBody {
                 SealedChunk::External(handle)
             } else if chunk_store.is_none()
                 && spill_wire_chunks()
-                && nanocode_sync::external_store().is_some()
-                && let Some(compact) = self.intern.compact(chunk.as_bytes())
-            {
-                let handle = Arc::new(ExternalChunk::from_compact(id, compact));
-                for (offset, range) in self.tail_ranges.drain(..).enumerate() {
-                    messages[chunk_start + offset].adopt_wire_external(
-                        Arc::clone(&handle),
-                        range.clone(),
-                        &chunk[range],
-                    );
-                }
-                SealedChunk::External(handle)
-            } else if chunk_store.is_none()
-                && spill_wire_chunks()
-                && self.sealed_bytes + chunk.len() > PLAIN_WIRE_RAM_BUDGET
                 && let Some(blob) = nanocode_sync::external_put_uncompressed_raw(chunk.as_bytes())
             {
                 let handle = Arc::new(ExternalChunk::from_blob(blob));

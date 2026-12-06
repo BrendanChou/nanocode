@@ -4500,11 +4500,6 @@ impl transport::layer::BodySource for JoinedSource {
                 self.0.as_slice()
             }
         }
-        thread_local! {
-            static SCRATCH_POOL: std::cell::RefCell<Option<Arc<Vec<u8>>>> =
-                const { std::cell::RefCell::new(None) };
-        }
-
         struct JoinedStream {
             joined: Arc<Joined>,
             step: usize,
@@ -4512,21 +4507,6 @@ impl transport::layer::BodySource for JoinedSource {
             decoder: nanocode_zstd::StreamingDecoder,
         }
 
-        impl Drop for JoinedStream {
-            fn drop(&mut self) {
-                if Arc::strong_count(&self.scratch) == 1
-                    && self.scratch.capacity() > 0
-                    && self.scratch.capacity() <= 384 * 1024
-                {
-                    let recycled = std::mem::replace(&mut self.scratch, Arc::new(Vec::new()));
-                    let _ = SCRATCH_POOL.try_with(|slot| {
-                        if let Ok(mut guard) = slot.try_borrow_mut() {
-                            *guard = Some(recycled);
-                        }
-                    });
-                }
-            }
-        }
         impl nanocode_sync::Stream for JoinedStream {
             type Item = Result<nanocode_bytes::Bytes, transport::layer::Error>;
             fn poll_next(
@@ -4621,24 +4601,10 @@ impl transport::layer::BodySource for JoinedSource {
                 }
             }
         }
-        let has_external = self
-            .0
-            .sealed
-            .iter()
-            .any(|chunk| matches!(chunk, wire_cache::SealedChunk::External(_)));
-        let scratch = if has_external {
-            SCRATCH_POOL
-                .try_with(|slot| slot.try_borrow_mut().ok().and_then(|mut g| g.take()))
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| Arc::new(Vec::with_capacity(288 * 1024)))
-        } else {
-            Arc::new(Vec::new())
-        };
         Box::pin(JoinedStream {
             joined: Arc::clone(&self.0),
             step: 0,
-            scratch,
+            scratch: Arc::new(Vec::new()),
             decoder: nanocode_zstd::StreamingDecoder::default(),
         })
     }
