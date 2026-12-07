@@ -855,4 +855,41 @@ mod tests {
             Some("max")
         );
     }
+
+    #[test]
+    fn openai_effort_matrix_emits_reasoning_effort_for_gpt62_models() {
+        let models = ["gpt-6.2-astra", "gpt-6.2-sol"];
+        let levels = [
+            (Thinking::Medium, "medium"),
+            (Thinking::High, "high"),
+            (Thinking::Xhigh, "xhigh"),
+        ];
+        let messages = vec![PiMessage::user_text("solve the task")];
+
+        for model in models {
+            for (thinking, expected) in levels {
+                for subscription in [false, true] {
+                    let endpoint = OpenAiEndpoint {
+                        subscription,
+                        ..OpenAiEndpoint::default()
+                    };
+                    let body = build_request_body(
+                        &endpoint,
+                        OpenAiRequestOptions {
+                            model,
+                            session_id: "sess-effort",
+                            thinking,
+                            max_output_tokens: Some(16_384),
+                        },
+                        "system",
+                        &messages,
+                        &[],
+                    );
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["reasoning"]["effort"], expected);
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                }
+            }
+        }
+    }
 }

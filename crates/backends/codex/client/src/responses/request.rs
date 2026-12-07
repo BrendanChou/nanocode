@@ -1702,4 +1702,87 @@ mod tests {
             assert!(!render_parallel_tool_calls(model, Vec::new()));
         }
     }
+
+    #[test]
+    fn effort_matrix_emits_wire_parameters_for_openai_and_anthropic_models() {
+        let levels = [
+            (Thinking::Medium, "medium"),
+            (Thinking::High, "high"),
+            (Thinking::Xhigh, "xhigh"),
+        ];
+        let user = [ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::input_text("solve the task")],
+        )];
+
+        for model in [Model::Astra62, Model::Sol62] {
+            for (thinking, expected) in levels {
+                assert!(model.supports_thinking(thinking));
+                let mut config = ModelConfig::for_sim(model);
+                config.thinking = thinking;
+                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
+                    .expect("prefix serializes");
+                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
+                let template = RenderTemplate::resolve(
+                    &config,
+                    model,
+                    thinking,
+                    config.service_tier,
+                    &profile,
+                )
+                .expect("template resolves");
+                let encoded = template
+                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+                    .expect("request renders");
+                let payload: serde_json::Value =
+                    serde_json::from_str(&encoded).expect("valid json");
+                assert_eq!(payload["model"], model.as_str());
+                assert_eq!(payload["reasoning"]["effort"], expected);
+            }
+        }
+
+        for model_id in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+            let model: Model = model_id.parse().expect("custom model parses");
+            for (thinking, expected) in levels {
+                assert!(model.supports_thinking(thinking));
+                let mut config = ModelConfig::for_sim(model);
+                config.thinking = thinking;
+                let prefix = shared_request_prefix("cache-key", Vec::new(), "system")
+                    .expect("prefix serializes");
+                let profile = RequestProfile::new("sess-effort", "cache-key", prefix);
+                let template = RenderTemplate::resolve(
+                    &config,
+                    model,
+                    thinking,
+                    config.service_tier,
+                    &profile,
+                )
+                .expect("template resolves");
+                let encoded = template
+                    .render(ResponsesInput::new(profile.prefix(), &user, None), None, 1)
+                    .expect("request renders");
+                let responses_payload: serde_json::Value =
+                    serde_json::from_str(&encoded).expect("valid json");
+                assert_eq!(responses_payload["reasoning"]["effort"], expected);
+
+                for subscription in [false, true] {
+                    let (anthropic_json, _, _) =
+                        crate::client::transport::anthropic::translate_request(
+                            &encoded,
+                            subscription,
+                        )
+                        .expect("translates to anthropic");
+                    let payload: serde_json::Value =
+                        serde_json::from_str(&anthropic_json).expect("valid json");
+                    assert_eq!(payload["model"], model_id);
+                    assert_eq!(payload["output_config"]["effort"], expected);
+                    assert_eq!(payload["thinking"]["type"], "adaptive");
+                    assert_eq!(
+                        payload["context_management"]["edits"][0]["type"],
+                        "clear_thinking_20251015"
+                    );
+                }
+            }
+        }
+    }
 }

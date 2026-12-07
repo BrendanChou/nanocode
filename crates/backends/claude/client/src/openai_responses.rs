@@ -1473,4 +1473,28 @@ mod tests {
             .expect("stream_response should not reject non-SSE content-type header");
         drop(stream);
     }
+
+    #[test]
+    fn effort_matrix_maps_medium_high_xhigh_for_gpt62_models() {
+        for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+            for effort in ["medium", "high", "xhigh"] {
+                for subscription in [false, true] {
+                    let req = json!({
+                        "model": model,
+                        "max_tokens": 16_384,
+                        "messages": [{"role": "user", "content": "solve the task"}],
+                        "thinking": {"type": "adaptive", "display": "omitted"},
+                        "output_config": {"effort": effort}
+                    });
+                    let raw = serde_json::to_vec(&req).expect("serialize request");
+                    let built = build_request_body(&raw, "sess_effort", subscription, true)
+                        .expect("request body builds");
+                    let body: Value = serde_json::from_slice(&built).expect("parse built body");
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["reasoning"]["effort"], effort);
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                }
+            }
+        }
+    }
 }

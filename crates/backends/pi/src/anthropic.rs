@@ -930,3 +930,50 @@ pub async fn run_stream(
         return state.finish();
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn anthropic_effort_matrix_emits_adaptive_thinking_and_output_config() {
+        assert!(DEFAULT_ANTHROPIC_BETAS.contains("effort-2025-11-24"));
+        assert!(SUBSCRIPTION_ANTHROPIC_BETAS.contains("effort-2025-11-24"));
+
+        let models = ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"];
+        let levels = [
+            (Thinking::Medium, "medium"),
+            (Thinking::High, "high"),
+            (Thinking::Xhigh, "xhigh"),
+        ];
+        let messages = vec![PiMessage::user_text("solve the task")];
+
+        for model in models {
+            for (thinking, expected) in levels {
+                for is_subscription in [false, true] {
+                    let body = build_request_with_options(
+                        model,
+                        "system",
+                        &messages,
+                        &[],
+                        thinking,
+                        16_384,
+                        is_subscription,
+                        AnthropicRequestOptions {
+                            headless: true,
+                            cache_one_hour: false,
+                        },
+                    );
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["output_config"]["effort"], expected);
+                    assert_eq!(body["thinking"]["type"], "adaptive");
+                    assert_eq!(body["thinking"]["display"], "omitted");
+                    assert_eq!(
+                        body["context_management"]["edits"][0]["type"],
+                        "clear_thinking_20251015"
+                    );
+                }
+            }
+        }
+    }
+}

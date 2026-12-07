@@ -106,6 +106,24 @@ fn turn_recovery_prompt(
     None
 }
 
+fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) -> Value {
+    let reasoning_mode = if thinking == Thinking::None {
+        "disabled"
+    } else {
+        match provider {
+            ProviderKind::Anthropic => "adaptive",
+            ProviderKind::OpenAi => "standard",
+        }
+    };
+    json!({
+        "model": model,
+        "reasoning_mode": reasoning_mode,
+        "effort": thinking.as_str(),
+        "transport": provider.transport_label(),
+        "orchestration": FAMILY,
+    })
+}
+
 pub struct DriverConfig {
     pub session_id: String,
     pub lineage: Lineage,
@@ -827,11 +845,7 @@ impl Inner {
         emit_event(
             &events,
             AgentEventKind::RunStarted,
-            json!({
-                "model": self.model_name(),
-                "transport": provider.transport_label(),
-                "orchestration": FAMILY,
-            }),
+            run_started_payload(self.model_name(), provider, self.thinking()),
         );
 
         let request_id_str = prompt.request_id.clone().unwrap_or_default();
@@ -1973,5 +1987,31 @@ mod tests {
             .ok()
             .expect("unpinned session may have no tools");
         assert!(local_specs.is_empty());
+    }
+
+    #[test]
+    fn effort_matrix_run_started_payload_reports_effort_for_all_models_and_levels() {
+        let models = [
+            ("gpt-6.2-astra", ProviderKind::OpenAi, "standard"),
+            ("gpt-6.2-sol", ProviderKind::OpenAi, "standard"),
+            ("claude-opus-5-5", ProviderKind::Anthropic, "adaptive"),
+            ("claude-sonnet-5-5", ProviderKind::Anthropic, "adaptive"),
+            ("claude-fable-5-2", ProviderKind::Anthropic, "adaptive"),
+        ];
+        let levels = [
+            (Thinking::Medium, "medium"),
+            (Thinking::High, "high"),
+            (Thinking::Xhigh, "xhigh"),
+        ];
+        for (model, provider, expected_mode) in models {
+            for (thinking, expected_effort) in levels {
+                let payload = run_started_payload(model, provider, thinking);
+                assert_eq!(payload["model"], model);
+                assert_eq!(payload["effort"], expected_effort);
+                assert_eq!(payload["reasoning_mode"], expected_mode);
+                assert_eq!(payload["transport"], provider.transport_label());
+                assert_eq!(payload["orchestration"], FAMILY);
+            }
+        }
     }
 }
