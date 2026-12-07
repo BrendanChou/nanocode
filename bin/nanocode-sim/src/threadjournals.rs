@@ -23,6 +23,7 @@ const REOPEN_PPM: u64 = 60_000;
 #[derive(Clone, Default)]
 struct Oracle {
     cells: BTreeMap<(String, u64), Vec<CellJournalUpdate>>,
+    unwritten: BTreeMap<(String, u64), Vec<CellJournalUpdate>>,
     stored: BTreeMap<String, String>,
 }
 
@@ -30,6 +31,7 @@ impl Oracle {
     fn save(&mut self, update: CellJournalUpdate) -> Result<(), String> {
         let key = (update.session_id.clone(), update.cell_id);
         if update.header.is_some() {
+            self.written(&key.0);
             self.cells.insert(key, vec![update]);
             return Ok(());
         }
@@ -40,11 +42,24 @@ impl Oracle {
             ));
         };
         updates.push(update);
+        self.written(&key.0);
         Ok(())
     }
 
+    fn written(&mut self, session_id: &str) {
+        self.unwritten.retain(|(session, _), _| session != session_id);
+    }
+
     fn forget(&mut self, session_id: &str, cell_id: u64) {
-        self.cells.remove(&(session_id.to_owned(), cell_id));
+        let key = (session_id.to_owned(), cell_id);
+        let Some(updates) = self.cells.remove(&key) else {
+            return;
+        };
+        if updates.iter().any(|update| update.finished) {
+            self.unwritten.insert(key, updates);
+        } else {
+            self.written(session_id);
+        }
     }
 
     fn load(&self, session_id: &str) -> Vec<CellJournal> {
@@ -97,7 +112,14 @@ fn reopened(world: &World, sides: Sides) -> Option<Sides> {
     let store = sides.store;
     let oracle = sides.oracle;
     drop(sides.sink);
-    open_sides(world, store, oracle)
+    let mut sides = open_sides(world, store, oracle)?;
+    let unwritten = std::mem::take(&mut sides.oracle.unwritten);
+    for ((session, cell), updates) in unwritten {
+        if let Some(Ok(Some(_))) = driven(world, "a load", sides.sink.load_cell(&session, cell)) {
+            sides.oracle.cells.insert((session, cell), updates);
+        }
+    }
+    Some(sides)
 }
 
 fn header(rng: &mut Rng, cell: u64) -> CellJournalHeader {
