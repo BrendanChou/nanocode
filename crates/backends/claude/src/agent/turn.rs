@@ -295,22 +295,26 @@ pub(super) fn call_tool<'a>(
 const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
 
-fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
+pub(super) fn auto_compact_retain_start(messages: &[HistoryMessage]) -> Option<usize> {
     if messages.len() <= AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES {
         return None;
     }
     let mut kept_tokens = 0_u64;
+    let mut assistant_best = None;
     for index in (AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES..messages.len()).rev() {
         let message = &messages[index];
         kept_tokens = kept_tokens.saturating_add((message.json_len() as u64).div_ceil(4));
         if kept_tokens > AUTO_COMPACT_KEEP_RECENT_TOKENS {
-            return None;
+            return assistant_best;
         }
         if message.user_turn_start() {
             return Some(index);
         }
+        if message.role() == Role::Assistant && messages[index - 1].role() != Role::Assistant {
+            assistant_best = Some(index);
+        }
     }
-    None
+    assistant_best
 }
 
 pub(super) fn summarize_locked<'a>(
@@ -878,7 +882,18 @@ mod tests {
             tool_result_msg("t2", "r2"),
             asst_msg("a5"),
         ];
-        assert_eq!(auto_compact_retain_start(&only_tool_results), None);
+        assert_eq!(auto_compact_retain_start(&only_tool_results[..5]), None);
+        assert_eq!(auto_compact_retain_start(&only_tool_results), Some(5));
+        let single_turn_mid = vec![
+            user_msg("u0"),
+            asst_msg("a1"),
+            tool_result_msg("t1", "r1"),
+            asst_msg("a3"),
+            tool_result_msg("t2", "r2"),
+            asst_msg("a5"),
+            tool_result_msg("t3", "r3"),
+        ];
+        assert_eq!(auto_compact_retain_start(&single_turn_mid), Some(5));
 
         let big = "x".repeat(25_000 * 4);
         let over_budget = vec![

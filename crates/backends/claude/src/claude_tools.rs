@@ -708,7 +708,6 @@ fn catalog(
     cell_yield: Option<std::time::Duration>,
     watches: Option<Option<&Arc<Watches>>>,
 ) -> Result<ClaudeTools> {
-    let direct = watches.is_some();
     for definition in flatten(runtime.model_specs(session_id)) {
         let strict = match &definition {
             RuntimeDefinition::Function {
@@ -740,12 +739,6 @@ fn catalog(
                 ..
             } => {
                 let call = Call::Function(Arc::from(name.as_ref()));
-                let description = match direct && &*name == "Bash" {
-                    true => nanocode_backend_claude_tools::upstream::tool("Bash")
-                        .description
-                        .clone(),
-                    false => description,
-                };
                 (name, description, parameters, call)
             }
             RuntimeDefinition::ToolSearch {

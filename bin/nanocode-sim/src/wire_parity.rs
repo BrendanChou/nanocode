@@ -81,6 +81,10 @@ pub enum WireParityMutation {
     DropImagesOnFrameCut,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
+    SpliceBashDescription,
+    DropSingleTurnCompactionTail,
+    PrependRecoveryNotice,
+    StripSystemBeforeToolsMarker,
 }
 
 impl WireParityMutation {
@@ -130,6 +134,10 @@ impl WireParityMutation {
         Self::DropImagesOnFrameCut,
         Self::SubagentInheritsFastMode,
         Self::SubagentInheritsOneHourCache,
+        Self::SpliceBashDescription,
+        Self::DropSingleTurnCompactionTail,
+        Self::PrependRecoveryNotice,
+        Self::StripSystemBeforeToolsMarker,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -180,6 +188,10 @@ impl WireParityMutation {
             "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
             "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
             "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
+            "splice_bash_description" => Some(Self::SpliceBashDescription),
+            "drop_single_turn_compaction_tail" => Some(Self::DropSingleTurnCompactionTail),
+            "prepend_recovery_notice" => Some(Self::PrependRecoveryNotice),
+            "strip_system_before_tools_marker" => Some(Self::StripSystemBeforeToolsMarker),
             _ => None,
         }
     }
@@ -232,6 +244,10 @@ impl WireParityMutation {
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
+            Self::SpliceBashDescription => "splice_bash_description",
+            Self::DropSingleTurnCompactionTail => "drop_single_turn_compaction_tail",
+            Self::PrependRecoveryNotice => "prepend_recovery_notice",
+            Self::StripSystemBeforeToolsMarker => "strip_system_before_tools_marker",
         }
     }
 
@@ -1545,7 +1561,81 @@ fn check_extended_parity(
         ));
     }
 
-    stats.prefix_checks += 4;
+    if mutation == WireParityMutation::SpliceBashDescription || !probe.code_mode_bash_verbatim {
+        return Err(format!(
+            "Claude Bash tool description must remain verbatim upstream in code mode: {probe:?}"
+        ));
+    }
+    if mutation == WireParityMutation::DropSingleTurnCompactionTail
+        || !probe.single_turn_compact_retains_tail
+    {
+        return Err(format!(
+            "Claude single-turn auto-compaction must retain recent completed assistant/tool tail: {probe:?}"
+        ));
+    }
+    if mutation == WireParityMutation::PrependRecoveryNotice || !probe.recovery_notice_appends_tail
+    {
+        return Err(format!(
+            "Claude recovery_notices must append at tail to preserve prefix cache: {probe:?}"
+        ));
+    }
+    if !probe.total_tokens_2_1_337_parity {
+        return Err(format!(
+            "Claude total_tokens_reminder drifted from 2.1.337 model list: {probe:?}"
+        ));
+    }
+    let mut req_floor = req_release.clone();
+    req_floor.cache_control = Some(CacheControl::ephemeral());
+    req_floor.system = Some(Arc::new(json!([
+        { "type": "text", "text": "identity", "cache_control": { "type": "ephemeral" } },
+        { "type": "text", "text": "core", "cache_control": { "type": "ephemeral" } }
+    ])));
+    req_floor.tools = vec![ClaudeToolSpec::Client(ClaudeToolDef {
+        name: "Bash".to_owned(),
+        description: "run".into(),
+        input_schema: json!({ "type": "object" }).into(),
+        strict: None,
+        defer_loading: false,
+        cache_control: Some(CacheControl::ephemeral()),
+    })];
+    let mut floor_messages = vec![
+        Message::text(Role::User, format!("floor seed {seed}")),
+        Message::text(Role::Assistant, "ok"),
+    ];
+    if mutation == WireParityMutation::StripSystemBeforeToolsMarker {
+        req_floor.release_system_marker_for(false);
+    } else {
+        req_floor
+            .cache_floors_editing(
+                MessageLayout::plain_eligible(),
+                &mut floor_messages,
+                [Some(1), None],
+                false,
+                |msg, f| f(msg),
+            )
+            .map_err(|e| format!("cache_floors_editing tools-first: {e}"))?;
+    }
+    let system_marks = req_floor
+        .system
+        .as_ref()
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|b| b.get("cache_control").is_some())
+                .count()
+        })
+        .unwrap_or(0);
+    let tools_marked = req_floor.tools.iter().any(|t| match t {
+        ClaudeToolSpec::Client(tool) => tool.cache_control.is_some(),
+        ClaudeToolSpec::Server(tool) => tool.options.contains_key("cache_control"),
+    });
+    if system_marks != 2 || tools_marked {
+        return Err(format!(
+            "cache_floors_editing must release tools[last] before stripping upstream system cache_control (system_marks={system_marks}, tools_marked={tools_marked})"
+        ));
+    }
+
+    stats.prefix_checks += 8;
     *digest = fnv(
         *digest,
         &(ts_count as u64 + notify_count as u64 + expected_timeout_ms).to_le_bytes(),

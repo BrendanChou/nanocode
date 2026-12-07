@@ -41,10 +41,6 @@ const SHELL_SIGNAL_STATUS: i32 = 128;
 const TIMED_OUT_STATUS: i32 = SHELL_SIGNAL_STATUS + 15;
 const ERROR_CHARS: usize = 10_000;
 const ERROR_CHARS_SLACK: usize = 1_024;
-const UPSTREAM_TIMEOUT: &str = "max 600000 for a foreground command.";
-const NESTED_TIMEOUT: &str = " A call from an exec cell without `timeout` waits that maximum instead, because the cell yields on its own clock; a foreground command that reaches its `timeout` moves to the background and keeps running, and a foreground `timeout` above that maximum counts as that maximum. With `run_in_background`, `timeout` goes up to the background maximum below instead, and a command without one is stopped at the background default, so give a long build or job a `timeout` that covers all of it.";
-const UPSTREAM_BACKGROUND: &str = "No `&` needed.";
-const NESTED_BACKGROUND: &str = " From an exec cell, the end of such a command, or of one moved to the background at its `timeout`, makes the exec or wait call that is waiting return at once, even one whose script sleeps on a timer. A command you put in the background yourself with `&` or `nohup` is not followed: nothing reports its end, so waiting for it is a guess.";
 
 type Outcome = Result<BashResult, String>;
 
@@ -1186,7 +1182,6 @@ pub(super) fn install(
     session: Option<SessionEnvironment>,
     jobs: Arc<Jobs>,
     process: Arc<dyn nanocode_process_contracts::ForegroundExecutor>,
-    code_mode: bool,
 ) -> ToolsBuilder {
     let executor = LocalBash {
         cwd,
@@ -1198,7 +1193,6 @@ pub(super) fn install(
         bash: ClaudeBash::new(executor.clone()),
         jobs: executor.jobs.clone(),
         session,
-        code_mode,
     });
     tools.tool(TaskStopTool {
         jobs: executor.jobs,
@@ -1208,28 +1202,13 @@ struct BashTool {
     bash: ClaudeBash<LocalBash>,
     jobs: Arc<Jobs>,
     session: Option<SessionEnvironment>,
-    code_mode: bool,
 }
 impl Tool for BashTool {
     fn definition(&self) -> ToolDefinition {
         let upstream = nanocode_backend_claude_tools::upstream::tool("Bash");
-        let (before, after) = upstream
-            .description
-            .split_once(UPSTREAM_TIMEOUT)
-            .expect("upstream Bash timeout sentence");
-        let (between, after) = after
-            .split_once(UPSTREAM_BACKGROUND)
-            .expect("upstream Bash background sentence");
-        let (timeout, background) = if self.code_mode {
-            (NESTED_TIMEOUT, NESTED_BACKGROUND)
-        } else {
-            ("", "")
-        };
         ToolDefinition::function(
             "Bash",
-            format!(
-                "{before}{UPSTREAM_TIMEOUT}{timeout}{between}{UPSTREAM_BACKGROUND}{background}{after}"
-            ),
+            upstream.description.clone(),
             upstream.input_schema(),
         )
         .with_output_schema(super::claude_output::schema("Bash"))

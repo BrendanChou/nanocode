@@ -2074,15 +2074,29 @@ impl MessagesRequest {
         let mut spare = match room(self) {
             Ok(spare) => spare,
             Err(err) => {
-                let system = self.system.clone();
-                if self.release_system_marker_for(subscription) {
-                    room(self)?
+                if self.release_tools_marker()
+                    && let Ok(spare) = room(self)
+                {
+                    spare
                 } else {
-                    self.system = system;
-                    return Err(err);
+                    let system = self.system.clone();
+                    if self.release_system_marker_for(subscription) {
+                        room(self)?
+                    } else {
+                        self.system = system;
+                        return Err(err);
+                    }
                 }
             }
         };
+        while blocks.len() > spare && self.release_tools_marker() {
+            let next = room(self)?;
+            if next > spare {
+                spare = next;
+            } else {
+                break;
+            }
+        }
         if blocks.len() > spare {
             let system = self.system.clone();
             if self.release_system_marker_for(subscription) && room(self)? > spare {
@@ -2097,6 +2111,20 @@ impl MessagesRequest {
             })?;
         }
         Ok(())
+    }
+
+    #[doc(hidden)]
+    pub fn release_tools_marker(&mut self) -> bool {
+        for tool in self.tools.iter_mut().rev() {
+            let removed = match tool {
+                ClaudeToolSpec::Client(tool) => tool.cache_control.take().is_some(),
+                ClaudeToolSpec::Server(tool) => tool.options.remove("cache_control").is_some(),
+            };
+            if removed {
+                return true;
+            }
+        }
+        false
     }
 
     #[doc(hidden)]

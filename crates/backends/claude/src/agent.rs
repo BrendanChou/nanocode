@@ -3340,9 +3340,7 @@ impl Conversation {
                         |block| matches!(block, ContentBlock::Text { text, .. } if text == notice),
                     )
             }) {
-                messages
-                    .vec_mut()
-                    .insert(0, Message::text(Role::User, notice).into());
+                messages.push(Message::text(Role::User, notice).into());
             }
         }
         messages
@@ -8515,6 +8513,10 @@ pub struct ClaudeParityProbe {
     pub folded_effort_restored: bool,
     pub headless_idle_keepalive_stopped: bool,
     pub upstream_prompts_preserved: bool,
+    pub code_mode_bash_verbatim: bool,
+    pub single_turn_compact_retains_tail: bool,
+    pub recovery_notice_appends_tail: bool,
+    pub total_tokens_2_1_337_parity: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8824,6 +8826,65 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         checked.description == orig.description
     });
     let upstream_prompts_preserved = system_preserved && bash_preserved;
+    let code_mode_bash_verbatim = crate::defaults::hand_tools(std::env::temp_dir())
+        .ok()
+        .and_then(|tools| {
+            tools.registered_tools().find_map(|tool| {
+                let def = tool.definition();
+                (def.name() == "Bash").then(|| def.description().to_owned())
+            })
+        })
+        .is_some_and(|desc| {
+            desc.as_str() == &*nanocode_backend_claude_tools::upstream::tool("Bash").description
+        })
+        && crate::instructions::CODE_MODE.contains("7200000")
+        && crate::instructions::CODE_MODE.contains("run_in_background");
+    let tool_res = |id: &str, text: &str| -> HistoryMessage {
+        Message {
+            role: Role::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: id.to_owned(),
+                content: ToolResultContent::Text(text.to_owned()),
+                is_error: None,
+                extra: std::collections::BTreeMap::new(),
+            }],
+            output_config: None,
+        }
+        .into()
+    };
+    let single_turn_mid = vec![
+        Message::text(Role::User, "u0").into(),
+        Message::text(Role::Assistant, "a1").into(),
+        tool_res("t1", "r1"),
+        Message::text(Role::Assistant, "a3").into(),
+        tool_res("t2", "r2"),
+        Message::text(Role::Assistant, "a5").into(),
+        tool_res("t3", "r3"),
+    ];
+    let single_turn_compact_retains_tail = turn::auto_compact_retain_start(&single_turn_mid)
+        == Some(5)
+        && turn::auto_compact_retain_start(&single_turn_mid[..5]).is_none();
+    let mut conv = Conversation::default();
+    conv.messages.push(Message::text(Role::User, "u0").into());
+    conv.messages
+        .push(Message::text(Role::Assistant, "a1").into());
+    conv.recovery_notices
+        .push("Harness recovery notice: test".to_owned());
+    let packed = conv.packed_into(history::History::default());
+    let recovery_notice_appends_tail = packed.len() == 3
+        && packed[0].role() == Role::User
+        && packed[1].role() == Role::Assistant
+        && packed[2].view().content.iter().any(|block| {
+            matches!(
+                block,
+                ContentBlock::Text { text, .. } if text == "Harness recovery notice: test"
+            )
+        });
+    let total_tokens_2_1_337_parity =
+        crate::environment::total_tokens_reminder("claude-haiku-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-opus-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-sonnet-5-5", true)
+            && !crate::environment::total_tokens_reminder("claude-fable-5-2", true);
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8851,6 +8912,10 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         folded_effort_restored,
         headless_idle_keepalive_stopped,
         upstream_prompts_preserved,
+        code_mode_bash_verbatim,
+        single_turn_compact_retains_tail,
+        recovery_notice_appends_tail,
+        total_tokens_2_1_337_parity,
     })
 }
 
