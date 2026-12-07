@@ -93,6 +93,32 @@ impl GateStore for Paced {
         })
     }
 
+    fn next_epoch(&self, current: u64) -> Option<u64> {
+        self.inner.next_epoch(current)
+    }
+
+    fn claim_and_append<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Head,
+        gate: &'a Encoded,
+        templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            Yield(false).await;
+            self.writes.fetch_add(1, Ordering::AcqRel);
+            self.landed(Step::Claim);
+            Yield(false).await;
+            let appended = self
+                .inner
+                .claim_and_append(session, expected, gate, templates, uploads)
+                .await;
+            self.landed(Step::Append);
+            appended
+        })
+    }
+
     fn append<'a>(
         &'a self,
         session: &'a Session,

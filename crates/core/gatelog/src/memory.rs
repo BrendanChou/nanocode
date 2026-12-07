@@ -165,7 +165,17 @@ impl MemoryGates {
         })
     }
 
-    fn append_now(&self, session: &Session, head: Head, gate: &Encoded) -> Result<Head, GateError> {
+    /// Appends `gate` at `head`.  With `claimed`, the session's tip must
+    /// still be exactly the head the writer read, and the claim that bumps
+    /// its epoch lands with the gate, so a writer that read an older head
+    /// is refused without fencing the writer that moved it.
+    fn append_now(
+        &self,
+        session: &Session,
+        head: Head,
+        gate: &Encoded,
+        claimed: Option<Head>,
+    ) -> Result<Head, GateError> {
         let fault = self.take_fault();
         if fault == Fault::Before {
             return Err(GateError::Uncertain);
@@ -174,13 +184,28 @@ impl MemoryGates {
         let key = session.key();
         let next = head.after(gate.header.kind, seq);
         let committed = self.memory.modify(|memory| {
-            let Some(tip) = memory.heads.get(&key).copied() else {
-                return Err(GateError::Backend(StoreError::NotCommitted(
-                    "the session was never claimed".to_owned(),
-                )));
+            let tip = match (memory.heads.get(&key).copied(), claimed) {
+                (Some(tip), _) => tip,
+                (None, Some(_)) => Tip {
+                    head: Head::default(),
+                    check: None,
+                },
+                (None, None) => {
+                    return Err(GateError::Backend(StoreError::NotCommitted(
+                        "the session was never claimed".to_owned(),
+                    )));
+                }
             };
-            if tip.head.epoch != head.epoch || tip.head.last != head.last || seq != head.next() {
+            let epoch = claimed.map_or(head.epoch, |read| read.epoch);
+            if claimed.is_some_and(|read| tip.head.root != read.root)
+                || tip.head.epoch != epoch
+                || tip.head.last != head.last
+                || seq != head.next()
+            {
                 return Err(GateError::Fenced { head: tip.head });
+            }
+            if claimed.is_some() {
+                memory.names.insert(key, session.id().to_owned());
             }
             if gate.header.epoch != head.epoch {
                 return Err(GateError::Fenced { head: tip.head });
@@ -519,7 +544,33 @@ impl GateStore for MemoryGates {
         head: Head,
         gate: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(async move { self.append_now(session, head, gate) })
+        Box::pin(async move { self.append_now(session, head, gate, None) })
+    }
+
+    fn next_epoch(&self, current: u64) -> Option<u64> {
+        current.checked_add(1)
+    }
+
+    fn claim_and_append<'a>(
+        &'a self,
+        session: &'a Session,
+        expected: Head,
+        gate: &'a Encoded,
+        _templates: &'a [Hash],
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> StoreFuture<'a, Result<Head, GateError>> {
+        Box::pin(async move {
+            let epoch = expected.epoch.checked_add(1).ok_or_else(|| {
+                GateError::Backend(StoreError::Backend("session epoch overflowed".to_owned()))
+            })?;
+            for (digest, body) in uploads {
+                self.put_template(digest, body)
+                    .await
+                    .map_err(GateError::Backend)?;
+            }
+            let head = Head { epoch, ..expected };
+            self.append_now(session, head, gate, Some(expected))
+        })
     }
 
     fn live<'a>(
