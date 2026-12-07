@@ -56,6 +56,12 @@ struct Allowed {
 
 const ALLOWED: &[Allowed] = &[
     Allowed {
+        path: "crates/backends/claude/src/agent.rs",
+        call: "nanocode_executor::Builder",
+        uses: 1,
+        why: "a native unit test builds the current_thread runtime that build_inner's session owner is spawned on; unit tests install no host",
+    },
+    Allowed {
         path: "crates/core/sync/src/backoff.rs",
         call: "Instant::now",
         uses: 2,
