@@ -188,6 +188,10 @@ impl Extract for ClaudeExtract {
         }
     }
 
+    fn settled_call(&self, decision: &RawValue) -> Option<String> {
+        self.messages.settled_call(decision)
+    }
+
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
         self.messages.compaction(decision, response)
     }

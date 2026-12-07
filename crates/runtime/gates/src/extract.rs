@@ -100,6 +100,10 @@ pub trait Extract: Send + Sync {
         Decided::Template
     }
 
+    fn settled_call(&self, _decision: &RawValue) -> Option<String> {
+        None
+    }
+
     /// Transcript items from a spliced harness decision (migration seed).
     fn spliced(&self, _decision: &RawValue) -> Vec<serde_json::Value> {
         Vec::new()
@@ -694,6 +698,18 @@ impl Extract for Messages {
         } else {
             Decided::Template
         }
+    }
+
+    fn settled_call(&self, decision: &RawValue) -> Option<String> {
+        let value: Value = serde_json::from_str(decision.get()).ok()?;
+        let block = value.get("rendered")?;
+        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
+            return None;
+        }
+        block
+            .get("tool_use_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
     }
 
     fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {

@@ -129,7 +129,7 @@ impl GateTask {
     }
 
     pub async fn tool_uses(&self, extract: Arc<dyn Extract>) -> Result<(), GatesError> {
-        owned!(self, |session| session.tool_uses(&*extract))
+        owned!(self, |session| session.tool_uses(&*extract).await)
     }
 
     pub async fn ack(&self) -> Result<Option<Committed>, GatesError> {

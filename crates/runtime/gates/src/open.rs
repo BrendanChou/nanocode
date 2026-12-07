@@ -372,6 +372,7 @@ impl GateSession {
         tools: &dyn Tools,
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
+        self.reconcile_settled(extract).await?;
         let unresolved = self.unresolved()?;
         let replayable = if unresolved.is_empty() {
             std::collections::HashSet::new()
@@ -755,10 +756,7 @@ impl GateSession {
                 content,
             } => {
                 let (call, block, status) = (*call, *block, *status);
-                // Stale recovery results from an earlier settled round (written before
-                // open_calls_with scoped to the latest Entry::Output) do not belong to the
-                // current round and would fail fold replay.
-                if status == Status::Unknown && call + 1 < walk.state.calls {
+                if call + 1 < walk.state.calls || walk.state.resulted.contains(&(call, block)) {
                     walk.ungated.remove(&(call, block));
                     walk.state.resulted.insert((call, block));
                     return Ok(false);
@@ -800,6 +798,12 @@ impl GateSession {
                 if extract.decided(&decision) == Decided::Template {
                     walk.state.template = Some(digest);
                     walk.state.route = None;
+                }
+                if let Some(id) = extract.settled_call(&decision)
+                    && let Some(at) = walk.state.uses.get(&id).copied()
+                {
+                    walk.ungated.remove(&at);
+                    walk.state.resulted.insert(at);
                 }
                 walk.push(out, Fact::Decision(Decision::Backend(decision)));
             }

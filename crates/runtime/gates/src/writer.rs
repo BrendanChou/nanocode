@@ -850,14 +850,86 @@ impl GateSession {
         Ok(())
     }
 
-    pub fn tool_uses(&mut self, extract: &dyn Extract) -> Result<(), GatesError> {
-        self.tool_table(extract)?;
+    async fn settled_calls(
+        &mut self,
+        extract: &dyn Extract,
+    ) -> Result<std::collections::HashSet<String>, GatesError> {
+        let digests = {
+            let live = self.writer()?.live();
+            let Some(open) = live.gates().last().filter(|gate| gate.kind != Kind::Reply) else {
+                return Ok(std::collections::HashSet::new());
+            };
+            let turn = open.turn;
+            let mut has_effect = false;
+            let mut first_seq = open.seq;
+            for gate in live
+                .gates()
+                .iter()
+                .rev()
+                .take_while(|gate| gate.turn == turn)
+            {
+                first_seq = gate.seq;
+                if gate.kind == Kind::Effect {
+                    has_effect = true;
+                }
+            }
+            if !has_effect {
+                return Ok(std::collections::HashSet::new());
+            }
+            let mut digests = Vec::new();
+            let mut saw_output = false;
+            for entry in live.iter() {
+                if entry.at.seq < first_seq || entry.turn != turn {
+                    continue;
+                }
+                match &entry.entry {
+                    Entry::Output { .. } => {
+                        digests.clear();
+                        saw_output = true;
+                    }
+                    Entry::Template(digest) if saw_output => {
+                        digests.push(*digest);
+                    }
+                    _ => {}
+                }
+            }
+            digests
+        };
+        if digests.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let mut settled = std::collections::HashSet::new();
+        for digest in digests {
+            let body = self.template_body(&digest).await?;
+            let text =
+                std::str::from_utf8(&body).map_err(|error| GatesError::Facts(error.to_string()))?;
+            let decision = serde_json::value::RawValue::from_string(text.to_owned())
+                .map_err(|error| GatesError::Facts(error.to_string()))?;
+            if let Some(id) = extract.settled_call(&decision) {
+                settled.insert(id);
+            }
+        }
+        Ok(settled)
+    }
+
+    pub(crate) async fn reconcile_settled(
+        &mut self,
+        extract: &dyn Extract,
+    ) -> Result<(), GatesError> {
         if crate::sim::mutated(crate::sim::Mutation::NativeUsesUnreconciled) {
             return Ok(());
         }
-        self.writing()?
-            .reconcile_uses(|blocks, at| crate::extract::used(extract, blocks, at).is_some());
+        let settled = self.settled_calls(extract).await?;
+        self.writing()?.reconcile_uses(|blocks, at| {
+            crate::extract::used(extract, blocks, at)
+                .is_some_and(|used| !settled.contains(&used.id))
+        });
         Ok(())
+    }
+
+    pub async fn tool_uses(&mut self, extract: &dyn Extract) -> Result<(), GatesError> {
+        self.tool_table(extract)?;
+        self.reconcile_settled(extract).await
     }
 
     pub async fn prefetch(&mut self) -> Result<(), GatesError> {
