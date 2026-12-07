@@ -3401,12 +3401,7 @@ impl ClaudeClient {
         hedge: bool,
     ) -> Result<nanocode_http::types::header::HeaderMap, ClaudeError> {
         if wire.openai {
-            return openai_responses::wire_headers(
-                headers,
-                &self.subscription_session,
-                self.subscription_compatibility,
-                hedge,
-            );
+            return openai_responses::wire_headers(headers, hedge);
         }
         messages_headers(
             headers,
@@ -3429,8 +3424,9 @@ impl ClaudeClient {
         let endpoint = if wire.openai {
             std::borrow::Cow::Owned(openai_responses::endpoint_url(
                 &self.endpoint,
+                &wire.model,
                 self.subscription_compatibility,
-            ))
+            )?)
         } else {
             std::borrow::Cow::Borrowed(&*self.endpoint)
         };
@@ -3444,7 +3440,6 @@ impl ClaudeClient {
             Some(openai_responses::build_request_body(
                 active.sent_body().as_bytes(),
                 &self.subscription_session,
-                self.subscription_compatibility,
                 true,
             )?)
         } else {

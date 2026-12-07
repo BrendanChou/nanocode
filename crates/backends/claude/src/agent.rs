@@ -9120,20 +9120,17 @@ mod durable_prompt_tests {
                         .view()
                         .prepare_cached_wire_stamped(&req, &user, true, None, None)
                         .expect("wire prepares");
-                    for subscription in [false, true] {
-                        let translated =
-                            nanocode_backend_claude_client::openai_responses::build_request_body(
-                                prepared.sent_body().as_bytes(),
-                                "sess",
-                                subscription,
-                                true,
-                            )
-                            .expect("openai body builds");
-                        let body: Value = serde_json::from_slice(&translated).expect("valid json");
-                        assert_eq!(body["model"], model);
-                        assert_eq!(body["reasoning"]["effort"], expected_str);
-                        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
-                    }
+                    let translated =
+                        nanocode_backend_claude_client::openai_responses::build_request_body(
+                            prepared.sent_body().as_bytes(),
+                            "sess",
+                            true,
+                        )
+                        .expect("openai body builds");
+                    let body: Value = serde_json::from_slice(&translated).expect("valid json");
+                    assert_eq!(body["model"], model);
+                    assert_eq!(body["reasoning"]["effort"], expected_str);
+                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
                 }
             }
         });

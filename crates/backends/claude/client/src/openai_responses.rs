@@ -7,11 +7,9 @@ use serde_json::{Map, Value, json};
 use crate::{
     ClaudeError, ClaudeStream, ContentBlock, ContentDelta, FIRST_PARTY_HOST, HEDGE_HEADER,
     MessageChange, MessageResponse, RawInput, Role, SseState, StopReason, StreamEvent, Usage,
-    UsageDelta, redact_error, transport::HttpResponse,
+    UsageDelta, redact_error, sim, transport::HttpResponse,
 };
 
-const OPENAI_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
-const OPENAI_SUBSCRIPTION_RESPONSES_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 const REASONING_SIGNATURE_PREFIX: &str = "nc_openai_reasoning:";
 const SERVER_TOOL_PREFIXES: [&str; 6] = [
@@ -45,37 +43,44 @@ pub fn is_openai_model(model: &str) -> bool {
 }
 
 #[must_use]
-pub fn endpoint_url(configured: &str, subscription: bool) -> String {
+pub fn endpoint_url(
+    configured: &str,
+    model: &str,
+    subscription: bool,
+) -> Result<String, ClaudeError> {
     let trimmed = configured.trim();
-    let anthropic_default = trimmed.is_empty()
-        || nanocode_url::Url::parse(trimmed).is_ok_and(|url| {
-            url.host_str()
-                .is_some_and(|host| host.eq_ignore_ascii_case(FIRST_PARTY_HOST))
-        });
-    if anthropic_default {
-        return if subscription {
-            OPENAI_SUBSCRIPTION_RESPONSES_URL.to_owned()
-        } else {
-            OPENAI_RESPONSES_URL.to_owned()
-        };
+    let host = if trimmed.is_empty() {
+        Some(FIRST_PARTY_HOST.to_owned())
+    } else {
+        nanocode_url::Url::parse(trimmed)
+            .ok()
+            .and_then(|url| url.host_str().map(str::to_owned))
+    };
+    let first_party = host
+        .as_deref()
+        .is_some_and(|host| host.eq_ignore_ascii_case(FIRST_PARTY_HOST));
+    if (first_party || subscription) && !sim::mutated(sim::Mutation::OpenAiFirstPartyRetarget) {
+        return Err(ClaudeError::Protocol(format!(
+            "{model} is an OpenAI model, which this Claude client for {} does not serve: set OPENAI_API_KEY (or OPENAI_BASE_URL) or switch to the Codex harness",
+            host.as_deref().unwrap_or(trimmed)
+        )));
     }
     let base = trimmed
         .strip_suffix("?beta=true")
         .unwrap_or(trimmed)
         .trim_end_matches('/');
-    if base.ends_with("/responses") {
+    Ok(if base.ends_with("/responses") {
         base.to_owned()
     } else if let Some(prefix) = base.strip_suffix("/messages") {
         format!("{prefix}/responses")
     } else {
         format!("{base}/responses")
-    }
+    })
 }
 
 pub fn build_request_body(
     messages_json: &[u8],
     session_id: &str,
-    subscription: bool,
     streaming: bool,
 ) -> Result<Vec<u8>, ClaudeError> {
     let value: Value = serde_json::from_slice(messages_json)?;
@@ -89,7 +94,7 @@ pub fn build_request_body(
         .and_then(Value::as_str)
         .filter(|model| !model.trim().is_empty())
         .ok_or_else(|| ClaudeError::Protocol("OpenAI Responses request missing model".into()))?;
-    let instructions = extract_instructions(req.get("system"), subscription);
+    let instructions = extract_instructions(req.get("system"));
     let messages = req
         .get("messages")
         .and_then(Value::as_array)
@@ -129,11 +134,10 @@ pub fn build_request_body(
         );
     }
     apply_reasoning_fields(&mut body, &req, model, thinking_disabled);
-    if subscription || supports_verbosity(model) {
+    if supports_verbosity(model) {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
     }
-    if !subscription
-        && let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
+    if let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
         && max_tokens > 0
     {
         body.insert(
@@ -144,12 +148,7 @@ pub fn build_request_body(
     serde_json::to_vec(&Value::Object(body)).map_err(ClaudeError::from)
 }
 
-pub fn wire_headers(
-    mut headers: HeaderMap,
-    session_id: &str,
-    subscription: bool,
-    hedge: bool,
-) -> Result<HeaderMap, ClaudeError> {
+pub fn wire_headers(mut headers: HeaderMap, hedge: bool) -> Result<HeaderMap, ClaudeError> {
     if !headers.contains_key(AUTHORIZATION)
         && let Some(api_key) = headers.remove("x-api-key")
     {
@@ -182,18 +181,6 @@ pub fn wire_headers(
             "nanocode/",
             env!("CARGO_PKG_VERSION")
         )));
-    if subscription {
-        headers.insert("originator", HeaderValue::from_static("codex_cli_rs"));
-        if !session_id.is_empty() {
-            let session = HeaderValue::from_str(session_id)
-                .map_err(|_| ClaudeError::Protocol("invalid OpenAI session_id header".into()))?;
-            headers.insert("session_id", session.clone());
-            headers.insert("session-id", session.clone());
-            headers.insert("thread_id", session.clone());
-            headers.insert("thread-id", session.clone());
-            headers.insert("x-client-request-id", session);
-        }
-    }
     if hedge {
         headers.insert(HEDGE_HEADER, HeaderValue::from_static("1"));
     }
@@ -319,7 +306,7 @@ fn apply_reasoning_fields(
     body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
 }
 
-fn extract_instructions(system: Option<&Value>, subscription: bool) -> String {
+fn extract_instructions(system: Option<&Value>) -> String {
     let mut parts = Vec::new();
     match system {
         Some(Value::String(text)) => {
@@ -339,12 +326,7 @@ fn extract_instructions(system: Option<&Value>, subscription: bool) -> String {
         }
         _ => {}
     }
-    let joined = parts.join("\n\n");
-    if joined.is_empty() && subscription {
-        "You are a helpful assistant.".to_owned()
-    } else {
-        joined
-    }
+    parts.join("\n\n")
 }
 
 fn translate_messages(messages: &[Value], model: &str) -> Result<Vec<Value>, ClaudeError> {
@@ -1463,7 +1445,7 @@ mod tests {
     use nanocode_http::types::StatusCode;
 
     #[test]
-    fn subscription_body_includes_reasoning_summary_and_text_verbosity() {
+    fn body_includes_reasoning_context_and_text_verbosity() {
         let req = json!({
             "model": "gpt-6.2-sol",
             "max_tokens": 1024,
@@ -1471,7 +1453,7 @@ mod tests {
             "output_config": {"effort": "high"}
         });
         let raw = serde_json::to_vec(&req).expect("serialize request");
-        let built = build_request_body(&raw, "sess_1", true, true).expect("request body builds");
+        let built = build_request_body(&raw, "sess_1", true).expect("request body builds");
         let body: Value = serde_json::from_slice(&built).expect("parse built body");
         assert_eq!(body["reasoning"]["effort"], "high");
         assert_eq!(body["reasoning"]["context"], "all_turns");
@@ -1516,7 +1498,7 @@ mod tests {
             "output_config": {"effort": "max"}
         });
         let raw = serde_json::to_vec(&req).expect("serialize request");
-        let built = build_request_body(&raw, "sess_api", false, false).expect("request body builds");
+        let built = build_request_body(&raw, "sess_api", false).expect("request body builds");
         let body: Value = serde_json::from_slice(&built).expect("parse built body");
         assert_eq!(body["text"]["verbosity"], "low");
         assert_eq!(body["reasoning"]["effort"], "max");
@@ -1531,22 +1513,20 @@ mod tests {
     fn effort_matrix_maps_medium_high_xhigh_for_gpt62_models() {
         for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
             for effort in ["medium", "high", "xhigh"] {
-                for subscription in [false, true] {
-                    let req = json!({
-                        "model": model,
-                        "max_tokens": 16_384,
-                        "messages": [{"role": "user", "content": "solve the task"}],
-                        "thinking": {"type": "adaptive", "display": "omitted"},
-                        "output_config": {"effort": effort}
-                    });
-                    let raw = serde_json::to_vec(&req).expect("serialize request");
-                    let built = build_request_body(&raw, "sess_effort", subscription, true)
-                        .expect("request body builds");
-                    let body: Value = serde_json::from_slice(&built).expect("parse built body");
-                    assert_eq!(body["model"], model);
-                    assert_eq!(body["reasoning"]["effort"], effort);
-                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
-                }
+                let req = json!({
+                    "model": model,
+                    "max_tokens": 16_384,
+                    "messages": [{"role": "user", "content": "solve the task"}],
+                    "thinking": {"type": "adaptive", "display": "omitted"},
+                    "output_config": {"effort": effort}
+                });
+                let raw = serde_json::to_vec(&req).expect("serialize request");
+                let built =
+                    build_request_body(&raw, "sess_effort", true).expect("request body builds");
+                let body: Value = serde_json::from_slice(&built).expect("parse built body");
+                assert_eq!(body["model"], model);
+                assert_eq!(body["reasoning"]["effort"], effort);
+                assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
             }
         }
     }
