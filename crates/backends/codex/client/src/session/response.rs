@@ -659,7 +659,7 @@ where
     let request = factory.compaction(
         call_index,
         &request_history,
-        compaction::trigger(),
+        compaction::trigger_for(session.model.as_str()),
         session.model,
         session.thinking,
         session.service_tier,

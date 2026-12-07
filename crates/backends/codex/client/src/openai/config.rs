@@ -221,11 +221,10 @@ impl ModelConfig {
             self.websocket_warmup = false;
             if !self.context_window_explicit {
                 self.context_window_tokens =
-                    if crate::client::transport::anthropic::is_claude_5_model(model.as_str()) {
-                        1_000_000
-                    } else {
-                        model.default_context_window_tokens()
-                    };
+                    crate::client::transport::anthropic::default_context_window_tokens(
+                        model.as_str(),
+                    )
+                    .unwrap_or_else(|| model.default_context_window_tokens());
             }
         } else if !self.context_window_explicit {
             self.context_window_tokens = model.default_context_window_tokens();
@@ -293,7 +292,10 @@ impl ModelConfig {
             if !instructions.is_empty() {
                 instructions.push_str("\n\n");
             }
-            instructions.push_str(&format!("Model identity: you are powered by {}.", self.model.as_str()));
+            instructions.push_str(&format!(
+                "Model identity: you are powered by {}.",
+                self.model.as_str()
+            ));
         }
         if self.headless_tuning() {
             if !instructions.is_empty() {

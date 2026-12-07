@@ -47,6 +47,7 @@ pub(crate) async fn connect_socket(
         session_id,
         thread_id,
         turn_state,
+        config.model.uses_responses_lite(),
     )
     .await
 }

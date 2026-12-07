@@ -122,6 +122,15 @@ pub fn local_trigger() -> ResponseItem {
 }
 
 #[must_use]
+pub fn trigger_for(model: &str) -> ResponseItem {
+    if remote_compaction(model) {
+        trigger()
+    } else {
+        local_trigger()
+    }
+}
+
+#[must_use]
 pub fn summary_message(summary: &str) -> ResponseItem {
     user_text(format!("{SUMMARY_PREFIX}\n{summary}"))
 }

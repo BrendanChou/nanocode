@@ -38,6 +38,7 @@ impl ResponsesSocket {
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
+        responses_lite: bool,
     ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
         let request = HostConnectRequest::new_with_thread_id(
             endpoint,
@@ -48,6 +49,11 @@ impl ResponsesSocket {
             thread_id,
             turn_state,
         );
+        let request = if responses_lite {
+            request
+        } else {
+            request.without_responses_lite()
+        };
         let (connection, metadata) = host
             .connect(request)
             .await

@@ -1222,6 +1222,7 @@ pub(crate) struct ResponseCreate<'a> {
     previous_response_id: Option<&'a str>,
     input: RequestInput<'a>,
     tools: Option<Box<RawValue>>,
+    tool_choice: &'static str,
     parallel_tool_calls: bool,
     generate: Option<bool>,
     turn_id: String,
@@ -1276,7 +1277,7 @@ impl Serialize for ResponseCreate<'_> {
             previous_response_id: self.previous_response_id,
             input: &self.input,
             tools: self.tools.as_deref(),
-            tool_choice: "auto",
+            tool_choice: self.tool_choice,
             parallel_tool_calls: self.parallel_tool_calls,
             reasoning: ReasoningControls {
                 mode: template.reasoning_mode.as_deref(),
@@ -1395,9 +1396,8 @@ impl<'a> ResponseCreate<'a> {
         )
     }
 
-    pub(crate) fn without_tools(mut self) -> Self {
-        self.tools = RawValue::from_string("[]".to_owned()).ok();
-        self.parallel_tool_calls = false;
+    pub(crate) const fn with_tool_choice_none(mut self) -> Self {
+        self.tool_choice = "none";
         self
     }
 
@@ -1461,6 +1461,7 @@ impl<'a> ResponseCreate<'a> {
             previous_response_id,
             input: request_input,
             tools,
+            tool_choice: "auto",
             parallel_tool_calls,
             generate,
             turn_id,
@@ -1600,6 +1601,25 @@ pub fn render_json_for_sim(
         ServiceTier::default(),
     );
     let create = ResponseCreate::render(config, policy, canonical, continuation, profile, None)?;
+    let body = create.encode()?;
+    serde_json::from_str(&body)
+}
+
+#[doc(hidden)]
+pub fn render_local_compaction_json_for_sim(
+    config: &ModelConfig,
+    model: crate::client::Model,
+    canonical: ResponsesInput<'_>,
+    profile: &RequestProfile,
+) -> Result<serde_json::Value, serde_json::Error> {
+    let policy = CreatePolicy::new(
+        crate::client::ResponsesTransport::Https,
+        model,
+        Thinking::Medium,
+        ServiceTier::default(),
+    );
+    let create = ResponseCreate::render(config, policy, canonical, None, profile, None)?
+        .with_tool_choice_none();
     let body = create.encode()?;
     serde_json::from_str(&body)
 }

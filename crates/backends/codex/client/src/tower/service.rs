@@ -902,7 +902,7 @@ impl ResponsesService {
                 .map_err(ResponsesError::EncodeRequest)
                 .and_then(|create| {
                     encode(&if request.is_local_compaction() {
-                        create.without_tools()
+                        create.with_tool_choice_none()
                     } else {
                         create
                     })

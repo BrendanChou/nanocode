@@ -96,13 +96,14 @@ enum SocketCommand {
 }
 
 impl ResponsesSocket {
-    pub(crate) async fn connect(
+    fn build_connect_request(
         endpoint: &str,
         auth: &OpenAiAuthSnapshot,
         session_id: &str,
         thread_id: &str,
         turn_state: Option<&str>,
-    ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
+        responses_lite: bool,
+    ) -> Result<nanocode_http::types::Request<()>, ResponsesError> {
         let mut request =
             endpoint
                 .into_client_request()
@@ -137,13 +138,15 @@ impl ResponsesSocket {
             "OpenAI-Beta",
             HeaderValue::from_static(RESPONSES_WEBSOCKETS_BETA),
         );
-        request
-            .headers_mut()
-            .insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
-        request.headers_mut().insert(
-            super::BETA_FEATURES_HEADER,
-            HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
-        );
+        if responses_lite {
+            request
+                .headers_mut()
+                .insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
+            request.headers_mut().insert(
+                super::BETA_FEATURES_HEADER,
+                HeaderValue::from_static(super::REMOTE_COMPACTION_V2_FEATURE),
+            );
+        }
         request.headers_mut().insert(
             "session-id",
             HeaderValue::from_str(session_id).map_err(|error| {
@@ -185,6 +188,25 @@ impl ResponsesSocket {
             header::SEC_WEBSOCKET_EXTENSIONS,
             HeaderValue::from_static(deflate::OFFER),
         );
+        Ok(request)
+    }
+
+    pub(crate) async fn connect(
+        endpoint: &str,
+        auth: &OpenAiAuthSnapshot,
+        session_id: &str,
+        thread_id: &str,
+        turn_state: Option<&str>,
+        responses_lite: bool,
+    ) -> Result<(Self, ConnectionMetadata), ResponsesError> {
+        let request = Self::build_connect_request(
+            endpoint,
+            auth,
+            session_id,
+            thread_id,
+            turn_state,
+            responses_lite,
+        )?;
         let (socket, response) = timeout(CONNECT_TIMEOUT, connect_deflate(request))
             .await
             .map_err(|_| ResponsesError::HandshakeTimeout {
@@ -555,6 +577,28 @@ fn is_transient_websocket(error: &WebSocketError) -> bool {
                 )
         ),
     }
+}
+
+#[doc(hidden)]
+pub fn socket_headers_for_sim(
+    responses_lite: bool,
+) -> Result<nanocode_http::types::HeaderMap, ResponsesError> {
+    let auth = OpenAiAuthSnapshot::new(
+        crate::client::OpenAiAuthMode::ApiKey,
+        "tok",
+        Option::<&str>::None,
+        false,
+        0,
+    );
+    let request = ResponsesSocket::build_connect_request(
+        "wss://api.openai.com/v1/responses",
+        &auth,
+        "sess",
+        "thread",
+        None,
+        responses_lite,
+    )?;
+    Ok(request.headers().clone())
 }
 
 fn header_string(headers: &nanocode_http::types::HeaderMap, name: &str) -> Option<String> {

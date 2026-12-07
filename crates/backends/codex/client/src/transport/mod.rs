@@ -47,6 +47,9 @@ pub use gateway::{GatewayHeader, ResponsesGateway};
 pub use nanocode_http::layer;
 pub use retry_after::RetryAfter;
 pub(crate) use retry_after::RetryReceipt;
+#[cfg(not(target_family = "wasm"))]
+#[doc(hidden)]
+pub use socket::socket_headers_for_sim;
 pub use telemetry::TRANSPORT;
 pub use wire::EncodedRequest;
 

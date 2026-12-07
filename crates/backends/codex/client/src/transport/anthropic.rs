@@ -137,6 +137,40 @@ pub(crate) fn is_claude_5_model(model: &str) -> bool {
         || normalized.starts_with("claude-mythos-5")
 }
 
+pub(crate) fn default_context_window_tokens(model: &str) -> Option<u64> {
+    if !is_anthropic_model(model) {
+        return None;
+    }
+    let normalized = normalize_model(model).to_ascii_lowercase();
+    if is_claude_5_model(&normalized)
+        || normalized.starts_with("claude-opus-4-8")
+        || normalized.starts_with("claude-opus-4-7")
+    {
+        Some(1_000_000)
+    } else {
+        Some(200_000)
+    }
+}
+
+fn default_max_tokens(model: &str) -> u64 {
+    let normalized = normalize_model(model).to_ascii_lowercase();
+    if is_claude_5_model(&normalized)
+        || normalized.starts_with("claude-opus-4-8")
+        || normalized.starts_with("claude-opus-4-7")
+        || normalized.starts_with("claude-opus-4-6")
+        || normalized.starts_with("claude-sonnet-4-6")
+    {
+        CLAUDE_5_DEFAULT_MAX_TOKENS
+    } else if normalized.starts_with("claude-opus-4-5")
+        || normalized.starts_with("claude-sonnet-4-5")
+        || normalized.starts_with("claude-haiku-4-5")
+    {
+        64_000
+    } else {
+        CLAUDE_DEFAULT_MAX_TOKENS
+    }
+}
+
 pub(crate) fn is_anthropic_request(request: &OutgoingRequest) -> bool {
     if let Some(head) = request.head_str()
         && let Some(model) = extract_model_from_prefix(head)
@@ -308,22 +342,20 @@ fn translate_request_internal(
 
     let mut freeform_names = HashSet::new();
     let mut tools = Vec::new();
-    if !summarizing {
-        let mut tool_sources: Vec<&Value> = Vec::new();
-        if let Some(top_tools) = body.get("tools").and_then(Value::as_array) {
-            tool_sources.extend(top_tools.iter());
-        }
-        for item in &input_items {
-            if matches!(
-                item.get("type").and_then(Value::as_str),
-                Some("additional_tools" | "tool_search_output")
-            ) && let Some(item_tools) = item.get("tools").and_then(Value::as_array)
-            {
-                tool_sources.extend(item_tools.iter());
-            }
-        }
-        collect_tools(&tool_sources, &mut tools, &mut freeform_names);
+    let mut tool_sources: Vec<&Value> = Vec::new();
+    if let Some(top_tools) = body.get("tools").and_then(Value::as_array) {
+        tool_sources.extend(top_tools.iter());
     }
+    for item in &input_items {
+        if matches!(
+            item.get("type").and_then(Value::as_str),
+            Some("additional_tools" | "tool_search_output")
+        ) && let Some(item_tools) = item.get("tools").and_then(Value::as_array)
+        {
+            tool_sources.extend(item_tools.iter());
+        }
+    }
+    collect_tools(&tool_sources, &mut tools, &mut freeform_names);
 
     let mut effort = extract_effort(body.get("reasoning").and_then(|r| r.get("effort")));
     let mut ids = CallIdMapper::default();
@@ -474,11 +506,13 @@ fn translate_request_internal(
     }
 
     if compact {
-        system_blocks.push(json!({ "type": "text", "text": COMPACTION_INSTRUCTIONS }));
         push_blocks(
             &mut messages,
             "user",
-            vec![json!({ "type": "text", "text": "Produce the continuation summary now." })],
+            vec![json!({
+                "type": "text",
+                "text": format!("{COMPACTION_INSTRUCTIONS}\n\nProduce the continuation summary now."),
+            })],
         );
     }
 
@@ -493,13 +527,7 @@ fn translate_request_internal(
         .get("max_output_tokens")
         .and_then(Value::as_u64)
         .filter(|value| *value > 0)
-        .unwrap_or_else(|| {
-            if is_claude_5_model(&model) {
-                CLAUDE_5_DEFAULT_MAX_TOKENS
-            } else {
-                CLAUDE_DEFAULT_MAX_TOKENS
-            }
-        });
+        .unwrap_or_else(|| default_max_tokens(&model));
 
     let mut out = Map::new();
     out.insert("model".to_owned(), Value::String(model.clone()));
@@ -519,7 +547,7 @@ fn translate_request_internal(
         .collect();
     out.insert("messages".to_owned(), Value::Array(serialized_messages));
 
-    let thinking_enabled = effort.as_deref().is_some_and(|value| value != "none") && !summarizing;
+    let thinking_enabled = effort.as_deref().is_some_and(|value| value != "none");
     if thinking_enabled && let Some(effort_value) = effort {
         out.insert(
             "thinking".to_owned(),
@@ -541,7 +569,9 @@ fn translate_request_internal(
     }
     if !tools.is_empty() {
         out.insert("tools".to_owned(), Value::Array(tools));
-        if let Some(choice) = body
+        if summarizing {
+            out.insert("tool_choice".to_owned(), json!({ "type": "none" }));
+        } else if let Some(choice) = body
             .get("tool_choice")
             .filter(|value| !value.is_null())
             .and_then(|choice| translate_tool_choice(choice, thinking_enabled))
@@ -2289,23 +2319,46 @@ mod pareto_anthropic_tests {
         }).to_string();
         let (body_5m, _, _) = translate_request_with_cache_ttl(&req, false, false).unwrap();
         let v5: Value = serde_json::from_str(&body_5m).unwrap();
-        assert_eq!(v5["thinking"], json!({ "type": "adaptive", "display": "omitted" }));
-        assert_eq!(v5["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
-        assert_eq!(v5["tools"][0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(
+            v5["thinking"],
+            json!({ "type": "adaptive", "display": "omitted" })
+        );
+        assert_eq!(
+            v5["system"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
+        assert_eq!(
+            v5["tools"][0]["cache_control"],
+            json!({ "type": "ephemeral" })
+        );
 
         let (body_1h, _, _) = translate_request_with_cache_ttl(&req, false, true).unwrap();
         let v1: Value = serde_json::from_str(&body_1h).unwrap();
-        assert_eq!(v1["system"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
-        assert_eq!(v1["tools"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
-        assert_eq!(v1["messages"][0]["content"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
+        assert_eq!(
+            v1["system"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert_eq!(
+            v1["tools"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
+        assert_eq!(
+            v1["messages"][0]["content"][0]["cache_control"],
+            json!({ "type": "ephemeral", "ttl": "1h" })
+        );
 
         // Session gap > 5m upgrades cache TTL sticky.
         assert!(!session_cache_ttl_state("pareto_sess_gap_test", 1_000));
         assert!(!session_cache_ttl_state("pareto_sess_gap_test", 100_000));
-        assert!(session_cache_ttl_state("pareto_sess_gap_test", 100_000 + CACHE_LIFETIME_MS + 1));
-        assert!(session_cache_ttl_state("pareto_sess_gap_test", 100_000 + CACHE_LIFETIME_MS + 5_000));
+        assert!(session_cache_ttl_state(
+            "pareto_sess_gap_test",
+            100_000 + CACHE_LIFETIME_MS + 1
+        ));
+        assert!(session_cache_ttl_state(
+            "pareto_sess_gap_test",
+            100_000 + CACHE_LIFETIME_MS + 5_000
+        ));
 
-        // Local compaction prompt strips tools & disables max thinking while keeping non-compact stream mode.
         let compact_req = json!({
             "model": "claude-opus-5-5",
             "instructions": "sys",
@@ -2317,10 +2370,28 @@ mod pareto_anthropic_tests {
             ]
         }).to_string();
         let translated = translate_request_internal(&compact_req, false, false).unwrap();
-        assert!(!translated.compact, "local compaction must return normal assistant message");
+        assert!(
+            !translated.compact,
+            "local compaction must return normal assistant message"
+        );
         let vc: Value = serde_json::from_str(&translated.body).unwrap();
-        assert!(vc.get("tools").is_none(), "local compaction must strip tools");
-        assert!(vc.get("thinking").is_none(), "local compaction must disable max thinking");
+        assert_eq!(
+            vc["system"], v5["system"],
+            "local compaction must preserve system prefix"
+        );
+        assert_eq!(
+            vc["tools"], v5["tools"],
+            "local compaction must preserve tools prefix"
+        );
+        assert_eq!(
+            vc["thinking"], v5["thinking"],
+            "local compaction must preserve thinking config"
+        );
+        assert_eq!(
+            vc["tool_choice"],
+            json!({ "type": "none" }),
+            "local compaction must set tool_choice=none"
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -2333,17 +2404,26 @@ mod pareto_anthropic_tests {
             HashMap::new(),
             false,
         );
-        stream.on_message_start(&json!({"message": {"id": "msg_1", "usage": {"input_tokens": 100}}}));
-        stream.on_message_delta(&json!({"delta": {"stop_reason": "pause_turn"}, "usage": {"output_tokens": 50}}));
+        stream
+            .on_message_start(&json!({"message": {"id": "msg_1", "usage": {"input_tokens": 100}}}));
+        stream.on_message_delta(
+            &json!({"delta": {"stop_reason": "pause_turn"}, "usage": {"output_tokens": 50}}),
+        );
         stream.finish_message();
         let mut found_pause = false;
         while let Some(item) = stream.try_next_text() {
             let v: Value = serde_json::from_str(&item.text).unwrap();
             if v["type"] == "response.completed" {
-                assert_eq!(v["response"]["end_turn"], false, "pause_turn must keep turn active");
+                assert_eq!(
+                    v["response"]["end_turn"], false,
+                    "pause_turn must keep turn active"
+                );
                 found_pause = true;
             }
         }
-        assert!(found_pause, "expected response.completed event for pause_turn");
+        assert!(
+            found_pause,
+            "expected response.completed event for pause_turn"
+        );
     }
 }
