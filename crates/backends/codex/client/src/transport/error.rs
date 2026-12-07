@@ -777,20 +777,30 @@ pub(super) fn cut_output_event(event: &str) -> Option<Vec<crate::client::Respons
         .filter(|items| !items.is_empty())
 }
 
-fn produced_output(item: &serde_json::Value) -> bool {
-    match item["type"].as_str() {
-        Some("reasoning" | "message") => ["content", "summary"].iter().any(|key| {
-            item[*key].as_array().is_some_and(|parts| {
-                parts.iter().any(|part| {
-                    part["text"]
+fn has_non_empty_parts(item: &serde_json::Value) -> bool {
+    ["content", "summary"].iter().any(|key| {
+        item[*key].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["text"]
+                    .as_str()
+                    .is_some_and(|text| !text.trim().is_empty())
+                    || part["refusal"]
                         .as_str()
                         .is_some_and(|text| !text.trim().is_empty())
-                        || part["refusal"]
-                            .as_str()
-                            .is_some_and(|text| !text.trim().is_empty())
-                })
             })
-        }),
+        })
+    })
+}
+
+fn produced_output(item: &serde_json::Value) -> bool {
+    match item["type"].as_str() {
+        Some("reasoning") => {
+            item["encrypted_content"]
+                .as_str()
+                .is_some_and(|text| !text.trim().is_empty())
+                || has_non_empty_parts(item)
+        }
+        Some("message") => has_non_empty_parts(item),
         _ => true,
     }
 }
@@ -874,5 +884,24 @@ mod tests {
         assert!(empty.is_empty_incomplete());
         assert!(empty.cut_output().is_none());
         assert!(empty.retry_advice().is_none());
+    }
+
+    #[test]
+    fn encrypted_only_reasoning_incomplete_is_resumable_cut_output() {
+        let event = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":128000},"output":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"gAAAA_encrypted_reasoning_blob"}]}}"#;
+        let error = ResponsesError::api_event(event.to_owned());
+        assert!(!error.is_empty_incomplete());
+        assert!(error.retry_advice().is_none());
+        let items = error
+            .cut_output()
+            .expect("encrypted-only reasoning item must be preserved as cut output");
+        assert_eq!(items.len(), 1);
+        assert!(matches!(
+            &items[0],
+            crate::client::ResponseItem::Reasoning {
+                encrypted_content: Some(blob),
+                ..
+            } if blob.as_ref() == "gAAAA_encrypted_reasoning_blob"
+        ));
     }
 }

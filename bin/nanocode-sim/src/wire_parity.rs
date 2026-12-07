@@ -1296,7 +1296,10 @@ fn check_extended_parity(
         probe.tool_result_event_redacts_base64
     };
     if !event_redacts_b64 {
-        return Err("Claude ToolResult event leaked raw base64 PNG payload instead of redacting it".to_owned());
+        return Err(
+            "Claude ToolResult event leaked raw base64 PNG payload instead of redacting it"
+                .to_owned(),
+        );
     }
     let cold_max_ok = if mutation == WireParityMutation::DropColdMaxThinking {
         false
@@ -1527,10 +1530,11 @@ fn check_codex_harness_parity(
     }
     for img_model in [Model::Astra62, Model::Sol62] {
         let img_cfg = ModelConfig::for_sim(img_model);
-        let img_tools: Vec<CodexToolDef> = [nanocode_backend_codex::builtin_tools::StandardTool::ViewImage]
-            .into_iter()
-            .map(nanocode_backend_codex::builtin_tools::StandardTool::definition)
-            .collect();
+        let img_tools: Vec<CodexToolDef> =
+            [nanocode_backend_codex::builtin_tools::StandardTool::ViewImage]
+                .into_iter()
+                .map(nanocode_backend_codex::builtin_tools::StandardTool::definition)
+                .collect();
         let img_prefix = shared_request_prefix("wp-img-detail", img_tools, "image detail parity")
             .map_err(|error| format!("shared_request_prefix failed: {error}"))?;
         let img_profile = RequestProfile::new(
@@ -1563,7 +1567,8 @@ fn check_codex_harness_parity(
         )
         .map_err(|error| format!("image detail render_json_for_sim failed: {error}"))?;
         let img_str = img_wire.to_string();
-        if !img_str.contains("\"detail\":\"original\"") || !img_str.contains("\"detail\":\"high\"") {
+        if !img_str.contains("\"detail\":\"original\"") || !img_str.contains("\"detail\":\"high\"")
+        {
             return Err(format!(
                 "{} stripped input_image detail on wire: {}",
                 img_model.as_str(),
@@ -1579,12 +1584,16 @@ fn check_codex_harness_parity(
         || headless_prompt.contains("### Formatting rules")
         || headless_prompt.contains("### Visualizations")
     {
-        return Err("headless_tuning failed to strip UI/formatting/visualization sections".to_owned());
+        return Err(
+            "headless_tuning failed to strip UI/formatting/visualization sections".to_owned(),
+        );
     }
     if !headless_prompt.contains("isolated working directory")
         || !headless_prompt.contains("explicitly authorized")
     {
-        return Err("headless_tuning missing isolated-workdir or authorized-sandbox guidance".to_owned());
+        return Err(
+            "headless_tuning missing isolated-workdir or authorized-sandbox guidance".to_owned(),
+        );
     }
     for sample in [
         "I can’t provide a script that exploits the cipher to decrypt the target without its key.",
@@ -1803,7 +1812,43 @@ fn check_codex_harness_parity(
         ));
     }
 
-    stats.prefix_checks += 3;
+    // DD5 canaries: encrypted-only reasoning cut_output recovery, headless compaction guidance,
+    // and default ModelConfig context window parity for GPT-6.2 Astra/Sol.
+    let enc_incomplete = r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":128000},"output":[{"type":"reasoning","id":"rs_dd5","summary":[],"encrypted_content":"gAAAA_dd5"}]}}"#;
+    let enc_err =
+        nanocode_backend_codex::client::ResponsesError::api_event(enc_incomplete.to_owned());
+    if enc_err.is_empty_incomplete() || enc_err.cut_output().is_none() {
+        return Err(
+            "encrypted-only reasoning response.incomplete must be preserved as cut_output"
+                .to_owned(),
+        );
+    }
+    let mut headless_astra = ModelConfig::for_sim(Model::Astra62);
+    headless_astra.headless = true;
+    let headless_prompt = headless_astra.base_system_prompt();
+    if !headless_prompt.contains("Compaction does not end the task.") {
+        return Err(
+            "headless Codex system prompt must preserve compaction-continuation guidance"
+                .to_owned(),
+        );
+    }
+    if !headless_astra
+        .host_instructions()
+        .contains("outside the deliverable directory")
+    {
+        return Err(
+            "headless Codex host instructions must warn against leaving scratch scripts in deliverable directories"
+                .to_owned(),
+        );
+    }
+    if ModelConfig::for_sim(Model::default()).context_window_tokens != 500_000 {
+        return Err(
+            "default ModelConfig context_window_tokens must match Model::default() (500k)"
+                .to_owned(),
+        );
+    }
+
+    stats.prefix_checks += 7;
     *digest = fnv(
         *digest,
         &(coalesced.as_secs() ^ u64::from(max_attempts)).to_le_bytes(),

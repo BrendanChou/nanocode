@@ -493,12 +493,12 @@ impl ModelRun {
                 previous_response_id: history.previous_response_id(),
             },
         )?;
-        let local = !compaction::remote_compaction(model.as_str());
-        let build = |history: &RequestHistory| {
+        let mut local = !compaction::remote_compaction(model.as_str());
+        let build = |history: &RequestHistory, use_local: bool| {
             factory.compaction(
                 after_model_call_index,
                 history,
-                if local {
+                if use_local {
                     compaction::local_trigger()
                 } else {
                     compaction::trigger()
@@ -510,7 +510,7 @@ impl ModelRun {
         };
         let span = compaction_span(
             after_model_call_index,
-            build(&history).input_item_count(),
+            build(&history, local).input_item_count(),
             effort.effort,
         );
         let trace = trace_content_enabled().then(|| span.clone());
@@ -546,7 +546,7 @@ impl ModelRun {
             } else {
                 let mut history = history;
                 let success = loop {
-                    let request = build(&inline_images(&images, history.clone()).await?)
+                    let request = build(&inline_images(&images, history.clone()).await?, local)
                         .with_input_trace(trace.clone());
                     match self.client.execute(request).instrument(span.clone()).await {
                         Ok(success) => break success,
@@ -560,6 +560,26 @@ impl ModelRun {
                             }
                             if source.retry_advice().is_some() {
                                 return Err(error);
+                            }
+                            if !local
+                                && !source.is_misalignment_policy_violation()
+                                && !error.requires_image_repair()
+                                && matches!(
+                                    source,
+                                    ResponsesError::HttpRejected {
+                                        status: 400 | 404 | 405 | 422 | 501,
+                                        ..
+                                    } | ResponsesError::GatewayUnsupported { .. }
+                                )
+                            {
+                                nanocode_trace::warn!(
+                                    target: "nanocode",
+                                    after_model_call_index,
+                                    error = %source,
+                                    "remote compaction endpoint rejected request; falling back to local compaction"
+                                );
+                                local = true;
+                                continue;
                             }
                             let requires_session_stop = source.is_misalignment_policy_violation();
                             let recovery = if error.requires_image_repair() {

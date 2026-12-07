@@ -1,8 +1,8 @@
 use std::{borrow::Cow, sync::Arc};
 
 use crate::client::{
-    CONTEXT_WINDOW_TOKENS, Model, OpenAiAuth, ReasoningMode, ResponsesHistory, ResponsesTransport,
-    Thinking, pricing::ServiceTier, responses::StrictJsonSchema,
+    Model, OpenAiAuth, ReasoningMode, ResponsesHistory, ResponsesTransport, Thinking,
+    pricing::ServiceTier, responses::StrictJsonSchema,
 };
 
 const SOL_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol.md");
@@ -149,6 +149,12 @@ const HEADLESS_DROPPED_RULES: [&str; 3] = [
     "- Keep implementation details out of product",
     "Skip new tests unless requested",
 ];
+const COMPACTION_CONTINUATION_GUIDANCE: &str = concat!(
+    "Compaction does not end the task. Continue naturally from the summarized state, ",
+    "make reasonable assumptions about anything missing from the summary, and treat work ",
+    "spanning compactions as one logical chain of events. Do not restart from scratch, ",
+    "redo completed work, or repeat commentary updates already delivered."
+);
 const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
     "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
@@ -157,8 +163,11 @@ const HEADLESS_TASK: &str = concat!(
     "(the check may copy only the requested deliverable file without sibling relative files), with ",
     "the output files of your own earlier runs removed first. Do not assume relative paths beside ",
     "__file__ exist at grade time without checking absolute paths or embedded fallbacks. Prefer ",
-    "the standard library and what was installed before you started over packages you add, since ",
-    "the check may run without them.\n",
+    "the standard library and what was installed before you started over packages you add, unless ",
+    "the task specifies a dependency manifest (such as requirements.txt or package.json) that the ",
+    "check reinstalls. Put any temporary test or verification scripts outside the deliverable ",
+    "directory (e.g. in /tmp) and remove temporary scratch files before finishing so they do not ",
+    "trip directory or static-analysis checks.\n",
     "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
     "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
     "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
@@ -182,7 +191,10 @@ const HEADLESS_TASK_SINGLE_VERIFICATION: &str = concat!(
     "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
     "in a fresh process, on inputs that can differ from the examples.\n",
     "- Prefer the standard library and what was installed before you started over packages you ",
-    "add, since the check may run without them.\n",
+    "add, unless the task specifies a dependency manifest (such as requirements.txt or ",
+    "package.json) that the check reinstalls. Put any temporary test or verification scripts ",
+    "outside the deliverable directory (e.g. in /tmp) and remove temporary scratch files before ",
+    "finishing so they do not trip directory or static-analysis checks.\n",
     "- Leave the state the task asks for in place: each output at the exact path named, services ",
     "running in a way that outlasts your session, and repositories, branches and data not reset or ",
     "deleted after your own tests.\n",
@@ -335,7 +347,20 @@ impl ModelConfig {
             .lines()
             .any(|line| dropped.contains(&line.trim_end_matches('\r')))
         {
-            Cow::Owned(without_sections(&base, &dropped))
+            let preserve_compaction =
+                self.headless_tuning() && base.contains("Compaction does not end the task.");
+            let mut stripped = without_sections(&base, &dropped);
+            if preserve_compaction && !stripped.contains("Compaction does not end the task.") {
+                if !stripped.ends_with("\n\n") {
+                    if !stripped.ends_with('\n') {
+                        stripped.push('\n');
+                    }
+                    stripped.push('\n');
+                }
+                stripped.push_str(COMPACTION_CONTINUATION_GUIDANCE);
+                stripped.push('\n');
+            }
+            Cow::Owned(stripped)
         } else {
             base
         };
@@ -454,7 +479,7 @@ impl ModelConfig {
             thinking_explicit: false,
             service_tier: ServiceTier::Standard,
             cyber_access_program: None,
-            context_window_tokens: CONTEXT_WINDOW_TOKENS,
+            context_window_tokens: Model::default().default_context_window_tokens(),
             context_window_explicit: false,
             auto_compact_token_limit: None,
             max_output_tokens: None,
@@ -528,6 +553,7 @@ mod tests {
                 "# Autonomy and persistence",
                 "# Coding Style",
                 "# Other instructions:",
+                "Compaction does not end the task.",
             ] {
                 assert!(
                     prompt.contains(preserved),
@@ -535,5 +561,15 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn api_key_defaults_uses_default_model_context_window() {
+        let config = ModelConfig::for_sim(Model::default());
+        assert_eq!(
+            config.context_window_tokens,
+            Model::default().default_context_window_tokens()
+        );
+        assert_eq!(config.context_window_tokens, 500_000);
     }
 }

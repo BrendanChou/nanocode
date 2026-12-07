@@ -955,11 +955,13 @@ impl ModelRun {
         self.prompt_cache.publish_live(None);
         let mut first_batch = true;
         let mut reprompted = false;
-        let mut nudged = false;
+        let mut refusal_nudged = false;
+        let mut incomplete_nudged = false;
         let mut finish_check = FinishCheck::Due;
         let mut persistence_final = None;
         let mut commentary_only_loops = 0_usize;
         let mut acted = resumed;
+        let mut mid_turn_overflow_recoveries = 0_u8;
         loop {
             let call_index = self.stats.model_calls + 1;
             if !first_batch || !resumed {
@@ -1003,7 +1005,7 @@ impl ModelRun {
                 transport_continuation_valid,
                 server_reasoning_included,
                 images_omitted,
-            } = self
+            } = match self
                 .perform_model_call(
                     call_index,
                     &session.workspace,
@@ -1011,7 +1013,42 @@ impl ModelRun {
                     &session.factory,
                     admitted,
                 )
-                .await?;
+                .await
+            {
+                Ok(outcome) => {
+                    mid_turn_overflow_recoveries = 0;
+                    outcome
+                }
+                Err(error)
+                    if error
+                        .responses_error()
+                        .is_some_and(ResponsesError::is_context_window_exceeded)
+                        && mid_turn_overflow_recoveries < 2
+                        && self.auto_compact_token_limit().is_some() =>
+                {
+                    mid_turn_overflow_recoveries += 1;
+                    nanocode_trace::warn!(
+                        target: "nanocode",
+                        model_call_index = call_index,
+                        attempt = mid_turn_overflow_recoveries,
+                        "model call exceeded context window mid-turn; compacting and retrying"
+                    );
+                    self.force_compaction = true;
+                    self.maybe_compact(
+                        call_index,
+                        &mut session.conversation,
+                        &session.factory,
+                        CompactionContext {
+                            snapshot: session.context.snapshot(),
+                            phase: CompactionPhase::MidTurn,
+                            has_subagents: session.tools.contains("spawn_agent"),
+                        },
+                    )
+                    .await?;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             if images_omitted {
                 session.conversation.managed.repair_rejected_request(
                     crate::client::__private::RejectedRequestRepair {
@@ -1158,13 +1195,13 @@ impl ModelRun {
                     return Ok(checked_final);
                 }
                 if self.config.headless_tuning()
-                    && !nudged
+                    && !refusal_nudged
                     && (has_refusal
                         || message
                             .as_deref()
                             .is_some_and(nanocode_tool_host::deadline::is_soft_refusal))
                 {
-                    nudged = true;
+                    refusal_nudged = true;
                     persistence_final = message;
                     nanocode_trace::info!(
                         target: "nanocode",
@@ -1181,12 +1218,12 @@ impl ModelRun {
                     continue;
                 }
                 if self.config.headless_tuning()
-                    && !nudged
+                    && !incomplete_nudged
                     && message
                         .as_deref()
                         .is_some_and(nanocode_tool_host::deadline::admits_incomplete)
                 {
-                    nudged = true;
+                    incomplete_nudged = true;
                     persistence_final = message;
                     nanocode_trace::info!(
                         target: "nanocode",

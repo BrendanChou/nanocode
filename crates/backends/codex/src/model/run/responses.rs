@@ -1164,9 +1164,7 @@ fn advance_empty_incomplete_retry(
         current.clear_continuation();
         return true;
     }
-    if !*images_omitted
-        && let Some(omitted) = omit_images(current)
-    {
+    if !*images_omitted && let Some(omitted) = omit_images(current) {
         *current = omitted;
         *images_omitted = true;
         return true;
@@ -1315,5 +1313,32 @@ mod tests {
             serde_json::to_value(&cut).expect("serializes"),
             serde_json::to_value(&[partial]).expect("serializes")
         );
+    }
+
+    #[test]
+    fn append_cut_output_preserves_encrypted_reasoning_without_polluting_cut() {
+        let mut current = continued_request_history(vec![ContentItem::input_text("solve")]);
+        let before = current.full().len();
+        let mut cut = Vec::new();
+        let reasoning = ResponseItem::Reasoning {
+            id: Some("rs_cut".into()),
+            summary: Vec::new(),
+            content: None,
+            encrypted_content: Some("gAAAA_blob".into()),
+            status: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        append_cut_output(&mut current, &mut cut, vec![reasoning]);
+        assert_eq!(current.previous_response_id(), None);
+        assert_eq!(current.incremental_start(), 0);
+        assert!(cut.is_empty());
+        assert_eq!(current.full().len(), before + 1);
+        assert!(matches!(
+            current.full().into_iter().last(),
+            Some(ResponseItem::Reasoning {
+                encrypted_content: Some(blob),
+                ..
+            }) if blob.as_ref() == "gAAAA_blob"
+        ));
     }
 }
