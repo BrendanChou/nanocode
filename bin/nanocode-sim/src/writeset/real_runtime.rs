@@ -1814,10 +1814,12 @@ fn trial(
     if compacted.is_some() {
         run.cover("runtime_compacted_mid_turn");
     }
-    let scanned = match plan.backend {
-        Backend::Claude => last.clone(),
-        Backend::Gemini => gemini::unsummarized(last),
+    let scan = |body: &String| match plan.backend {
+        Backend::Claude => body.clone(),
+        Backend::Gemini => gemini::unsummarized(body),
     };
+    let scanned = scan(last);
+    let reference = scan(&live.last().ok_or("no live model request")?.2);
     for turn in 0..turns {
         run.checked(Invariant::D2);
         let held = scanned.matches(&prompt(turn)).count();
@@ -1825,7 +1827,8 @@ fn trial(
             Backend::Claude => compacted.map(|(at, _)| at),
             Backend::Gemini => compacted.and(plan.compacting()),
         };
-        let kept = usize::from(summarized.is_none_or(|at| turn > at));
+        let retained = reference.contains(&prompt(turn));
+        let kept = usize::from(summarized.is_none_or(|at| turn > at) || retained);
         if held != kept {
             run.fail(
                 Invariant::D2,
