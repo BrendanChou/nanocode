@@ -44,6 +44,10 @@ impl nanocode_gates::Tools for Builtin {
     fn effect(&self, tool: &str) -> EffectClass {
         self.0.of(tool)
     }
+
+    fn gates_cells(&self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone)]

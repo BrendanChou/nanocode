@@ -3,6 +3,8 @@ use crate::embedded::{CodeModeHost, CodeModeHostError};
 use nanocode_code_mode::remote::{CodeModeExecutors, HandRoute, Placement};
 use nanocode_sync::Atom;
 
+use crate::effects::{Deferred, ended};
+
 pub struct ToolRuntime {
     inner: Runtime,
     recovery: Option<Arc<dyn crate::ToolRecovery>>,
@@ -92,6 +94,10 @@ impl ToolRuntime {
             tool_settings: tools.tool_settings(),
             web_search: tools.web_search_enabled(),
         }
+    }
+
+    fn deferred(&self, context: ToolContext<'_>, source: &str) -> Option<Arc<Deferred>> {
+        Deferred::new(self.effect_gate.as_ref(), context, source)
     }
 
     const fn stamp<'call>(&self, context: ToolContext<'call>) -> ToolContext<'call> {
@@ -255,10 +261,15 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context, source);
+            let hook = deferred.as_ref().map(Deferred::hook);
+            let context = context.with_cell_gate(hook.as_ref());
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code(source, context).await,
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -274,7 +285,10 @@ impl ToolRuntime {
         let context = self.stamp(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context, source);
+            let hook = deferred.as_ref().map(Deferred::hook);
+            let context = context.with_cell_gate(hook.as_ref());
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_with_updates(source, context, observer)
@@ -285,7 +299,9 @@ impl ToolRuntime {
                         .execute_code_with_updates(source, context, observer)
                         .await
                 }
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -300,10 +316,14 @@ impl ToolRuntime {
         let context = self.stamp_owned(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context.as_context(), source);
+            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => runtime.execute_code_owned(source, context).await,
                 Runtime::Host(runtime) => runtime.execute_code_owned(source, context).await,
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 
@@ -319,7 +339,9 @@ impl ToolRuntime {
         let context = self.stamp_owned(context);
         Box::pin(async move {
             self.barrier().await?;
-            match &self.inner {
+            let deferred = self.deferred(context.as_context(), source);
+            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
+            let execution = match &self.inner {
                 Runtime::Native(runtime) => {
                     runtime
                         .execute_code_owned_with_updates(source, context, observer)
@@ -330,7 +352,9 @@ impl ToolRuntime {
                         .execute_code_owned_with_updates(source, context, observer)
                         .await
                 }
-            }
+            };
+            ended(deferred.as_deref(), &execution).await;
+            execution
         })
     }
 

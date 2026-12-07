@@ -621,14 +621,19 @@ impl EmbeddedToolRuntime {
             source,
             crate::code_mode_spec::source_yielding,
         );
+        let deferred = crate::effects::Deferred::new(self.effect_gate.as_ref(), context, &source);
+        let hook = deferred.as_ref().map(crate::effects::Deferred::hook);
+        let context = context.with_cell_gate(hook.as_ref());
         let source = &*self.budgeted(host, source, crate::code_mode_spec::source_budgeted);
-        if host.tool_mode() == EmbeddedToolMode::CodeOnly {
+        let execution = if host.tool_mode() == EmbeddedToolMode::CodeOnly {
             host.adopt(context, self.cell_tools()).await;
-            return host
-                .execute_with_local_tools(source, context, self.cell_tools(), None)
-                .await;
-        }
-        host.execute(source, context).await
+            host.execute_with_local_tools(source, context, self.cell_tools(), None)
+                .await
+        } else {
+            host.execute(source, context).await
+        };
+        crate::effects::ended(deferred.as_deref(), &execution).await;
+        execution
     }
 
     pub async fn execute_code_with_updates(
@@ -673,20 +678,25 @@ impl EmbeddedToolRuntime {
             source,
             crate::code_mode_spec::source_yielding,
         );
+        let deferred =
+            crate::effects::Deferred::new(self.effect_gate.as_ref(), context.as_context(), &source);
+        let context = context.with_cell_gate(deferred.as_ref().map(crate::effects::Deferred::hook));
         let source = &*self.budgeted(host, source, crate::code_mode_spec::source_budgeted);
-        if host.tool_mode() == EmbeddedToolMode::CodeOnly {
+        let execution = if host.tool_mode() == EmbeddedToolMode::CodeOnly {
             host.adopt(context.as_context(), self.cell_tools()).await;
-            return host
-                .execute_with_local_tools(
-                    source,
-                    context.as_context(),
-                    self.cell_tools(),
-                    Some(observer),
-                )
-                .await;
-        }
-        host.execute_with_updates(source, context.as_context(), observer)
+            host.execute_with_local_tools(
+                source,
+                context.as_context(),
+                self.cell_tools(),
+                Some(observer),
+            )
             .await
+        } else {
+            host.execute_with_updates(source, context.as_context(), observer)
+                .await
+        };
+        crate::effects::ended(deferred.as_deref(), &execution).await;
+        execution
     }
 
     fn yielding<'a>(

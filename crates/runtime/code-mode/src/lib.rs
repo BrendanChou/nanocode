@@ -23,9 +23,9 @@ pub use toolset::{CodeModeToolObservation, CodeModeToolset, shared_tool_metadata
 
 pub mod contract {
     pub use nanocode_tool_contracts::{
-        DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolContext,
+        CellGate, DEFAULT_TOOL_OUTPUT_TOKENS, HistorySource, SharedHistory, Tool, ToolContext,
         ToolDefinition, ToolError, ToolInput, ToolInputError, ToolOutput, ToolOutputBody,
-        ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
+        ToolCallFuture, ToolOutputContent, ToolOutputWire, ToolProcessTraceWire, ToolResult,
     };
 }
 

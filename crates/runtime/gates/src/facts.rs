@@ -448,9 +448,15 @@ fn external(tools: &dyn Tools, tool: &str) -> bool {
     tools.effect(tool) == EffectClass::External
 }
 
+fn eager(tools: &dyn Tools, tool: &str) -> bool {
+    !(tool == EXEC && tools.gates_cells()) && external(tools, tool)
+}
+
+const EXEC: &str = "exec";
+
 fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
     match fact {
-        Fact::Intent(intent) => external(tools, &intent.tool),
+        Fact::Intent(intent) => eager(tools, &intent.tool),
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
                 && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate)
@@ -682,7 +688,7 @@ impl GateSession {
                 )
                 .await?;
             }
-            Fact::Intent(intent) if external(tools, &intent.tool) => {
+            Fact::Intent(intent) if eager(tools, &intent.tool) => {
                 let id = match &intent.target {
                     IntentTarget::ToolUse(_) => intent.call_id.as_str(),
                     IntentTarget::Nested { parent, .. } => parent.as_str(),

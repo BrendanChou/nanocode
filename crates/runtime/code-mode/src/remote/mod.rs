@@ -802,6 +802,9 @@ impl CodeModeHost for RemoteCodeModeHost {
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
             let selected_tools = self.selected_tools(context.session_id())?;
+            if let Some(gate) = context.cell_gate() {
+                gate.gate().await.map_err(CodeModeHostError::unsent)?;
+            }
             let operation = RemoteOperation::Execute {
                 source: source.into(),
                 context: RemoteContext::from_context(context),

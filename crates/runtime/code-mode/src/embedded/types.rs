@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use nanocode_tool_contracts::{SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
+use nanocode_tool_contracts::{CellGate, SharedHistory, ToolContext, ToolOutputBody, ToolSettings};
 use nanocode_types_core::responses::ResponseItem;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
@@ -16,6 +16,7 @@ pub struct OwnedToolContext {
     pub output_token_budget: usize,
     pub host_context: Option<Arc<str>>,
     pub tool_settings: ToolSettings,
+    pub cell_gate: Option<Arc<dyn CellGate>>,
 }
 
 pub(crate) fn shared_history(context: ToolContext<'_>) -> Arc<SharedHistory> {
@@ -45,6 +46,7 @@ impl OwnedToolContext {
             output_token_budget,
             host_context: None,
             tool_settings: ToolSettings::DEFAULT,
+            cell_gate: None,
         }
     }
 
@@ -70,6 +72,7 @@ impl OwnedToolContext {
         .with_host_context(context.host_context().map(Arc::from))
         .with_turn_id(context.turn_id().map(Arc::from))
         .with_tool_settings(context.tool_settings())
+        .with_cell_gate(context.cell_gate().cloned())
     }
 
     #[must_use]
@@ -87,6 +90,15 @@ impl OwnedToolContext {
         .with_host_context(self.host_context.as_deref())
         .with_turn_id(self.turn_id.as_deref())
         .with_tool_settings(self.tool_settings)
+        .with_cell_gate(self.cell_gate.as_ref())
+    }
+
+    #[must_use]
+    pub fn with_cell_gate(mut self, cell_gate: Option<Arc<dyn CellGate>>) -> Self {
+        if cell_gate.is_some() {
+            self.cell_gate = cell_gate;
+        }
+        self
     }
 
     #[must_use]

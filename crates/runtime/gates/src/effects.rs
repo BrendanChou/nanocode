@@ -12,6 +12,10 @@ use crate::roots::GateRoots;
 pub trait Tools: Send + Sync {
     fn effect(&self, tool: &str) -> EffectClass;
 
+    fn gates_cells(&self) -> bool {
+        false
+    }
+
     fn reads(&self, _tool: &str) -> bool {
         false
     }
@@ -88,6 +92,10 @@ impl EffectGate for GateEffects {
     fn after<'a>(&'a self, _call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
         Box::pin(async {})
     }
+
+    fn gates_cells(&self) -> bool {
+        self.log.config.tools.gates_cells()
+    }
 }
 
 impl EffectGate for GateFacts {
@@ -131,5 +139,9 @@ impl EffectGate for GateFacts {
     fn after<'a>(&'a self, call_id: &'a str, _output: &'a ToolOutput) -> HostFuture<'a, ()> {
         self.calls.remove_if(call_id, |_| true);
         Box::pin(async {})
+    }
+
+    fn gates_cells(&self) -> bool {
+        self.config().tools.gates_cells()
     }
 }

@@ -144,6 +144,7 @@ const CELL_COMPLETION_CLAIMED: u8 = 2;
 const CELL_CLOSED: u8 = 3;
 const LOGGED_NESTED_CALLS_PER_TOOL: u64 = 100;
 const CALL_LIMIT: &str = "call_limit";
+const UNRECORDED: &str = "unrecorded";
 const CALL_INTERRUPTED: &str = "CODE_MODE_CALL_INTERRUPTED";
 const STREAM_OUTPUT_AFTER: Duration = Duration::from_millis(500);
 const STREAMED_OUTPUT_BYTES: usize = 64 * 1024;
@@ -794,6 +795,7 @@ impl CodeModeRuntime {
                 .unwrap_or(context.output_token_budget),
             host_context: context.host_context.clone(),
             tool_settings: context.tool_settings,
+            cell_gate: None,
         };
         let stored = journal.stored_values();
         let metadata = crate::toolset::shared_tool_metadata(journal.tools.iter().cloned());
@@ -830,6 +832,7 @@ impl CodeModeRuntime {
             }),
             hold: watch::channel(journals.holding(&journal.session_id)).0,
             persistence: journals.persistence(),
+            gate: None,
         });
         journals.register(&record);
         let plan = ReplayPlan {
@@ -959,7 +962,7 @@ impl CodeModeRuntime {
         if running {
             cell.yielded();
             if let Some(record) = &cell.record {
-                record.persist(Vec::new()).await;
+                record.secure().await;
             }
         } else {
             self.remove_and_join(&cell).await;
@@ -1106,6 +1109,7 @@ impl CodeModeRuntime {
                     }),
                     hold: watch::channel(journals.holding(&context.session_id)).0,
                     persistence: journals.persistence(),
+                    gate: context.cell_gate.clone(),
                 });
                 journals.register(&record);
                 record
@@ -1173,7 +1177,7 @@ impl CodeModeRuntime {
         if running {
             cell.yielded();
             if let Some(record) = &cell.record {
-                record.persist(Vec::new()).await;
+                record.secure().await;
             }
         }
         execution.cell = Some(CodeModeCell {
@@ -1324,7 +1328,7 @@ impl CodeModeRuntime {
         if running {
             cell.yielded();
             if let Some(record) = &cell.record {
-                record.persist(Vec::new()).await;
+                record.secure().await;
             }
         } else {
             self.remove_and_join(&cell).await;
@@ -3077,6 +3081,14 @@ impl CellCalls<'_, '_> {
             Some(guard) if admitted > guard.calls_per_tool => Nested::Refuse(guard.calls_per_tool),
             _ => Nested::Run,
         };
+        let external = matches!(how, Nested::Run)
+            && self.context.cell_gate.as_ref().is_some_and(|gate| gate.needs_row(&name));
+        let gate = self
+            .context
+            .cell_gate
+            .as_ref()
+            .filter(|gate| external && !gate.gated())
+            .map(Arc::clone);
         self.pending_receipts.calls.insert(
             id,
             PendingCall {
@@ -3102,19 +3114,22 @@ impl CellCalls<'_, '_> {
         if persists {
             self.unstarted.fetch_add(1, Ordering::AcqRel);
         }
+        let (tools, context, actor_started_at) = (self.tools, self.context, self.actor_started_at);
         self.pending_calls.push(Box::pin(journaled_call(
             self.journal.clone(),
             journaled,
             Arc::clone(self.unstarted),
-            execute_nested_call(
-                self.tools,
+            (gate, external),
+            move |refused| execute_nested_call(
+                tools,
                 id,
                 name,
                 host,
                 input,
-                self.context,
-                self.actor_started_at,
+                context,
+                actor_started_at,
                 how,
+                refused,
                 NestedTrace {
                     traced: logged,
                     queued_ns: queued_at.map_or(0, |at| {
@@ -3892,19 +3907,30 @@ async fn start_journaled_calls(
     .await;
 }
 
-async fn journaled_call(
+async fn journaled_call<F: std::future::Future<Output = CompletedNestedCall>>(
     journal: Option<Arc<CellRecord>>,
     call: Option<JournaledCall>,
     unstarted: Arc<AtomicUsize>,
-    execution: impl std::future::Future<Output = CompletedNestedCall>,
+    (gate, external): (Option<Arc<dyn nanocode_tool_contracts::CellGate>>, bool),
+    execution: impl FnOnce(Option<String>) -> F,
 ) -> CompletedNestedCall {
+    let mut refused = match &gate {
+        Some(gate) => gate.gate().await.err(),
+        None => None,
+    };
     let (Some(journal), Some(call)) = (journal.filter(|record| record.persistence.is_some()), call)
     else {
-        return execution.await;
+        return execution(refused).await;
     };
-    journal.persist(vec![call]).await;
+    let recorded = journal.recorded(vec![call]).await;
     unstarted.fetch_sub(1, Ordering::AcqRel);
-    let mut completed = execution.await;
+    if external
+        && refused.is_none()
+        && let Err(error) = recorded
+    {
+        refused = Some(error);
+    }
+    let mut completed = execution(refused).await;
     if completed.encoded.is_none() {
         completed.encoded = serde_json::to_string(&completed.call.structured_result).ok();
     }
@@ -3921,6 +3947,7 @@ async fn execute_nested_call(
     context: &OwnedToolContext,
     cell_started_at: Instant,
     how: Nested,
+    refused: Option<String>,
     trace: NestedTrace,
 ) -> CompletedNestedCall {
     let started_at = nanocode_platform::now();
@@ -3961,6 +3988,14 @@ async fn execute_nested_call(
     .with_deferred_output()
     .with_tool_settings(context.tool_settings());
     let mut execution = async {
+        if let Some(error) = refused {
+            let text = format!(
+                "This call to {name} didn't run because its cell could not be recorded durably first: {error}"
+            );
+            return ToolOutput::error(text.clone()).with_structured_result(serde_json::json!({
+                "isError": true, "code": UNRECORDED, "retryable": true, "error": text,
+            }));
+        }
         match how {
             Nested::Recover => {
                 let recovered = match tools.recover_nested(&name, Value::clone(&input), context) {

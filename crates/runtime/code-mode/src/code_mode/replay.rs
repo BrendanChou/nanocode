@@ -14,6 +14,7 @@ use nanocode_code_mode_engine::{JournalEntry, SharedJournal};
 use nanocode_sync::{Atom, Inbox, OnceCell, Set, mpsc, oneshot};
 
 use crate::embedded::HostFuture;
+use nanocode_tool_contracts::CellGate;
 
 pub const CELL_JOURNAL_VERSION: u32 = 1;
 
@@ -346,7 +347,7 @@ impl RetiredCell {
         if let Some(jobs) = &self.saving {
             let (reply, stopped) = oneshot::channel();
             let stopped = match jobs.send((SavingJob::Stop, Some(reply))) {
-                Ok(()) => stopped.await.is_ok(),
+                Ok(()) => stopped.await.is_ok_and(|stopped| stopped.is_ok()),
                 Err(_) => false,
             };
             if !stopped {
@@ -359,6 +360,8 @@ impl RetiredCell {
 
 const SAVING_STOPPED: &str = "the journal's saving task stopped";
 
+const SAVE_FAILED: &str = "an earlier save of the cell's journal failed";
+
 enum SavingJob {
     Persist {
         record: Arc<CellRecord>,
@@ -368,7 +371,9 @@ enum SavingJob {
     Stop,
 }
 
-type SavingJobs = mpsc::UnboundedSender<(SavingJob, Option<oneshot::Sender<()>>)>;
+type SavingJobs = mpsc::UnboundedSender<(SavingJob, Option<oneshot::Sender<Saved>>)>;
+
+type Saved = Result<(), String>;
 
 type StoredJob = (
     Arc<CellRecord>,
@@ -396,7 +401,7 @@ impl Persistence {
             .map_err(|_| std::io::Error::other(SAVING_STOPPED))
     }
 
-    async fn save(&self, job: SavingJob) -> std::io::Result<()> {
+    async fn save(&self, job: SavingJob) -> std::io::Result<Saved> {
         let (reply, saved) = oneshot::channel();
         self.jobs()?
             .send((job, Some(reply)))
@@ -407,7 +412,7 @@ impl Persistence {
     }
 
     async fn stop(&self) -> std::io::Result<()> {
-        self.save(SavingJob::Stop).await
+        self.save(SavingJob::Stop).await.map(drop)
     }
 
     async fn save_stored(
@@ -429,7 +434,7 @@ impl Persistence {
 
 fn start_saving() -> std::io::Result<SavingJobs> {
     let (jobs, mut received) =
-        mpsc::unbounded_channel::<(SavingJob, Option<oneshot::Sender<()>>)>();
+        mpsc::unbounded_channel::<(SavingJob, Option<oneshot::Sender<Saved>>)>();
     super::spawn_owner(async move {
         let mut saving = Saving::Unsaved;
         while let Some((job, reply)) = received.recv().await {
@@ -440,15 +445,21 @@ fn start_saving() -> std::io::Result<SavingJobs> {
                         if started.is_empty() && matches!(saving, Saving::Unsaved) {
                             yield_once().await;
                         }
-                        record.save(saving, &started).await;
+                        record.save(saving, &started).await
                     }
-                    SavingJob::Finish(record) => record.save_finished(saving).await,
-                    SavingJob::Stop => *saving = Saving::Stopped,
+                    SavingJob::Finish(record) => {
+                        record.save_finished(saving).await;
+                        Ok(())
+                    }
+                    SavingJob::Stop => {
+                        *saving = Saving::Stopped;
+                        Ok(())
+                    }
                 }
             };
             match reply {
                 Some(reply) => super::answer(reply, work).await,
-                None => work.await,
+                None => drop(work.await),
             }
         }
     })?;
@@ -490,6 +501,7 @@ enum Saving {
         content_returned: u64,
     },
     Stopped,
+    Failed,
 }
 
 const fn call_mark(state: &JournaledCallState) -> u8 {
@@ -648,7 +660,7 @@ impl CellJournals {
 
     pub(super) async fn finished(&self, record: &Arc<CellRecord>) {
         record.update(|status| status.life = CellLife::Retired);
-        let Some(persistence) = &record.persistence else {
+        let Some(persistence) = record.persistence.as_ref().filter(|_| !record.ungated()) else {
             return;
         };
         let retired = RetiredCell {
@@ -1106,6 +1118,7 @@ pub(super) struct CellRecord {
     pub(super) status: Atom<CellStatus>,
     pub(super) hold: watch::Sender<bool>,
     pub(super) persistence: Option<Persistence>,
+    pub(super) gate: Option<Arc<dyn CellGate>>,
 }
 
 #[derive(Clone)]
@@ -1305,9 +1318,31 @@ impl CellRecord {
             .collect()
     }
 
+    pub(super) fn ungated(&self) -> bool {
+        self.gate.as_ref().is_some_and(|gate| !gate.gated())
+    }
+
+    pub(super) async fn gate(&self) -> Result<(), String> {
+        match &self.gate {
+            Some(gate) => gate.gate().await,
+            None => Ok(()),
+        }
+    }
+
+    pub(super) async fn secure(self: &Arc<Self>) {
+        if let Err(error) = self.gate().await {
+            self.unsaved(&error);
+        }
+        self.persist(Vec::new()).await;
+    }
+
     pub(super) async fn persist(self: &Arc<Self>, calls: Vec<JournaledCall>) {
+        let _: Saved = self.recorded(calls).await;
+    }
+
+    pub(super) async fn recorded(self: &Arc<Self>, calls: Vec<JournaledCall>) -> Saved {
         let Some(persistence) = &self.persistence else {
-            return;
+            return Ok(());
         };
         let started = calls
             .iter()
@@ -1322,9 +1357,10 @@ impl CellRecord {
                 started,
             })
             .await;
-        if let Err(error) = saved {
+        saved.unwrap_or_else(|error| {
             self.unsaved(&error);
-        }
+            Err(error.to_string())
+        })
     }
 
     pub(super) fn queue_persist(self: &Arc<Self>) {
@@ -1344,17 +1380,20 @@ impl CellRecord {
         unsaved(self.cell_id, error);
     }
 
-    async fn save(&self, saving: &mut Saving, started: &[(u64, u8)]) {
+    async fn save(&self, saving: &mut Saving, started: &[(u64, u8)]) -> Saved {
         let Some(persistence) = &self.persistence else {
-            return;
+            return Ok(());
         };
+        if self.ungated() {
+            return Ok(());
+        }
         if let Saving::Saved { calls: saved, .. } = &*saving
             && !started.is_empty()
             && started
                 .iter()
                 .all(|(id, mark)| saved.get(id).is_some_and(|saved| saved >= mark))
         {
-            return;
+            return Ok(());
         }
         let mut latest = match &*saving {
             Saving::Unsaved => self.status(|status| {
@@ -1374,7 +1413,8 @@ impl CellRecord {
         }
         let calls: Vec<_> = latest.into_values().collect();
         let (from, seq) = match &*saving {
-            Saving::Stopped => return,
+            Saving::Stopped => return Ok(()),
+            Saving::Failed => return Err(SAVE_FAILED.to_owned()),
             Saving::Unsaved => (0, 0),
             Saving::Saved {
                 persisted,
@@ -1383,7 +1423,7 @@ impl CellRecord {
             } => (*persisted, *next_seq),
         };
         if self.status(|status| status.life.replaying()) {
-            return;
+            return Ok(());
         }
         let entries = self.journal.entries_from(from);
         let Some(entries) = entries else {
@@ -1392,7 +1432,7 @@ impl CellRecord {
                 .sink
                 .forget(&self.session_id, self.cell_id)
                 .await;
-            return;
+            return Ok(());
         };
         let (observer_call_id, observer_yield_ms, observer_since_ms, content_returned) = self
             .status(|status| {
@@ -1421,7 +1461,7 @@ impl CellRecord {
                         .iter()
                         .all(|call| saved.get(&call.id) == Some(&call_mark(&call.state)))
                 {
-                    return;
+                    return Ok(());
                 }
                 saved.clone()
             }
@@ -1465,14 +1505,16 @@ impl CellRecord {
                     observer_since_ms,
                     content_returned,
                 };
+                Ok(())
             }
             Err(error) => {
                 self.unsaved(&error);
-                *saving = Saving::Stopped;
+                *saving = Saving::Failed;
                 persistence
                     .sink
                     .forget(&self.session_id, self.cell_id)
                     .await;
+                Err(error)
             }
         }
     }
@@ -1484,9 +1526,14 @@ impl CellRecord {
         let Some(persistence) = &self.persistence else {
             return;
         };
-        let saved = persistence
-            .save_stored(Arc::clone(self), Arc::clone(stored))
-            .await;
+        let saved = match self.gate().await {
+            Ok(()) => {
+                persistence
+                    .save_stored(Arc::clone(self), Arc::clone(stored))
+                    .await
+            }
+            Err(error) => Err(error),
+        };
         if let Err(error) = saved {
             nanocode_trace::warn!(
                 target: "nanocode_code_mode",

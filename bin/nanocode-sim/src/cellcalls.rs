@@ -1,3 +1,5 @@
+mod lazy;
+
 use std::{
     collections::{HashMap, HashSet},
     ops::Range,
@@ -374,6 +376,7 @@ fn cell_context(session: &str, call_id: &str) -> OwnedToolContext {
         output_token_budget: nanocode_code_mode::contract::DEFAULT_TOOL_OUTPUT_TOKENS,
         host_context: None,
         tool_settings: Default::default(),
+        cell_gate: None,
     }
 }
 
@@ -1477,6 +1480,7 @@ fn admission(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
         output_token_budget: nanocode_code_mode::contract::DEFAULT_TOOL_OUTPUT_TOKENS,
         host_context: None,
         tool_settings: Default::default(),
+        cell_gate: None,
     };
     let mut cx = Context::from_waker(Waker::noop());
     let mut exec = std::pin::pin!(runtime.execute("store('x', 1)", Arc::new(NoTools), context));
@@ -1706,6 +1710,10 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || shared_registry(seed, mutation, &clock))
     };
+    let lazy = {
+        let clock = Clock::new();
+        crate::host::entered(seed, &clock, || lazy::lazy_gate(seed, &clock))
+    };
     let remote_yield = {
         let clock = Clock::new();
         crate::host::entered(seed, &clock, || {
@@ -1725,6 +1733,7 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
         .and_then(|()| registry)
         .and_then(|()| shared)
         .and_then(|()| remote_yield)
+        .and_then(|()| lazy)
         .and_then(|()| root_recovery(seed, mutation))
         .and_then(|()| held_journals(seed, mutation))
         .and_then(|()| severed_cell(seed, mutation))

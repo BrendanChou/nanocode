@@ -19,6 +19,14 @@ pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 #[cfg(target_family = "wasm")]
 pub type ToolCallFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 
+pub trait CellGate: Send + Sync {
+    fn needs_row(&self, tool: &str) -> bool;
+
+    fn gated(&self) -> bool;
+
+    fn gate(&self) -> ToolCallFuture<'_, Result<(), String>>;
+}
+
 pub trait HistorySource: Send + Sync {
     fn items(&self) -> Vec<ResponseItem>;
 }
@@ -79,6 +87,7 @@ pub struct ToolContext<'a> {
     directory: Option<&'a std::path::Path>,
     tool_settings: ToolSettings,
     effect_key: Option<EffectKey>,
+    cell_gate: Option<&'a Arc<dyn CellGate>>,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -125,6 +134,7 @@ impl<'a> ToolContext<'a> {
             directory: None,
             tool_settings: ToolSettings::DEFAULT,
             effect_key: None,
+            cell_gate: None,
         }
     }
 
@@ -184,6 +194,19 @@ impl<'a> ToolContext<'a> {
     #[must_use]
     pub const fn effect_key(self) -> Option<EffectKey> {
         self.effect_key
+    }
+
+    #[must_use]
+    pub const fn with_cell_gate(mut self, cell_gate: Option<&'a Arc<dyn CellGate>>) -> Self {
+        if cell_gate.is_some() {
+            self.cell_gate = cell_gate;
+        }
+        self
+    }
+
+    #[must_use]
+    pub const fn cell_gate(self) -> Option<&'a Arc<dyn CellGate>> {
+        self.cell_gate
     }
 
     #[must_use]
