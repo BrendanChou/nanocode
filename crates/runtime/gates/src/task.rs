@@ -219,9 +219,10 @@ impl GateTask {
         extract: Arc<dyn Extract>,
         tools: Arc<dyn Tools>,
         keys: Arc<AtomMap<String, Key>>,
+        running: std::collections::HashSet<String>,
     ) -> Result<Option<Committed>, GatesError> {
         owned!(self, |session| session
-            .pinned(&*extract, &*tools, &keys)
+            .pinned(&*extract, &*tools, &keys, &running)
             .await)
     }
 

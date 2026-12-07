@@ -170,6 +170,7 @@ impl Registry {
             if !self.activity(root_session_id).await.pending_completions.is_empty() {
                 let _ = self.deliver_completions(parent, root_session_id).await;
             }
+            self.resume_completion_turns(root_session_id, parent).await;
         }
     }
 

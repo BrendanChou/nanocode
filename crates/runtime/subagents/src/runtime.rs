@@ -4471,6 +4471,10 @@ impl Registry {
         let Some(parent) = resolver.and_then(|resolver| resolver(root)) else {
             return;
         };
+        self.resume_completion_turns(root, &parent).await;
+    }
+
+    pub(crate) async fn resume_completion_turns(&self, root: &str, parent: &Agent) {
         if crate::sim::mutated(crate::sim::Mutation::ReadyStopsRoot) {
             for (_, control) in parent.turn_controls() {
                 drop(control.cancel().await);
