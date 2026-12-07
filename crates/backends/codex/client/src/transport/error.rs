@@ -140,6 +140,14 @@ pub enum ResponsesError {
 
         operation: &'static str,
     },
+
+    CrossVendorModel {
+        model: String,
+
+        host: String,
+
+        auth: crate::client::OpenAiAuthMode,
+    },
 }
 
 impl std::fmt::Display for ResponsesError {
@@ -240,6 +248,14 @@ impl std::fmt::Display for ResponsesError {
             Self::GatewayUnsupported { gateway, operation } => write!(
                 formatter,
                 "the {gateway} Responses gateway does not document {operation}"
+            ),
+            Self::CrossVendorModel { model, host, auth } => write!(
+                formatter,
+                "{model} is an Anthropic model, and this OpenAI client for {host} holds {}, so the request was not sent: set ANTHROPIC_API_KEY (or ANTHROPIC_BASE_URL) or switch to the Claude harness",
+                match auth {
+                    crate::client::OpenAiAuthMode::ApiKey => "an OpenAI API key",
+                    crate::client::OpenAiAuthMode::ChatGpt => "ChatGPT credentials",
+                }
             ),
         }
     }
@@ -472,6 +488,7 @@ impl ResponsesError {
             Self::Interrupted { .. } => "interrupted",
             Self::InvalidSseUtf8 { .. } => "invalid_sse_utf8",
             Self::GatewayUnsupported { .. } => "gateway_unsupported",
+            Self::CrossVendorModel { .. } => "cross_vendor_model",
         }
     }
 
@@ -731,7 +748,8 @@ impl ResponsesError {
             | Self::InvalidJson(_)
             | Self::UnexpectedBinary
             | Self::EncodeRequest(_)
-            | Self::GatewayUnsupported { .. } => {}
+            | Self::GatewayUnsupported { .. }
+            | Self::CrossVendorModel { .. } => {}
         }
     }
 }

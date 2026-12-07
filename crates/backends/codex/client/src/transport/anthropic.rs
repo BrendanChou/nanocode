@@ -22,10 +22,8 @@ use crate::client::{
 const ANTHROPIC_API_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 const ANTHROPIC_API_KEY_BETAS: &str = "interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
-const ANTHROPIC_SUBSCRIPTION_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
 const CLAUDE_CODE_SYSTEM_PREAMBLE: &str =
     "You are Claude Code, Anthropic's official CLI for Claude.";
-const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
 const THINKING_PREFIX: &str = "nc_anthropic_thinking:";
 const COMPACTION_PREFIX: &str = "nc_anthropic_compaction:";
 const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
@@ -229,7 +227,7 @@ fn extract_model_from_prefix(json: &str) -> Option<String> {
 #[must_use]
 pub fn endpoint_url(api_base_url: &str, subscription: bool) -> String {
     let trimmed = api_base_url.trim().trim_end_matches('/');
-    if trimmed.is_empty() || is_openai_default_url(trimmed) {
+    if trimmed.is_empty() {
         return if subscription {
             format!("{ANTHROPIC_API_URL}?beta=true")
         } else {
@@ -247,6 +245,30 @@ pub fn endpoint_url(api_base_url: &str, subscription: bool) -> String {
         url.push_str("?beta=true");
     }
     url
+}
+
+fn refuse_cross_vendor(
+    api_base_url: &str,
+    auth: &OpenAiAuthSnapshot,
+    model: &str,
+) -> Result<(), ResponsesError> {
+    if crate::sim::mutated(crate::sim::Mutation::AnthropicFirstPartyRetarget) {
+        return Ok(());
+    }
+    let trimmed = api_base_url.trim().trim_end_matches('/');
+    if auth.mode() != OpenAiAuthMode::ChatGpt && !is_openai_default_url(trimmed) {
+        return Ok(());
+    }
+    let host = trimmed
+        .parse::<nanocode_http::types::Uri>()
+        .ok()
+        .and_then(|uri| uri.host().map(str::to_owned))
+        .unwrap_or_else(|| trimmed.to_owned());
+    Err(ResponsesError::CrossVendorModel {
+        model: model.to_owned(),
+        host,
+        auth: auth.mode(),
+    })
 }
 
 fn is_openai_default_url(url: &str) -> bool {
@@ -1124,41 +1146,18 @@ fn sanitize_call_id(original: &str) -> String {
     out
 }
 
-fn build_host_headers(
-    auth: &OpenAiAuthSnapshot,
-    session_id: &str,
-    subscription: bool,
-) -> Vec<GatewayHeader> {
-    let mut headers = Vec::with_capacity(8);
+fn build_host_headers(auth: &OpenAiAuthSnapshot, session_id: &str) -> Vec<GatewayHeader> {
+    let mut headers = Vec::with_capacity(4);
     headers.push(GatewayHeader::plain("anthropic-version", ANTHROPIC_VERSION));
     if !session_id.is_empty() && nanocode_http::types::HeaderValue::from_str(session_id).is_ok() {
         headers.push(GatewayHeader::plain("x-claude-code-session-id", session_id));
     }
-    if subscription {
-        headers.push(GatewayHeader::plain(
-            "anthropic-beta",
-            ANTHROPIC_SUBSCRIPTION_BETAS,
-        ));
-        headers.push(GatewayHeader::plain("user-agent", CLAUDE_CLI_USER_AGENT));
-        headers.push(GatewayHeader::plain("x-app", "cli"));
-        headers.push(GatewayHeader::plain(
-            "anthropic-dangerous-direct-browser-access",
-            "true",
-        ));
-        if auth.sends_bearer() {
-            headers.push(GatewayHeader::secret(
-                "authorization",
-                &format!("Bearer {}", auth.bearer()),
-            ));
-        }
-    } else {
-        headers.push(GatewayHeader::plain(
-            "anthropic-beta",
-            ANTHROPIC_API_KEY_BETAS,
-        ));
-        if auth.sends_bearer() {
-            headers.push(GatewayHeader::secret("x-api-key", auth.bearer()));
-        }
+    headers.push(GatewayHeader::plain(
+        "anthropic-beta",
+        ANTHROPIC_API_KEY_BETAS,
+    ));
+    if auth.sends_bearer() {
+        headers.push(GatewayHeader::secret("x-api-key", auth.bearer()));
     }
     headers
 }
@@ -1172,11 +1171,11 @@ pub(crate) async fn send(
     session_id: &str,
     request: &OutgoingRequest,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let subscription = auth.mode() == OpenAiAuthMode::ChatGpt;
     let raw_request = request.text()?;
     let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
-    let translated = translate_request_internal(&raw_request, subscription, cache_one_hour)?;
-    let endpoint = endpoint_url(api_base_url, subscription);
+    let translated = translate_request_internal(&raw_request, false, cache_one_hour)?;
+    refuse_cross_vendor(api_base_url, auth, &translated.model)?;
+    let endpoint = endpoint_url(api_base_url, false);
     let mut builder = client
         .post(endpoint)
         .header(header::CONTENT_TYPE, "application/json")
@@ -1185,20 +1184,9 @@ pub(crate) async fn send(
     if !session_id.is_empty() && nanocode_http::types::HeaderValue::from_str(session_id).is_ok() {
         builder = builder.header("x-claude-code-session-id", session_id);
     }
-    if subscription {
-        builder = builder
-            .header("anthropic-beta", ANTHROPIC_SUBSCRIPTION_BETAS)
-            .header(header::USER_AGENT, CLAUDE_CLI_USER_AGENT)
-            .header("x-app", "cli")
-            .header("anthropic-dangerous-direct-browser-access", "true");
-        if auth.sends_bearer() {
-            builder = builder.bearer_auth(auth.bearer());
-        }
-    } else {
-        builder = builder.header("anthropic-beta", ANTHROPIC_API_KEY_BETAS);
-        if auth.sends_bearer() {
-            builder = builder.header("x-api-key", auth.bearer());
-        }
+    builder = builder.header("anthropic-beta", ANTHROPIC_API_KEY_BETAS);
+    if auth.sends_bearer() {
+        builder = builder.header("x-api-key", auth.bearer());
     }
     let http_request = builder
         .body(translated.body)
@@ -1273,12 +1261,12 @@ pub(crate) async fn send_host(
     thread_id: &str,
     request: &OutgoingRequest,
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
-    let subscription = auth.mode() == OpenAiAuthMode::ChatGpt;
     let raw_request = request.text()?;
     let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
-    let translated = translate_request_internal(&raw_request, subscription, cache_one_hour)?;
-    let endpoint = endpoint_url(api_base_url, subscription);
-    let headers = build_host_headers(auth, session_id, subscription);
+    let translated = translate_request_internal(&raw_request, false, cache_one_hour)?;
+    refuse_cross_vendor(api_base_url, auth, &translated.model)?;
+    let endpoint = endpoint_url(api_base_url, false);
+    let headers = build_host_headers(auth, session_id);
     let connect = HostConnectRequest::new_with_thread_id(
         &endpoint,
         auth.bearer(),
