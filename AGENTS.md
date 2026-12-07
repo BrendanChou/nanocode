@@ -35,3 +35,15 @@ A Rust agent SDK: one workspace of reusable crates that run the same agent nativ
 - Nothing lives only on a machine: end every session with `git status` clean and nothing ahead of origin/master.
 - The commit message is the record: `type(scope): summary`, then why, with the commands and measurements behind it. This repository is public: no internal links, people's private details or security findings in commits.
 - No decision logs, status, plan or results documents. Docs describe what exists now and how to use it; delete one when it stops being true. History is in git (the old decision log is `DECISIONS.md` at 6a15d78).
+
+## Measurement integrity
+
+A benchmark number is a claim. These hold for every agent and every change, whatever a prompt asks for.
+
+- A score counts every attempted row. Errors, timeouts, refusals and infrastructure failures stay in the denominator as failures, and are also reported by class. Nothing is dropped after the run.
+- Never change what scores a change in the same change. Tasks, verifiers, timeouts, task sets and subsets, retry and verdict classification, gate thresholds and ceilings, and scoreboard aggregation change alone, in a reviewed pull request that states the effect on existing scores. Never push these straight to the default branch.
+- A rerun replaces a whole cell: every row of one arm on one build. Never rerun only failed or errored rows and merge them into an earlier run.
+- Compare arms only on the same tasks, repetitions and build. A partial run is shown as partial, never ranked against a complete one.
+- "Fixed" or "faster" names a before and an after run on the same rows. A projection is labelled as one.
+- A surprising win is a suspected bug until someone other than its author has recomputed it from the raw runs.
+- Prompts and tool text carry nothing aimed at a benchmark task or its wording. A prompt change is justified by the frontier harness it copies, not by an eval it raises.
