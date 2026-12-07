@@ -445,6 +445,7 @@ impl ClaudeToolReply {
 pub struct ClaudeTools {
     tools: Vec<(ToolDefinition, Handler)>,
     dynamic: Vec<DynamicToolsFactory>,
+    pub(crate) tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     custom_tool_search: bool,
     adapter_cleanup: Vec<ToolCleanup>,
     pub(crate) adapter_shutdown: Vec<ToolCleanup>,
@@ -660,6 +661,14 @@ impl ClaudeTools {
         F: Fn() -> Self + Send + Sync + 'static,
     {
         self.dynamic.push(Arc::new(factory));
+        self
+    }
+
+    pub(crate) fn tools_ready<F>(mut self, check: F) -> Self
+    where
+        F: Fn() -> Result<()> + Send + Sync + 'static,
+    {
+        self.tools_ready.push(Arc::new(check));
         self
     }
 
@@ -1000,6 +1009,7 @@ pub struct ClaudeBuilder {
     tools_factory: Option<ClaudeToolsFactory>,
     tools_adapter: Option<Arc<dyn Fn(ClaudeTools) -> Result<ClaudeTools> + Send + Sync>>,
     dynamic_tools: Vec<DynamicToolsFactory>,
+    tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     deadline: Option<crate::Deadline>,
     yield_floor: Option<std::time::Duration>,
@@ -1116,6 +1126,7 @@ impl ClaudeBuilder {
             tools_factory: None,
             tools_adapter: None,
             dynamic_tools: Vec::new(),
+            tools_ready: Vec::new(),
             tool_hooks: Vec::new(),
             deadline: None,
             yield_floor: None,
@@ -4139,6 +4150,7 @@ struct State {
     system_value: std::sync::OnceLock<Option<Arc<Value>>>,
     tools: Vec<ToolDefinition>,
     dynamic_tools: Vec<DynamicToolsFactory>,
+    tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     server_tools: Vec<ServerToolDefinition>,
     handlers: HashMap<String, Handler>,

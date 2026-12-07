@@ -87,4 +87,11 @@ pub mod __private {
     ) -> (Vec<crate::ToolDefinition>, Vec<(String, String)>) {
         runtime.model_contract(session_id)
     }
+
+    pub fn try_model_contract(
+        runtime: &crate::runtime::ToolRuntime,
+        session_id: &str,
+    ) -> Result<(Vec<crate::ToolDefinition>, Vec<(String, String)>), String> {
+        runtime.try_model_contract(session_id)
+    }
 }

@@ -1352,12 +1352,22 @@ impl CodeModeHost for CodeModeExecutors {
         true
     }
 
+    fn requires_hand(&self, session_id: &str) -> bool {
+        matches!(
+            self.read(session_id, |state| state.placement(session_id)),
+            Placement::Hand(_)
+        )
+    }
+
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         match self.placement(session_id) {
             Placement::Hand(HandRoute {
                 host: Some(host), ..
             }) => host.tool_definitions(session_id),
-            _ => Ok(Vec::new()),
+            Placement::Hand(HandRoute {
+                name, host: None, ..
+            }) => Err(disconnected(&name)),
+            Placement::Local => Ok(Vec::new()),
         }
     }
 
@@ -1577,5 +1587,56 @@ impl CodeModeHost for CodeModeExecutors {
             self.settle_cells(session_id);
             outcome
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    struct StaticHost(Vec<ToolDefinition>);
+
+    impl CodeModeHost for StaticHost {
+        fn tool_definitions(&self, _session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+            Ok(self.0.clone())
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _source: &'a str,
+            _context: ToolContext<'a>,
+        ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
+            Box::pin(async { Err(CodeModeHostError::new("unused")) })
+        }
+    }
+
+    #[test]
+    fn tool_definitions_fails_for_disconnected_pinned_hand_and_recovers_on_attach() {
+        let executors = CodeModeExecutors::new();
+        executors.select_prompt_hand("sess-1", Some("sandbox"));
+        assert!(executors.requires_hand("sess-1"));
+        assert!(!executors.requires_hand("sess-local"));
+
+        let err = executors
+            .tool_definitions("sess-1")
+            .expect_err("disconnected pinned hand must fail tool_definitions");
+        assert!(
+            err.to_string().contains("hand `sandbox` selected for this session is not connected"),
+            "unexpected error: {err}"
+        );
+
+        // Unpinned local session still returns Ok(vec![]).
+        assert!(executors.tool_definitions("sess-local").unwrap().is_empty());
+
+        // Attaching the hand immediately restores its tool definitions.
+        let def = ToolDefinition::function(
+            "bash",
+            "run shell",
+            serde_json::json!({"type": "object", "properties": {}}),
+        );
+        executors.insert("sandbox", Arc::new(StaticHost(vec![def])));
+        let defs = executors.tool_definitions("sess-1").expect("attached hand returns defs");
+        assert_eq!(defs.len(), 1);
+        assert_eq!(defs[0].name(), "bash");
     }
 }

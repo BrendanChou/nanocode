@@ -786,6 +786,28 @@ pub(super) fn model_tools(
     session_id: &str,
 ) -> Vec<ToolDefinition> {
     let (mut tool_specs, _) = model_tool_contract(tools, session_id);
+    append_web_search(tools, config, model, &mut tool_specs);
+    tool_specs
+}
+
+pub(super) fn try_model_tools(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    session_id: &str,
+) -> Result<Vec<ToolDefinition>> {
+    let (mut tool_specs, _) =
+        try_model_tool_contract(tools, session_id).map_err(NanocodeError::InvalidRequest)?;
+    append_web_search(tools, config, model, &mut tool_specs);
+    Ok(tool_specs)
+}
+
+fn append_web_search(
+    tools: &ToolRuntime,
+    config: &ModelConfig,
+    model: Model,
+    tool_specs: &mut Vec<ToolDefinition>,
+) {
     if tools.web_search_enabled()
         && !model.uses_responses_lite()
         && config.responses_gateway.is_none()
@@ -793,7 +815,6 @@ pub(super) fn model_tools(
     {
         tool_specs.push(ToolDefinition::web_search(true));
     }
-    tool_specs
 }
 
 #[doc(hidden)]
@@ -1074,7 +1095,7 @@ pub(super) fn attempt_factory(
     config: &ModelConfig,
 ) -> Result<ResponsesAttemptFactory> {
     let system_prompt = config.base_system_prompt();
-    let tool_specs = model_tools(tools, config, model, events.request_id());
+    let tool_specs = try_model_tools(tools, config, model, events.request_id())?;
     let (tool_specs, system_prompt) = transformed_prefix(
         tool_specs,
         &system_prompt,

@@ -123,6 +123,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         builder.client_tool_search |= custom_tool_search;
         builder.tools.extend(native.tools);
         builder.dynamic_tools.extend(native.dynamic);
+        builder.tools_ready.extend(native.tools_ready);
         adapter_cleanup.extend(native.adapter_cleanup);
         adapter_shutdown.extend(native.adapter_shutdown);
         code_turn_cleanup.extend(native.code_turn_cleanup);
@@ -336,6 +337,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 })
                 .collect(),
             dynamic,
+            tools_ready: std::mem::take(&mut builder.tools_ready),
             custom_tool_search: false,
             adapter_cleanup: Vec::new(),
             adapter_shutdown: Vec::new(),
@@ -374,6 +376,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             definitions.push(definition);
         }
         builder.dynamic_tools = adapted.dynamic;
+        builder.tools_ready.extend(adapted.tools_ready);
         adapter_cleanup.extend(adapted.adapter_cleanup);
         adapter_shutdown.extend(adapted.adapter_shutdown);
         code_turn_cleanup.extend(adapted.code_turn_cleanup);
@@ -686,6 +689,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         recovery,
         abandon,
         dynamic_tools: builder.dynamic_tools,
+        tools_ready: builder.tools_ready,
         tool_hooks: builder.tool_hooks,
         server_tools: builder.server_tools,
         handlers,

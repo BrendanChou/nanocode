@@ -198,15 +198,16 @@ impl EmbeddedToolRuntime {
         self.model_contract(session_id).0
     }
 
+    pub fn try_model_specs(&self, session_id: &str) -> Result<Vec<ToolDefinition>, String> {
+        self.try_model_contract(session_id)
+            .map(|(definitions, _)| definitions)
+    }
+
     pub(crate) fn model_contract(
         &self,
         session_id: &str,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
-        let mode = match self.host() {
-            Some(host) if !self.direct => host.tool_mode(),
-            _ => EmbeddedToolMode::Direct,
-        };
-        let mut definitions =
+        let definitions =
             self.host()
                 .map_or_else(Vec::new, |host| match host.tool_definitions(session_id) {
                     Ok(definitions) => definitions,
@@ -219,6 +220,44 @@ impl EmbeddedToolRuntime {
                         Vec::new()
                     }
                 });
+        self.assemble_model_contract(definitions)
+    }
+
+    pub(crate) fn try_model_contract(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
+        let mode = match self.host() {
+            Some(host) if !self.direct => host.tool_mode(),
+            _ => EmbeddedToolMode::Direct,
+        };
+        let definitions = match self.host() {
+            Some(host) => host
+                .tool_definitions(session_id)
+                .map_err(|error| error.to_string())?,
+            None => Vec::new(),
+        };
+        let (specs, nested) = self.assemble_model_contract(definitions);
+        if mode == EmbeddedToolMode::Direct
+            && specs.is_empty()
+            && self.host().is_some_and(|host| host.requires_hand(session_id))
+        {
+            return Err(
+                "hand selected for this session exposes no callable tools; nothing was dispatched"
+                    .to_owned(),
+            );
+        }
+        Ok((specs, nested))
+    }
+
+    fn assemble_model_contract(
+        &self,
+        mut definitions: Vec<ToolDefinition>,
+    ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
+        let mode = match self.host() {
+            Some(host) if !self.direct => host.tool_mode(),
+            _ => EmbeddedToolMode::Direct,
+        };
         definitions.retain(|definition| {
             !self.hidden_host_tool(definition.name())
                 && !self

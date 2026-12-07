@@ -195,6 +195,13 @@ impl ToolRuntime {
         }
     }
 
+    pub fn try_model_specs(&self, session_id: &str) -> Result<Vec<ToolDefinition>, String> {
+        match &self.inner {
+            Runtime::Native(runtime) => Ok(runtime.model_specs(session_id)),
+            Runtime::Host(runtime) => runtime.try_model_specs(session_id),
+        }
+    }
+
     pub(crate) fn model_contract(
         &self,
         session_id: &str,
@@ -202,6 +209,16 @@ impl ToolRuntime {
         match &self.inner {
             Runtime::Native(runtime) => runtime.model_contract(session_id),
             Runtime::Host(runtime) => runtime.model_contract(session_id),
+        }
+    }
+
+    pub(crate) fn try_model_contract(
+        &self,
+        session_id: &str,
+    ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
+        match &self.inner {
+            Runtime::Native(runtime) => Ok(runtime.model_contract(session_id)),
+            Runtime::Host(runtime) => runtime.try_model_contract(session_id),
         }
     }
 

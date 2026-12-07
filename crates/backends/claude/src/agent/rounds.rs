@@ -457,6 +457,9 @@ pub(super) fn run_rounds<'a>(
                 .collect::<Vec<_>>()
                 .join("-");
                 attempted_scope.clone_from(&scope);
+                for check in &state.tools_ready {
+                    check()?;
+                }
                 let response = state
                     .response(
                         &pending,

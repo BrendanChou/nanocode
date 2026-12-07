@@ -998,6 +998,8 @@ impl ModelRun {
                 admitted = self.retain_before_model_call(session, call_index).await?;
             }
             first_batch = false;
+            try_model_tool_contract(&session.tools, self.events.request_id())
+                .map_err(NanocodeError::InvalidRequest)?;
             Self::publish_fork_snapshot(session, fork_snapshots, self.global_instructions.as_ref());
             let ModelCallOutcome {
                 request,

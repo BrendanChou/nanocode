@@ -121,12 +121,7 @@ pub mod tools {
 pub mod __private {
     pub use nanocode_tool_host::__private::*;
 
-    pub fn model_contract(
-        runtime: &nanocode_tool_host::runtime::ToolRuntime,
-        session_id: &str,
-    ) -> (Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>) {
-        let (mut definitions, summaries) =
-            nanocode_tool_host::__private::model_contract(runtime, session_id);
+    fn sort_definitions(definitions: &mut [nanocode_tools::ToolDefinition]) {
         definitions.sort_by_key(|definition| match definition.name() {
             "exec" | "wait" => 0,
             "exec_command" => 1,
@@ -136,7 +131,26 @@ pub mod __private {
             "view_image" => 5,
             _ => 6,
         });
+    }
+
+    pub fn model_contract(
+        runtime: &nanocode_tool_host::runtime::ToolRuntime,
+        session_id: &str,
+    ) -> (Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>) {
+        let (mut definitions, summaries) =
+            nanocode_tool_host::__private::model_contract(runtime, session_id);
+        sort_definitions(&mut definitions);
         (definitions, summaries)
+    }
+
+    pub fn try_model_contract(
+        runtime: &nanocode_tool_host::runtime::ToolRuntime,
+        session_id: &str,
+    ) -> std::result::Result<(Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>), String> {
+        let (mut definitions, summaries) =
+            nanocode_tool_host::__private::try_model_contract(runtime, session_id)?;
+        sort_definitions(&mut definitions);
+        Ok((definitions, summaries))
     }
 }
 

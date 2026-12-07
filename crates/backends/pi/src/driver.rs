@@ -257,13 +257,13 @@ fn pi_spec(name: &str) -> Option<PiToolSpec> {
 fn collect_tool_specs(
     runtime: &ToolRuntime,
     session_id: &str,
-) -> (
-    Vec<PiToolSpec>,
-    std::collections::HashMap<String, ToolRoute>,
-) {
+) -> Result<(Vec<PiToolSpec>, std::collections::HashMap<String, ToolRoute>)> {
     let mut raw = Vec::new();
     let mut names = std::collections::HashSet::new();
-    for def in runtime.model_specs(session_id) {
+    let defs = runtime
+        .try_model_specs(session_id)
+        .map_err(NanocodeError::InvalidRequest)?;
+    for def in defs {
         if let ToolDefinition::Function {
             name,
             description,
@@ -333,7 +333,7 @@ fn collect_tool_specs(
         specs.push(spec);
     }
 
-    (specs, routes)
+    Ok((specs, routes))
 }
 
 async fn run_one_tool(
@@ -864,9 +864,6 @@ impl Inner {
                 .await;
         }
 
-        let (specs, tool_routes) =
-            collect_tool_specs(&self.config.runtime, &self.config.session_id);
-        let system_prompt = self.system_prompt(&specs);
         let context_window = effective_auto_compact_window(
             *self.auto_compact.get(),
             self.config.context_window,
@@ -907,7 +904,21 @@ impl Inner {
                 .await;
         }
 
+        let mut tool_routes = std::collections::HashMap::new();
+        let mut preflight_error: Option<NanocodeError> = None;
+        let mut preflight_failed = false;
+        if outcome.is_err() {
+            match collect_tool_specs(&self.config.runtime, &self.config.session_id) {
+                Ok((_, routes)) => tool_routes = routes,
+                Err(error) => preflight_error = Some(error),
+            }
+        }
+
         if resuming_turn && !resumed_pending_calls.is_empty() {
+            if let Some(error) = preflight_error.take() {
+                outcome = Err(error);
+                preflight_failed = true;
+            } else {
             let mut cancelled_at: Option<usize> = None;
             for (idx, call) in resumed_pending_calls.iter().enumerate() {
                 if cancel.is_fired() || self.life() != OPEN {
@@ -1027,14 +1038,28 @@ impl Inner {
                 }
                 self.messages.set(messages.clone());
             }
+            }
         }
 
-        let skip_rounds = outcome.is_ok() || matches!(outcome, Err(NanocodeError::TurnCancelled));
+        let skip_rounds =
+            preflight_failed || outcome.is_ok() || matches!(outcome, Err(NanocodeError::TurnCancelled));
         for _round in 0..if skip_rounds { 0 } else { MAX_ROUNDS_PER_TURN } {
             if cancel.is_fired() || self.life() != OPEN {
                 outcome = Err(NanocodeError::TurnCancelled);
                 break;
             }
+            let (specs, round_routes) = match preflight_error.take().map_or_else(
+                || collect_tool_specs(&self.config.runtime, &self.config.session_id),
+                Err,
+            ) {
+                Ok(collected) => collected,
+                Err(error) => {
+                    outcome = Err(error);
+                    break;
+                }
+            };
+            tool_routes = round_routes;
+            let system_prompt = self.system_prompt(&specs);
 
             let pending_steers = (*self.steers.set(Vec::new())).clone();
             for steer in pending_steers {
@@ -1851,5 +1876,102 @@ mod tests {
             ),
             None
         );
+    }
+
+    struct StaticRemoteHost {
+        pinned_session: String,
+        state: std::sync::Mutex<std::result::Result<Vec<ToolDefinition>, String>>,
+    }
+
+    impl nanocode_tool_host::embedded::CodeModeHost for StaticRemoteHost {
+        fn requires_hand(&self, session_id: &str) -> bool {
+            session_id == self.pinned_session
+        }
+
+        fn tool_definitions(
+            &self,
+            session_id: &str,
+        ) -> std::result::Result<Vec<ToolDefinition>, nanocode_tool_host::embedded::CodeModeHostError> {
+            if session_id != self.pinned_session {
+                return Ok(Vec::new());
+            }
+            self.state
+                .lock()
+                .unwrap()
+                .clone()
+                .map_err(nanocode_tool_host::embedded::CodeModeHostError::new)
+        }
+
+        fn execute<'a>(
+            &'a self,
+            _source: &'a str,
+            _context: ToolContext<'a>,
+        ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<nanocode_tool_host::embedded::CodeModeExecution, nanocode_tool_host::embedded::CodeModeHostError>> {
+            Box::pin(async {
+                Err(nanocode_tool_host::embedded::CodeModeHostError::new("unused"))
+            })
+        }
+    }
+
+    #[test]
+    fn collect_tool_specs_rejects_disconnected_or_empty_pinned_hand_and_recovers_on_reconnect() {
+        use nanocode_tool_host::{ToolExposure, Tools};
+
+        let host = Arc::new(StaticRemoteHost {
+            pinned_session: "sess-pi".to_owned(),
+            state: std::sync::Mutex::new(Err(
+                "hand `sandbox` selected for this session is not connected; nothing was dispatched"
+                    .to_owned(),
+            )),
+        });
+        let selected = Tools::builder()
+            .code_mode_host(Arc::clone(&host) as Arc<dyn nanocode_tool_host::embedded::CodeModeHost>)
+            .exposure(ToolExposure::DirectOnly)
+            .build()
+            .expect("build tools");
+        let runtime = ToolRuntime::new_with_tools(std::path::PathBuf::from("/"), Vec::new(), &selected);
+
+        // 1. Disconnected pinned hand must fail immediately instead of returning empty specs.
+        let err = collect_tool_specs(&runtime, "sess-pi")
+            .err()
+            .expect("disconnected hand must fail");
+        assert!(
+            err.to_string().contains("hand `sandbox` selected for this session is not connected"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Connected pinned hand exposing zero tools must also fail in DirectOnly mode.
+        *host.state.lock().unwrap() = Ok(Vec::new());
+        let err = collect_tool_specs(&runtime, "sess-pi")
+            .err()
+            .expect("empty tool catalog must fail");
+        assert!(
+            err.to_string().contains("exposes no callable tools"),
+            "unexpected error: {err}"
+        );
+
+        // 3. Reconnecting with standard pi hand tools immediately exposes read/bash/edit/write.
+        *host.state.lock().unwrap() = Ok(["read", "bash", "edit", "write"]
+            .into_iter()
+            .map(|name| {
+                ToolDefinition::function(
+                    name,
+                    format!("{name} tool"),
+                    serde_json::json!({"type": "object", "properties": {}}),
+                )
+            })
+            .collect());
+        let (specs, routes) = collect_tool_specs(&runtime, "sess-pi")
+            .ok()
+            .expect("reconnected hand must expose tools");
+        let names: Vec<&str> = specs.iter().map(|spec| spec.name.as_str()).collect();
+        assert_eq!(names, vec!["bash", "edit", "read", "write"]);
+        assert_eq!(routes.len(), 4);
+
+        // 4. Local/unpinned session (no pinned hand) still permits empty tool specs.
+        let (local_specs, _) = collect_tool_specs(&runtime, "sess-local")
+            .ok()
+            .expect("unpinned session may have no tools");
+        assert!(local_specs.is_empty());
     }
 }

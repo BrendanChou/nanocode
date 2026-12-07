@@ -217,6 +217,14 @@ pub(super) fn install(
                 ClaudeTools::new()
             })
         });
+        let ready_runtime = Arc::clone(&runtime);
+        let ready_session_id = handle.session_id().to_owned();
+        native = native.tools_ready(move || {
+            ready_runtime
+                .try_model_specs(&ready_session_id)
+                .map(|_| ())
+                .map_err(NanocodeError::InvalidRequest)
+        });
     }
     if let Some(watches) = held {
         native = hold_hand_jobs(

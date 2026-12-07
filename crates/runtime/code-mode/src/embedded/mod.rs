@@ -200,6 +200,10 @@ pub trait CodeModeHost: Send + Sync + 'static {
         })
     }
 
+    fn requires_hand(&self, _session_id: &str) -> bool {
+        false
+    }
+
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError>;
 
     fn execute<'a>(
@@ -431,6 +435,9 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
     }
     fn quiet(&self, session_id: &str) -> bool {
         (**self).quiet(session_id)
+    }
+    fn requires_hand(&self, session_id: &str) -> bool {
+        (**self).requires_hand(session_id)
     }
     fn tool_definitions(&self, session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
         (**self).tool_definitions(session_id)
