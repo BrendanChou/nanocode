@@ -55,7 +55,6 @@ pub const COVERAGE: &[&str] = &[
     "runtime_compacted_mid_turn",
     "runtime_compaction_resumed",
     "runtime_seen_aged",
-    "runtime_prompts_seen_across_compactions",
     "runtime_carried_chunks",
     "runtime_ack_early",
     "runtime_at_risk",
@@ -116,7 +115,6 @@ pub enum Mutation {
     CompactionIgnored,
     CompactionFlushed,
     SeenUnaged,
-    PromptsDropped,
     AckSkipped,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
@@ -131,7 +129,7 @@ pub enum Mutation {
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 21] = [
+pub const ALL: [Mutation; 20] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -140,7 +138,6 @@ pub const ALL: [Mutation; 21] = [
     Mutation::CompactionIgnored,
     Mutation::CompactionFlushed,
     Mutation::SeenUnaged,
-    Mutation::PromptsDropped,
     Mutation::AckSkipped,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
@@ -177,7 +174,6 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
-            | Self::PromptsDropped
             | Self::AckSkipped => self.gates().name(),
         }
     }
@@ -195,7 +191,6 @@ impl Mutation {
             }
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
-            Self::PromptsDropped => Invariant::D2,
             Self::GeminiPromptOpens | Self::GeminiPromptTwice | Self::ClaudePromptTwice => {
                 Invariant::D2
             }
@@ -214,7 +209,6 @@ impl Mutation {
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
             Self::CompactionFlushed => nanocode_gates::sim::Mutation::CompactionFlushed,
             Self::SeenUnaged => nanocode_gates::sim::Mutation::SeenUnaged,
-            Self::PromptsDropped => nanocode_gates::sim::Mutation::CompactionPromptsDropped,
             Self::AckSkipped => nanocode_gates::sim::Mutation::AckSkipped,
             Self::ExecUngated
             | Self::FoldResumeReadmits
@@ -247,7 +241,6 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
-            | Self::PromptsDropped
             | Self::AckSkipped
             | Self::JournalOnStore
             | Self::GeminiPromptOpens
@@ -269,7 +262,6 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
-            | Self::PromptsDropped
             | Self::AckSkipped
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
@@ -1529,33 +1521,6 @@ fn aged(run: &mut Run) -> Result<(), String> {
         nanocode_sync::block_on(session.reply(nanocode_gatelog::Outcome::Completed))
             .map_err(|error| format!("reply {turn}: {error}"))?;
         session.published().map_err(|error| error.to_string())?;
-    }
-    let reopened = nanocode_sync::block_on(nanocode_gates::GateSession::open(
-        Arc::clone(&gates) as Arc<dyn GateStore>,
-        Session::new(SESSION),
-        Policy {
-            codec: Codec::Plain,
-            at_risk: AtRisk { max: None },
-            seen: Window::Turns(window),
-            thinking: ThinkingRetention::Session,
-        },
-    ))
-    .map_err(|error| format!("reopen: {error}"))?;
-    let live = reopened.live().map_err(|error| error.to_string())?;
-    let forgotten: Vec<u64> = (0..turns)
-        .filter(|turn| !live.seen(&client_id(*turn)))
-        .collect();
-    if turns > every {
-        run.cover("runtime_prompts_seen_across_compactions");
-    }
-    run.checked(Invariant::D2);
-    if !forgotten.is_empty() {
-        run.fail(
-            Invariant::D2,
-            format!(
-                "runtime: after compactions every {every} turns the reopened session forgot the prompts of turns {forgotten:?}, so a repost of one runs again"
-            ),
-        );
     }
     Ok(())
 }

@@ -423,7 +423,7 @@ impl Core {
                 .map(|id| (ordinal, id))
                 .collect();
             self.writer
-                .compact(digest, &turn.summary, Vec::new(), (seen, Vec::new()), &[])?;
+                .compact(digest, &turn.summary, Vec::new(), seen, &[])?;
             self.commit(run, store, world)?;
             run.count("compactions", 1);
         }

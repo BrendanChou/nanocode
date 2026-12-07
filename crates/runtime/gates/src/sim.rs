@@ -20,7 +20,6 @@ pub enum Mutation {
     SeenIgnored,
     CompactionFlushed,
     SeenUnaged,
-    CompactionPromptsDropped,
     AckSkipped,
     RebuildUnbased,
     CompactionBuffered,
@@ -60,7 +59,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 49] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -74,7 +73,6 @@ impl Mutation {
         Self::SeenIgnored,
         Self::CompactionFlushed,
         Self::SeenUnaged,
-        Self::CompactionPromptsDropped,
         Self::AckSkipped,
         Self::RebuildUnbased,
         Self::CompactionBuffered,
@@ -128,7 +126,6 @@ impl Mutation {
             Self::SeenIgnored => "gates_seen_ignored",
             Self::CompactionFlushed => "runtime_compaction_flushed",
             Self::SeenUnaged => "runtime_seen_unaged",
-            Self::CompactionPromptsDropped => "runtime_compaction_prompts_dropped",
             Self::AckSkipped => "runtime_ack_skipped",
             Self::RebuildUnbased => "gates_rebuild_unbased",
             Self::CompactionBuffered => "gates_compaction_buffered",

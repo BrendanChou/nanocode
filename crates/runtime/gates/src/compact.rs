@@ -52,30 +52,6 @@ impl GateSession {
         Ok(ids)
     }
 
-    pub fn prompts_seen(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
-        let writer = self.writer()?;
-        if crate::sim::mutated(crate::sim::Mutation::CompactionPromptsDropped) {
-            return Ok(Vec::new());
-        }
-        let mut ids = Vec::new();
-        let mut after_seen = false;
-        for live in writer.live().iter() {
-            match &live.entry {
-                Entry::Input {
-                    class: InputClass::Prompt,
-                    id,
-                    ..
-                } => ids.push((live.turn, *id)),
-                Entry::Seen(held) if after_seen => ids.extend_from_slice(held),
-                _ => {}
-            }
-            after_seen = matches!(live.entry, Entry::Seen(_));
-        }
-        ids.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)));
-        ids.dedup_by(|later, kept| later.1 == kept.1);
-        Ok(ids)
-    }
-
     pub async fn compact(
         &mut self,
         template: Hash,
@@ -83,7 +59,6 @@ impl GateSession {
         retained: Vec<Entry>,
     ) -> Result<Committed, GatesError> {
         let seen = self.seen_window()?;
-        let prompts = self.prompts_seen()?;
         let missing = self.writer()?.carried_chunks();
         let bodies = if missing.is_empty() {
             Vec::new()
@@ -91,7 +66,7 @@ impl GateSession {
             self.plain_chunks(&missing).await?
         };
         self.writing()?
-            .compact(template, summary, retained, (seen, prompts), &bodies)?;
+            .compact(template, summary, retained, seen, &bodies)?;
         self.flush().await
     }
 

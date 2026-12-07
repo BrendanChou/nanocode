@@ -750,7 +750,6 @@ default_table='
 1 canary_write_set_runtime_compaction_ignored canary:16 --scenario write_set --subject runtime --mutation runtime_compaction_ignored
 1 canary_write_set_runtime_compaction_flushed canary:16 --scenario write_set --subject runtime --mutation runtime_compaction_flushed
 1 canary_write_set_runtime_seen_unaged canary:16 --scenario write_set --subject runtime --mutation runtime_seen_unaged
-1 canary_write_set_runtime_compaction_prompts_dropped canary:16 --scenario write_set --subject runtime --mutation runtime_compaction_prompts_dropped
 1 canary_write_set_runtime_ack_skipped canary:16 --scenario write_set --subject runtime --mutation runtime_ack_skipped
 1 canary_write_set_runtime_resume_estimates_context canary:16 --scenario write_set --subject runtime --mutation runtime_resume_estimates_context
 1 canary_write_set_runtime_resume_forgets_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_forgets_usage
