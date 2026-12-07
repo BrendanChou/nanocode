@@ -461,6 +461,7 @@ default_table='
 1 canary_inbox_stress_edit_retry_skips_receipt canary:8 --scenario inbox_stress --mutation edit_retry_skips_receipt
 1 canary_inbox_stress_rejected_turn_retries canary:8 --scenario inbox_stress --mutation rejected_turn_retries
 1 canary_inbox_stress_steer_open_unread canary:8 --scenario inbox_stress --mutation gates_steer_open_unread
+1 canary_inbox_stress_steer_unacked canary:8 --scenario inbox_stress --mutation steer_unacked
 4 inbox_stress_gatelog pass --scenario inbox_stress --policy gatelog
 2 inbox_stress_gatelog_twice pass --scenario inbox_stress --policy gatelog --twice
 8 board_brief pass --scenario board_brief

@@ -12,12 +12,12 @@ mod text;
 
 pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, get_blob};
 pub use fact::{
-    AgentMessageInput, Base, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
+    AgentMessageInput, Base, COMPLETION_REQUEST_PREFIX, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
     Divergence, DurableFold, EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind,
-    Intent, IntentTarget, MARKER_FORMATS, Marker, MarkerFormat, ModelOut, Outcome, OwnedFact,
-    PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start, StoredFact,
+    Intent, IntentTarget, MARKER_FORMATS, MOVED, Marker, MarkerFormat, ModelOut, Outcome, OwnedFact,
+    PENDING_AFTER, PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start, StoredFact,
     TurnStatus,
-    VALUE_INLINE_BYTES, Value, Values, referenced,
+    VALUE_INLINE_BYTES, Value, Values, moved_after, pending_after, referenced,
 };
 pub use fact_log::{
     Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,

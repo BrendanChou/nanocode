@@ -9,12 +9,9 @@ use std::{
     time::Duration,
 };
 
+use nanocode_durability::facts::COMPLETION_REQUEST_PREFIX;
 #[cfg(feature = "full")]
-use nanocode_subagents::{
-    AgentId, AgentUpdate, COMPLETION_REQUEST_PREFIX, Restoration, ScopedAgentUpdate,
-};
-#[cfg(not(feature = "full"))]
-const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+use nanocode_subagents::{AgentId, AgentUpdate, Restoration, ScopedAgentUpdate};
 use nanocode_sync::future::{Either, select};
 use nanocode_sync::{Atom, Mailbox, Signal, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
@@ -1701,6 +1698,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     }
                     SteerReceiptStatus::Unknown => return Ok((MovedQueued::Unknown, None)),
                 }
+                shared.log.acknowledge().await?;
                 let event = if runtime.steer_read(agent.session_id(), &id).await? == Some(true) {
                     shared
                         .log

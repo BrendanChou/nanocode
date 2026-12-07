@@ -130,6 +130,7 @@ pub mod sim {
         ArchivedTurnUnread,
         PromptUnacked,
         UnlistedUsesDropped,
+        SteerUnacked,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -317,7 +318,20 @@ fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> b
 }
 
 fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
-    let TurnIndex { turns, seq } = index;
+    let TurnIndex { turns, seq, steers } = index;
+    let steered = steers
+        .into_iter()
+        .map(|steer| {
+            let prompt: Prompt = serde_json::from_str(steer.prompt.get())
+                .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
+            queued(
+                steer.request_id,
+                prompt,
+                None,
+                raw(&Map::new())?,
+                steer.first_seq,
+            )
+        });
     let turns = turns
         .into_iter()
         .map(|held| {
@@ -337,12 +351,17 @@ fn rebuilt(index: TurnIndex) -> Result<(Vec<TurnRecord>, u64), StoreError> {
                 if let Some(error) = held.error {
                     fields.insert("error".to_owned(), Json::String(error));
                 }
+                if held.steered {
+                    fields.insert("cancelled".to_owned(), Json::Bool(true));
+                    fields.insert("steered".to_owned(), Json::Bool(true));
+                }
                 let body = result_body(&record, record.state, &fields)?;
                 record.last_seq = Some(last);
                 record.result = Some(body);
             }
             Ok(record)
         })
+        .chain(steered)
         .collect::<Result<_, StoreError>>()?;
     Ok((turns, seq))
 }
@@ -2390,6 +2409,15 @@ impl TurnLog for GateLog {
 
     fn start_unacked<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         Box::pin(self.started_unacked(request_id))
+    }
+
+    fn acknowledge(&self) -> Logged<'_, ()> {
+        Box::pin(async move {
+            if sim::mutated(sim::Mutation::SteerUnacked) {
+                return Ok(());
+            }
+            self.facts.ack().await.map(drop).map_err(refused)
+        })
     }
 
     fn acknowledge_start<'a>(&'a self, request_id: &'a str) -> Logged<'a, ()> {

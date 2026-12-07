@@ -10,6 +10,7 @@
 
 use nanocode_durability_core::{
     Fact, Input, InputKind, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
+    moved_after, pending_after,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
@@ -32,6 +33,21 @@ pub struct IndexedTurn {
     pub last_seq: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
+}
+
+/// A queued turn the session accepted as a steer into a running turn, kept until that turn reads
+/// it (the queued turn closes as steered) or the queued turn starts on its own.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct IndexedSteer {
+    pub request_id: String,
+    pub prompt: Box<RawValue>,
+    pub first_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub bound: bool,
 }
 
 /// The turns a session host keeps, and the event sequence its turn facts reach.
@@ -39,6 +55,8 @@ pub struct IndexedTurn {
 pub struct TurnIndex {
     pub turns: Vec<IndexedTurn>,
     pub seq: u64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub steers: Vec<IndexedSteer>,
 }
 
 impl TurnIndex {
@@ -59,6 +77,7 @@ impl TurnIndex {
                 if self.turns.iter().any(|held| held.request_id == *turn) {
                     return;
                 }
+                self.steers.retain(|steer| steer.request_id != *turn);
                 let first_seq = first.unwrap_or(self.seq + 1);
                 self.seq = self.seq.max(first_seq);
                 self.turns.push(IndexedTurn {
@@ -71,9 +90,24 @@ impl TurnIndex {
                     note: None,
                     last_seq: None,
                     error: None,
+                    steered: false,
                 });
             }
+            Fact::Input(Input {
+                turn,
+                kind:
+                    InputKind::Steer {
+                        message_id: Some(message_id),
+                    },
+                value: Value::Inline(value),
+                metadata: Value::Inline(metadata),
+                ..
+            }) => self.steer(turn, message_id, value, metadata),
+            Fact::ModelOut(_) => self.read(window),
             Fact::Marker(Marker::Status { turn, status }) => {
+                if let TurnStatus::Finished { outcome, .. } = status {
+                    self.target_finished(turn, *outcome, window);
+                }
                 let Some(held) = self.turns.iter_mut().find(|held| held.request_id == *turn) else {
                     return;
                 };
@@ -91,13 +125,91 @@ impl TurnIndex {
                 }
             }
             Fact::Input(_)
-            | Fact::ModelOut(_)
             | Fact::Intent(_)
             | Fact::EffectResult(_)
             | Fact::Decision(_)
             | Fact::Base(_)
             | Fact::Marker(_) => {}
         }
+    }
+
+    fn steer(
+        &mut self,
+        turn: &str,
+        message_id: &str,
+        value: &RawValue,
+        metadata: &RawValue,
+    ) {
+        if moved_after(metadata).is_none() {
+            if pending_after(metadata).is_some() {
+                return;
+            }
+            if let Some(steer) = self
+                .steers
+                .iter_mut()
+                .find(|steer| steer.request_id == message_id && steer.into.as_deref() == Some(turn))
+            {
+                steer.bound = true;
+            }
+            return;
+        }
+        if self.turns.iter().any(|held| held.request_id == message_id)
+            || self.steers.iter().any(|steer| steer.request_id == message_id)
+        {
+            return;
+        }
+        self.seq += 1;
+        self.steers.push(IndexedSteer {
+            request_id: message_id.to_owned(),
+            prompt: value.to_owned(),
+            first_seq: self.seq,
+            into: Some(turn.to_owned()),
+            bound: false,
+        });
+    }
+
+    fn read(&mut self, window: Option<u64>) {
+        while let Some(at) = self.steers.iter().position(|steer| steer.bound) {
+            let steer = self.steers.remove(at);
+            self.steered(steer, window);
+        }
+    }
+
+    fn target_finished(&mut self, turn: &str, outcome: FactOutcome, window: Option<u64>) {
+        let completed = matches!(outcome, FactOutcome::Completed);
+        let mut at = 0;
+        while at < self.steers.len() {
+            let steer = &mut self.steers[at];
+            if steer.into.as_deref() != Some(turn) {
+                at += 1;
+                continue;
+            }
+            if completed && steer.bound {
+                let steer = self.steers.remove(at);
+                self.steered(steer, window);
+                continue;
+            }
+            steer.into = None;
+            steer.bound = false;
+            at += 1;
+        }
+    }
+
+    fn steered(&mut self, steer: IndexedSteer, window: Option<u64>) {
+        self.seq += 1;
+        self.turns.push(IndexedTurn {
+            request_id: steer.request_id,
+            prompt: steer.prompt,
+            metadata: RawValue::from_string("{}".to_owned()).expect("an empty object is JSON"),
+            hand: None,
+            first_seq: steer.first_seq,
+            outcome: Some(FactOutcome::Cancelled),
+            note: None,
+            last_seq: Some(self.seq),
+            error: None,
+            steered: true,
+        });
+        self.retire(window);
     }
 
     fn retire(&mut self, window: Option<u64>) {

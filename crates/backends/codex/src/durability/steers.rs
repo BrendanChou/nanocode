@@ -46,6 +46,17 @@ async fn held(facts: &CodexFacts, message_id: &str) -> AgentResult<Option<Held>>
     Ok(seen.then_some(Held::Seen))
 }
 
+async fn bound(facts: &CodexFacts, message_id: &str) -> AgentResult<bool> {
+    if !facts.reconciles() || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX) {
+        return Ok(held(facts, message_id).await?.is_some());
+    }
+    facts
+        .holds(InputKind::Steer {
+            message_id: Some(message_id.to_owned()),
+        })
+        .await
+}
+
 async fn journaled(
     owner: &DurableOwner,
     message_id: &str,
@@ -152,7 +163,7 @@ pub(super) async fn bind(
         return Ok(());
     };
     if crate::sim::mutated(crate::sim::Mutation::FactsSteerUnwritten)
-        || held(facts, &message_id).await?.is_some()
+        || bound(facts, &message_id).await?
     {
         return Ok(());
     }
@@ -165,6 +176,37 @@ pub(super) async fn bind(
             },
             value,
             metadata: raw(Value::Null.to_string())?,
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }))
+        .await
+        .map(drop)
+}
+
+pub(super) async fn write(
+    facts: &CodexFacts,
+    turn: String,
+    message_id: String,
+    input_json: String,
+    after: u32,
+) -> AgentResult<()> {
+    if message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
+        || held(facts, &message_id).await?.is_some()
+    {
+        return Ok(());
+    }
+    facts
+        .commit(Fact::Input(Input {
+            turn,
+            kind: InputKind::Steer {
+                message_id: Some(message_id),
+            },
+            value: raw(input_json)?,
+            metadata: raw(
+                serde_json::json!({ nanocode_durability::facts::PENDING_AFTER: after, nanocode_durability::facts::MOVED: true }).to_string(),
+            )?,
             hand: None,
             first: None,
             session_id: None,

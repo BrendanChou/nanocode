@@ -1517,27 +1517,33 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                 })
             };
             let input = raw(&input_json)?;
-            match message_id {
-                Some(message_id) => {
-                    self.owner()
-                        .await?
-                        .accept_identified_steer(
-                            id,
-                            message_id,
-                            after,
-                            &raw(&identity_json)?,
-                            &input,
-                        )
-                        .await
-                }
-                None => {
-                    self.owner()
-                        .await?
-                        .accept_steer(id, after, &input, None)
-                        .await
-                }
+            let Some(message_id) = message_id else {
+                return self
+                    .owner()
+                    .await?
+                    .accept_steer(id, after, &input, None)
+                    .await
+                    .map_err(agent_error);
+            };
+            let accepted = self
+                .owner()
+                .await?
+                .accept_identified_steer(
+                    id.clone(),
+                    message_id.clone(),
+                    after,
+                    &raw(&identity_json)?,
+                    &input,
+                )
+                .await
+                .map_err(agent_error)?;
+            if let Some(facts) = self.kept_facts()
+                && facts.reconciles()
+                && accepted.is_some()
+            {
+                steers::write(facts, id, message_id, input, after).await?;
             }
-            .map_err(agent_error)
+            Ok(accepted)
         })
     }
     fn carry_steers(

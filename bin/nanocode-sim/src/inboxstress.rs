@@ -60,10 +60,11 @@ pub enum InboxStressMutation {
     EditRetrySkipsReceipt,
     RejectedTurnRetries,
     SteerOpenUnread,
+    SteerUnacked,
 }
 
 impl InboxStressMutation {
-    const ALL: [Self; 7] = [
+    const ALL: [Self; 8] = [
         Self::None,
         Self::CancelSkipsSteerGuard,
         Self::EditSkipsSteerGuard,
@@ -71,6 +72,7 @@ impl InboxStressMutation {
         Self::EditRetrySkipsReceipt,
         Self::RejectedTurnRetries,
         Self::SteerOpenUnread,
+        Self::SteerUnacked,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -88,6 +90,7 @@ impl InboxStressMutation {
             Self::EditRetrySkipsReceipt => "edit_retry_skips_receipt",
             Self::RejectedTurnRetries => "rejected_turn_retries",
             Self::SteerOpenUnread => nanocode_gates::sim::Mutation::SteerOpenUnread.name(),
+            Self::SteerUnacked => "steer_unacked",
         }
     }
 
@@ -444,6 +447,7 @@ struct Script {
     submitted: AtomicBool,
     directed: AtomicBool,
     paused: AtomicBool,
+    frozen: AtomicBool,
     moved: Atom<Option<String>>,
     touched: Atom<Option<String>>,
 }
@@ -623,6 +627,10 @@ async fn released(process: &Process) -> Result<(), String> {
 }
 
 async fn direct(process: &Process, world: &World) -> Result<(), String> {
+    if world.script.frozen.swap(false, Ordering::AcqRel) {
+        world.script.paused.store(false, Ordering::Release);
+        world.wire.gate.store(false, Ordering::Release);
+    }
     if world.script.directed.load(Ordering::Acquire) {
         return Ok(());
     }
@@ -630,19 +638,23 @@ async fn direct(process: &Process, world: &World) -> Result<(), String> {
     let jitter = Duration::from_millis(world.seed % 23);
     match world.case {
         Case::FirstCallRejected => {}
-        Case::FollowUpAtPassEnd | Case::FollowUpAtPassEndCrash => {
+        Case::FollowUpAtPassEnd => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
             wire.gate.store(false, Ordering::Release);
             nanocode_platform::sleep(jitter).await;
             follow_up(process, world).await?;
-            if world.case == Case::FollowUpAtPassEndCrash
-                && world
-                    .script
-                    .moved
-                    .read(|moved| moved.as_deref() == Some("moved"))
-            {
-                wire.hang_root.store(true, Ordering::Release);
+        }
+        Case::FollowUpAtPassEndCrash => {
+            until(|| wire.at_gate.load(Ordering::Acquire)).await;
+            follow_up(process, world).await?;
+            if world.seed % 2 == 0 {
+                world.script.paused.store(true, Ordering::Release);
+                world.script.frozen.store(true, Ordering::Release);
+                world.script.directed.store(true, Ordering::Release);
+                std::future::pending::<()>().await;
             }
+            wire.hang_root.store(true, Ordering::Release);
+            wire.gate.store(false, Ordering::Release);
         }
         Case::CancelQueuedWhileRunning => {
             until(|| wire.at_gate.load(Ordering::Acquire)).await;
@@ -1332,6 +1344,11 @@ fn simulate(seed: u64, only: Option<&str>, mutation: InboxStressMutation) -> Out
         nanocode_gates::sim::Mutation::SteerOpenUnread
     } else {
         nanocode_gates::sim::Mutation::None
+    });
+    nanocode_agent::gate_log::sim::mutate(if mutation == InboxStressMutation::SteerUnacked {
+        nanocode_agent::gate_log::sim::Mutation::SteerUnacked
+    } else {
+        nanocode_agent::gate_log::sim::Mutation::None
     });
     for case in CASES {
         if only.is_some_and(|only| format!("{case:?}") != only) {

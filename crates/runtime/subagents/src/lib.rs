@@ -53,7 +53,7 @@ pub use tools::{
 
 pub const DEFAULT_MAX_SUBAGENTS: usize = usize::MAX;
 
-pub const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+pub use nanocode_durability_core::COMPLETION_REQUEST_PREFIX;
 
 pub const DEFAULT_MAX_RESIDENT_SUBAGENTS: usize = 16;
 

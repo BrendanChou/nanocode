@@ -366,7 +366,7 @@ fn pending(
             message_id: steer.message_id.clone(),
         },
         value: raw(&steer.input)?,
-        metadata: raw(&serde_json::json!({ crate::durability::fold::PENDING_AFTER: after }))?,
+        metadata: raw(&serde_json::json!({ nanocode_durability::facts::PENDING_AFTER: after }))?,
         hand: None,
         first: None,
         session_id: None,

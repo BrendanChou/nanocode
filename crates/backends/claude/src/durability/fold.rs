@@ -4,7 +4,8 @@ use std::sync::{Arc, OnceLock};
 use nanocode_agent_core::input::{ImageDetail, Prompt};
 use nanocode_durability_core::{
     Base, BlockRef, ContentRef, Decision, Digest, DurableFold, EffectResult, Fact, FoldError,
-    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PackRead, Seen, TurnStatus,
+    Input, InputKind, Intent, IntentTarget, Marker, ModelOut, PENDING_AFTER, PackRead, Seen,
+    TurnStatus,
 };
 use nanocode_tool_host::{
     ToolOutput,
@@ -1989,8 +1990,6 @@ impl std::io::Write for Units {
         Ok(())
     }
 }
-
-pub(crate) const PENDING_AFTER: &str = "accepted_after_model_call_index";
 
 #[derive(Clone, Debug)]
 struct ColdRun {

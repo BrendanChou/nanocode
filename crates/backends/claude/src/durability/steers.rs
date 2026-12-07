@@ -55,6 +55,17 @@ async fn held(facts: &ClaudeFacts, message_id: &str) -> AgentResult<Option<Held>
     Ok(seen.then_some(Held::Seen))
 }
 
+async fn read(facts: &ClaudeFacts, message_id: &str) -> AgentResult<bool> {
+    if !facts.reconciles() || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX) {
+        return Ok(held(facts, message_id).await?.is_some());
+    }
+    facts
+        .holds(InputKind::Steer {
+            message_id: Some(message_id.to_owned()),
+        })
+        .await
+}
+
 async fn journaled(
     owner: &DurableOwner,
     message_id: &str,
@@ -173,6 +184,35 @@ pub(super) async fn consume(owner: &DurableOwner, operation_id: &str) -> AgentRe
     Ok(())
 }
 
+pub(super) async fn write(
+    facts: &ClaudeFacts,
+    turn: String,
+    message_id: String,
+    value: Box<RawValue>,
+    after: u32,
+) -> AgentResult<()> {
+    if message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
+        || held(facts, &message_id).await?.is_some()
+    {
+        return Ok(());
+    }
+    facts
+        .commit(Fact::Input(Input {
+            turn,
+            kind: InputKind::Steer {
+                message_id: Some(message_id),
+            },
+            value,
+            metadata: raw(&serde_json::json!({ nanocode_durability::facts::PENDING_AFTER: after, nanocode_durability::facts::MOVED: true }).to_string())?,
+            hand: None,
+            first: None,
+            session_id: None,
+            item_id: None,
+        }))
+        .await?;
+    Ok(())
+}
+
 pub(super) async fn bind(
     owner: &DurableOwner,
     facts: &ClaudeFacts,
@@ -198,7 +238,7 @@ pub(super) async fn bind(
         let Some(message_id) = steer.state.message_id else {
             continue;
         };
-        if held(facts, &message_id).await?.is_some() {
+        if read(facts, &message_id).await? {
             continue;
         }
         let value = raw(steer.state.input.json().map_err(agent_error)?)?;

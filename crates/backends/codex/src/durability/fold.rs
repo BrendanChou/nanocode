@@ -2,7 +2,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nanocode_durability_core::{
     Base, BlockRef, Decision, DurableFold, EffectResult, Fact, FoldError, Input, InputKind, Intent,
-    IntentTarget, Marker, ModelOut, Seen, TurnStatus,
+    IntentTarget, Marker, ModelOut, PENDING_AFTER, Seen, TurnStatus,
 };
 use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
@@ -128,8 +128,6 @@ struct Unplaced {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<(String, u32)>,
 }
-
-pub(crate) const PENDING_AFTER: &str = "accepted_after_model_call_index";
 
 pub(crate) enum SteerReceipt<'a> {
     Placed(&'a str),
@@ -600,7 +598,7 @@ impl CodexFold {
                 .transpose()
                 .map_err(|error| rejected(seq, format!("a pending steer's call: {error}")))?
                 .map(|after| (input.turn.clone(), after));
-            if !self.steers.contains_key(message_id) {
+            if !self.steers.contains_key(message_id) && !self.unplaced.contains_key(message_id) {
                 self.unplaced.insert(
                     message_id.clone(),
                     Unplaced {

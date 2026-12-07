@@ -6,6 +6,7 @@ const VARINT_PAYLOAD_BITS: u32 = 7;
 const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
 const VARINT_LOW: u8 = VARINT_MORE - 1;
 const ABSENT: u64 = 0;
+const PENDING: &[u8] = b"pending";
 
 pub(crate) struct Framed {
     pub class: InputClass,
@@ -80,6 +81,11 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
         InputKind::Steer { message_id } => {
             put_maybe(&mut bytes, message_id.as_deref());
             match message_id {
+                Some(message) if nanocode_durability_core::pending_after(&input.metadata).is_some() => (
+                    InputClass::Steer,
+                    client_id(InputClass::Steer, &[message.as_bytes(), PENDING]),
+                    true,
+                ),
                 Some(message) => (
                     InputClass::Steer,
                     client_id(InputClass::Steer, &[message.as_bytes()]),

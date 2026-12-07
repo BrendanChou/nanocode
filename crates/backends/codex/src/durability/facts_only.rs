@@ -504,12 +504,28 @@ impl ExecutionPolicy for FactsExecution {
         accepted_after_model_call_index: u32,
         input_json: String,
     ) -> ExecutionFuture<'a, AgentResult<Option<u32>>> {
-        self.journal.accept_identified_steer(
-            operation_id,
-            message_id,
-            accepted_after_model_call_index,
-            input_json,
-        )
+        Box::pin(async move {
+            let accepted = self
+                .journal
+                .accept_identified_steer(
+                    operation_id.clone(),
+                    message_id.clone(),
+                    accepted_after_model_call_index,
+                    input_json.clone(),
+                )
+                .await?;
+            if accepted.is_some() && self.facts.reconciles() {
+                steers::write(
+                    &self.facts,
+                    operation_id,
+                    message_id,
+                    input_json,
+                    accepted_after_model_call_index,
+                )
+                .await?;
+            }
+            Ok(accepted)
+        })
     }
 
     fn retained_steers<'a>(

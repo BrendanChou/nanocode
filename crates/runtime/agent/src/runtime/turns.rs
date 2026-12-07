@@ -5,13 +5,10 @@ use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
     durability::{StoreError, TurnStatus},
     input::Prompt,
-    session_log::TurnRecord,
+    session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
-#[cfg(feature = "full")]
-use nanocode_subagents::COMPLETION_REQUEST_PREFIX;
-#[cfg(not(feature = "full"))]
-const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+use nanocode_durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {
@@ -174,7 +171,11 @@ impl AgentRuntime {
         let Some(turns) = self.gate_turns(session_id).await? else {
             return Ok(Vec::new());
         };
-        TurnLog::pending(turns.log()).await.map_err(gate_error)
+        let pending = TurnLog::pending(turns.log()).await.map_err(gate_error)?;
+        Ok(pending
+            .into_iter()
+            .filter(|record| record.state == TurnState::Running)
+            .collect())
     }
 
     pub(crate) fn durable_turns(&self) -> bool {

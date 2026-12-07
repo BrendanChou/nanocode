@@ -15,6 +15,35 @@ pub const DIGEST_BYTES: usize = nanocode_digest::BLAKE3_OUTPUT_BYTES;
 
 pub const VALUE_INLINE_BYTES: usize = crate::payload::INLINE_BYTES;
 
+pub const PENDING_AFTER: &str = "accepted_after_model_call_index";
+
+pub const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
+
+pub const MOVED: &str = "moved";
+
+#[must_use]
+pub fn pending_after(metadata: &RawValue) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Pending {
+        accepted_after_model_call_index: Option<u64>,
+    }
+    serde_json::from_str::<Pending>(metadata.get())
+        .ok()?
+        .accepted_after_model_call_index
+}
+
+#[must_use]
+pub fn moved_after(metadata: &RawValue) -> Option<u64> {
+    #[derive(Deserialize)]
+    struct Moved {
+        accepted_after_model_call_index: Option<u64>,
+        #[serde(default)]
+        moved: bool,
+    }
+    let moved = serde_json::from_str::<Moved>(metadata.get()).ok()?;
+    moved.moved.then_some(moved.accepted_after_model_call_index?)
+}
+
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub struct Digest([u8; DIGEST_BYTES]);
 
