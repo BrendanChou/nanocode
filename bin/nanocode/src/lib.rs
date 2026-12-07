@@ -694,8 +694,9 @@ async fn escalation_model(
         host.config.clients.listed().await?;
     }
     let (escalated, model) = host.config.clients.resolve(name)?;
-    let model = match host::follows_harness(escalated, &model) {
-        true => host::on_harness(&model, &session.family()),
+    let family = session.family();
+    let model = match host::follows_harness(escalated, &model, &family) {
+        true => host::on_harness(&model, &family),
         false => model,
     };
     if escalated != route || model.family() != session.family() {

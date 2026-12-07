@@ -92,9 +92,23 @@ impl Route {
     }
 }
 
-pub fn follows_harness(route: Route, model: &ModelSelection) -> bool {
+pub fn follows_harness(
+    route: Route,
+    model: &ModelSelection,
+    family: &nanocode::HarnessFamily,
+) -> bool {
     match route {
-        Route::Native => model.family().as_str() != nanocode::antigravity::FAMILY,
+        Route::Native if model.family().as_str() == nanocode::antigravity::FAMILY => false,
+        Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
+        Route::Native if *family == nanocode::HarnessFamily::Claude && model.is_openai_model() => {
+            CrossProvider::openai().is_some()
+        }
+        Route::Native
+            if *family == nanocode::HarnessFamily::Codex && model.is_anthropic_model() =>
+        {
+            CrossProvider::anthropic().is_some()
+        }
+        Route::Native => true,
         Route::Tempo => {
             model.as_claude().is_none()
                 && model
@@ -605,6 +619,37 @@ fn env_secret(name: &'static str) -> Option<(&'static str, String)> {
         .map(|value| (name, value))
 }
 
+enum CrossProvider {
+    ApiKey(String),
+    Endpoint,
+}
+
+impl CrossProvider {
+    fn from_env(keys: [&'static str; 2], bases: [&'static str; 2]) -> Option<Self> {
+        match keys.into_iter().find_map(env_secret) {
+            Some((_, key)) => Some(Self::ApiKey(key.trim().to_owned())),
+            None => bases
+                .into_iter()
+                .find_map(env_secret)
+                .map(|_| Self::Endpoint),
+        }
+    }
+
+    fn openai() -> Option<Self> {
+        Self::from_env(
+            ["OPENAI_API_KEY", "NANOCODE_OPENAI_API_KEY"],
+            ["OPENAI_BASE_URL", "NANOCODE_OPENAI_BASE_URL"],
+        )
+    }
+
+    fn anthropic() -> Option<Self> {
+        Self::from_env(
+            ["ANTHROPIC_API_KEY", "NANOCODE_ANTHROPIC_API_KEY"],
+            ["ANTHROPIC_BASE_URL", "NANOCODE_ANTHROPIC_BASE_URL"],
+        )
+    }
+}
+
 fn native_openai_responses_endpoint() -> String {
     match env_secret("OPENAI_BASE_URL").or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL")) {
         Some((_, base)) => {
@@ -882,55 +927,31 @@ impl Host {
         let lean_tool_arguments = config.lean_tool_arguments;
         let go_windows = config.clients.opencode_go.clone();
         let claude_go_windows = config.clients.opencode_go.clone();
-        let codex_anthropic = match env_secret("ANTHROPIC_API_KEY")
-            .or_else(|| env_secret("NANOCODE_ANTHROPIC_API_KEY"))
-        {
-            Some((_, key)) => Some(
-                OpenAi::builder(nanocode::codex::OpenAiAuth::api_key(key.trim().to_owned()))
-                    .api_base_url(native_anthropic_base_url())
-                    .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                    .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
-                    .store(false)
-                    .raw_api_events(false)
-                    .hedging(std::sync::Arc::clone(&hedging))
-                    .build()?,
-            ),
-            None if env_secret("ANTHROPIC_BASE_URL")
-                .or_else(|| env_secret("NANOCODE_ANTHROPIC_BASE_URL"))
-                .is_some() =>
-            {
-                Some(
-                    OpenAi::builder(nanocode::codex::OpenAiAuth::gateway_managed())
-                        .api_base_url(native_anthropic_base_url())
-                        .transport(nanocode::codex::transport::ResponsesTransport::Https)
-                        .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
-                        .store(false)
-                        .raw_api_events(false)
-                        .hedging(std::sync::Arc::clone(&hedging))
-                        .build()?,
-                )
+        let codex_anthropic = CrossProvider::anthropic()
+            .map(|credential| {
+                OpenAi::builder(match credential {
+                    CrossProvider::ApiKey(key) => nanocode::codex::OpenAiAuth::api_key(key),
+                    CrossProvider::Endpoint => nanocode::codex::OpenAiAuth::gateway_managed(),
+                })
+                .api_base_url(native_anthropic_base_url())
+                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+                .history(nanocode::codex::transport::ResponsesHistory::FullReplay)
+                .store(false)
+                .raw_api_events(false)
+                .hedging(std::sync::Arc::clone(&hedging))
+                .build()
+            })
+            .transpose()?;
+        let claude_openai = CrossProvider::openai().map(|credential| match credential {
+            CrossProvider::ApiKey(key) => {
+                ClaudeClient::with_api_key(native_openai_responses_endpoint(), key)
             }
-            None => None,
-        };
-        let claude_openai = match env_secret("OPENAI_API_KEY")
-            .or_else(|| env_secret("NANOCODE_OPENAI_API_KEY"))
-        {
-            Some((_, key)) => Some(ClaudeClient::with_api_key(
+            CrossProvider::Endpoint => ClaudeClient::with_auth_headers(
+                ClaudeClient::http_client(),
                 native_openai_responses_endpoint(),
-                key.trim().to_owned(),
-            )),
-            None if env_secret("OPENAI_BASE_URL")
-                .or_else(|| env_secret("NANOCODE_OPENAI_BASE_URL"))
-                .is_some() =>
-            {
-                Some(ClaudeClient::with_auth_headers(
-                    ClaudeClient::http_client(),
-                    native_openai_responses_endpoint(),
-                    Default::default(),
-                ))
-            }
-            None => None,
-        };
+                Default::default(),
+            ),
+        });
         let codex = CodexHarness::new(openai)
             .client_for(move |request| match route(request) {
                 Some(Route::Tempo) => tempo_openai.clone(),

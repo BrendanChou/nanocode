@@ -3078,8 +3078,9 @@ impl App {
                         _ => Ok((route, model)),
                     }) {
                     Ok((route, model)) => {
-                        let model = match crate::host::follows_harness(route, &model) {
-                            true => crate::host::on_harness(&model, &self.model.family()),
+                        let family = self.model.family();
+                        let model = match crate::host::follows_harness(route, &model, &family) {
+                            true => crate::host::on_harness(&model, &family),
                             false => model,
                         };
                         let picker = models::thinking_picker(&model, route, self.thinking);
@@ -3608,8 +3609,9 @@ impl App {
                 let Some((route, model)) = choices.get(index).cloned().flatten() else {
                     return;
                 };
-                let model = match crate::host::follows_harness(route, &model) {
-                    true => crate::host::on_harness(&model, &self.model.family()),
+                let family = self.model.family();
+                let model = match crate::host::follows_harness(route, &model, &family) {
+                    true => crate::host::on_harness(&model, &family),
                     false => model,
                 };
                 let thinking = if model.supports_thinking(self.thinking) {

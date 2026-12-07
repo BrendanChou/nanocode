@@ -263,7 +263,9 @@ fn merge(
 ) -> Result<(Defaults, Vec<String>)> {
     let mut next = current.clone();
     let chosen = match (update.model, update.harness) {
-        (Some((route, model)), Some(harness)) if host::follows_harness(route, &model) => {
+        (Some((route, model)), Some(harness))
+            if host::follows_harness(route, &model, &family(harness)) =>
+        {
             Some((route, host::on_harness(&model, &family(harness))))
         }
         (model, _) => model,
@@ -370,7 +372,7 @@ fn effective_model(
     if let Some(saved) = &defaults.model {
         let (route, resolved) = model(saved, clients)?;
         let resolved = match defaults.harness()? {
-            Some(harness) if host::follows_harness(route, &resolved) => {
+            Some(harness) if host::follows_harness(route, &resolved, &family(harness)) => {
                 host::on_harness(&resolved, &family(harness))
             }
             _ => resolved,

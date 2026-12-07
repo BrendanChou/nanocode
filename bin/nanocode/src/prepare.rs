@@ -81,7 +81,7 @@ pub(super) fn prepare<'a>(
                         None => error,
                     })?;
                 let model = match harness {
-                    Some(harness) if host::follows_harness(route, &model) => {
+                    Some(harness) if host::follows_harness(route, &model, &family(harness)) => {
                         host::on_harness(&model, &family(harness))
                     }
                     _ => model,
