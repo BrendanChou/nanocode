@@ -5,8 +5,6 @@ use nanocode_backend_antigravity_client::Content;
 use serde_json::{Map, Value};
 
 pub(crate) const CLEARED: &str = "[Old tool result content cleared]";
-pub(crate) const KEEP_TOOL_RESULTS: u32 = 12;
-pub(crate) const CLEAR_AT_LEAST_TOKENS: u64 = 80_000;
 const MIN_CLEARABLE_CHARS: u64 = 64;
 
 fn estimate_text_tokens(text: &str) -> u64 {
@@ -139,14 +137,16 @@ fn apply_clearing(contents: &[Content], entries: &[(usize, usize)]) -> Vec<Conte
     out
 }
 
-pub(crate) fn clear_borrowed(
+fn clear_borrowed(
     contents: &[Content],
     policy: Option<(u32, u64)>,
 ) -> Cow<'_, [Content]> {
     if crate::sim::mutated(crate::sim::Mutation::ClearingSkipped) {
         return Cow::Borrowed(contents);
     }
-    let (keep, at_least_tokens) = policy.unwrap_or((KEEP_TOOL_RESULTS, CLEAR_AT_LEAST_TOKENS));
+    let Some((keep, at_least_tokens)) = policy else {
+        return Cow::Borrowed(contents);
+    };
     if at_least_tokens == 0 {
         return Cow::Borrowed(contents);
     }

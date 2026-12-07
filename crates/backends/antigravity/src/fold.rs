@@ -380,15 +380,7 @@ impl DurableFold for AntigravityFold {
     }
 
     fn request(&self) -> Result<Vec<u8>, FoldError> {
-        let gemini = self
-            .settings
-            .as_ref()
-            .is_none_or(|(model, _)| crate::profile::Profile::for_model(model.as_str()).gemini);
-        let contents = match gemini {
-            true => crate::clearing::clear_borrowed(&self.contents, None),
-            false => std::borrow::Cow::Borrowed(self.contents.as_slice()),
-        };
-        serde_json::to_vec(&*contents).map_err(|error| FoldError::Encode(error.to_string()))
+        serde_json::to_vec(&self.contents).map_err(|error| FoldError::Encode(error.to_string()))
     }
 }
 
