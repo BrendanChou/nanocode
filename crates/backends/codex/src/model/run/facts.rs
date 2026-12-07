@@ -260,6 +260,7 @@ pub(super) async fn fact_compaction(
     logical_turn: u64,
     settings: Option<Settings>,
     history: &RequestHistory,
+    pre_turn: bool,
 ) -> Result<()> {
     let Some(steps) = steps else {
         return Ok(());
@@ -271,7 +272,7 @@ pub(super) async fn fact_compaction(
     let compacting = facts
         .read({
             let turn = turn.clone();
-            move |fold| fold.compaction(logical_turn, &turn, settings)
+            move |fold| fold.compaction(logical_turn, &turn, settings, pre_turn)
         })
         .await?;
     facts

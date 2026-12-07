@@ -26,6 +26,7 @@ use serde_json::{
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
 mod abandoned;
+mod compaction_root;
 mod cursor_tools;
 mod gates;
 mod media_compact;
@@ -1415,6 +1416,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
         let gated = gates::run(seed)?;
         let retried = retry::run(seed)?;
         let media = media_compact::run(seed)?;
+        let compacted_roots = compaction_root::run(seed)?;
         let standing = standing::run(seed)?;
         let resent = resend::run(seed)?;
         let indexed = turnindex::run(seed)?;
@@ -1429,6 +1431,7 @@ fn run_seed(seed: u64, mutation: BackendFactsMutation) -> Result<u64, String> {
             gated.to_le_bytes(),
             retried.to_le_bytes(),
             media.to_le_bytes(),
+            compacted_roots.to_le_bytes(),
             standing.to_le_bytes(),
             resent.to_le_bytes(),
             indexed.to_le_bytes(),

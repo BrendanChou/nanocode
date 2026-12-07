@@ -198,6 +198,7 @@ impl ModelRun {
                 self.model,
                 &self.config,
             ),
+            matches!(phase, CompactionPhase::PreTurn),
         )
         .await?;
         self.force_compaction = false;

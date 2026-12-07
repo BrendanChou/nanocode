@@ -132,7 +132,12 @@ pub fn trigger_for(model: &str) -> ResponseItem {
 
 #[must_use]
 pub fn summary_message(summary: &str) -> ResponseItem {
-    user_text(format!("{SUMMARY_PREFIX}\n{summary}"))
+    let body = if summary.is_empty() {
+        "(no summary available)"
+    } else {
+        summary
+    };
+    user_text(format!("{SUMMARY_PREFIX}\n{body}"))
 }
 
 #[must_use]
@@ -360,10 +365,16 @@ pub fn install_history_with_provenance(
         .flat_map(|(source, notice)| std::iter::once(source).chain(notice))
         .cloned()
         .collect();
-    let budget = if is_summary_message(&compaction) {
+    let local = is_summary_message(&compaction);
+    let budget = if local {
         COMPACT_USER_MESSAGE_MAX_TOKENS
     } else {
         RETAINED_MESSAGE_TOKEN_BUDGET
+    };
+    let retained = if local {
+        strip_local_retained_media(retained, client_authored)
+    } else {
+        retained
     };
     let mut installed =
         truncate_retained_messages_with_provenance(retained, budget, client_authored);
@@ -486,6 +497,7 @@ fn truncate_retained_messages_with_provenance(
         } else {
             truncate_message_text(item, content_budget)
         };
+        remaining = 0;
         let Some(mut item) = truncated else {
             continue;
         };
@@ -538,6 +550,31 @@ fn content_text(content: &ContentItem) -> Option<&str> {
     }
 }
 
+fn strip_local_retained_media(
+    retained: Vec<ResponseItem>,
+    client_authored: &BTreeSet<String>,
+) -> Vec<ResponseItem> {
+    retained
+        .into_iter()
+        .filter(|item| !is_image_resize_notice(item))
+        .map(|mut item| {
+            if !is_client_developer_message(&item, client_authored)
+                && let ResponseItem::Message {
+                    ref mut content, ..
+                } = item
+            {
+                content.retain(|part| matches!(part, ContentItem::InputText { .. }));
+                if content.is_empty() {
+                    content.push(ContentItem::InputText {
+                        text: Box::from(""),
+                    });
+                }
+            }
+            item
+        })
+        .collect()
+}
+
 fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<ResponseItem> {
     let ResponseItem::Message { content, .. } = &mut item else {
         return None;
@@ -563,10 +600,15 @@ fn truncate_message_text(mut item: ResponseItem, max_tokens: usize) -> Option<Re
                     truncated.push(content_item);
                 }
             }
-            ContentItem::InputImage { .. }
-            | ContentItem::InputImageFile { .. }
-            | ContentItem::InputAudio { .. } => {
+            ContentItem::InputImage { .. } | ContentItem::InputImageFile { .. } => {
                 truncated.push(content_item);
+            }
+            ContentItem::InputAudio { audio_url } => {
+                let tokens = approx_tokens(estimate::audio_bytes(audio_url));
+                if tokens <= remaining {
+                    remaining = remaining.saturating_sub(tokens);
+                    truncated.push(content_item);
+                }
             }
         }
     }
@@ -835,6 +877,180 @@ mod tests {
             default_auto_compact_token_limit("gpt-6.2-sol", 500_000),
             450_000,
             "non-Anthropic models preserve full context_window * 0.9"
+        );
+    }
+
+    #[test]
+    fn local_compaction_strips_media_and_uses_empty_summary_fallback() {
+        let empty = summary_message("");
+        assert!(is_summary_message(&empty));
+        let ResponseItem::Message { content, .. } = &empty else {
+            panic!("summary_message produces a user message");
+        };
+        assert_eq!(
+            serde_json::to_value(content).expect("serialize content"),
+            serde_json::to_value([ContentItem::InputText {
+                text: format!("{SUMMARY_PREFIX}\n(no summary available)").into_boxed_str(),
+            }])
+            .expect("serialize expected")
+        );
+
+        let dev = ResponseItem::Message {
+            id: Some("dev_pinned".into()),
+            role: MessageRole::Developer,
+            content: vec![ContentItem::InputText {
+                text: "pinned developer note".into(),
+            }],
+            status: None,
+            phase: None,
+            internal_chat_message_metadata_passthrough: None,
+        };
+        let media_only = ResponseItem::message(
+            MessageRole::User,
+            [ContentItem::InputImage {
+                image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                detail: None,
+            }],
+        );
+        let resize_notice = msg(
+            MessageRole::Developer,
+            "<image_resize_notice>resized</image_resize_notice>",
+        );
+        let mixed = ResponseItem::message(
+            MessageRole::User,
+            [
+                ContentItem::InputText {
+                    text: "inspect this screenshot".into(),
+                },
+                ContentItem::InputImage {
+                    image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    detail: None,
+                },
+                ContentItem::InputAudio {
+                    audio_url: "data:audio/wav;base64,AAAA".into(),
+                },
+            ],
+        );
+        let assistant = msg(MessageRole::Assistant, "working on it");
+        let initial_context = vec![
+            msg(MessageRole::Developer, "canonical developer context"),
+            msg(
+                MessageRole::User,
+                "<environment_context>cwd=/repo</environment_context>",
+            ),
+        ];
+        let mut authored = BTreeSet::new();
+        authored.insert("dev_pinned".to_owned());
+
+        let installed = install_history_with_provenance(
+            &[dev, media_only, resize_notice, mixed, assistant],
+            &initial_context,
+            summary_message("handoff notes"),
+            &authored,
+        );
+
+        assert!(is_summary_message(installed.last().expect("compaction last")));
+        for item in &installed {
+            if let ResponseItem::Message { content, .. } = item {
+                for part in content {
+                    assert!(
+                        !matches!(
+                            part,
+                            ContentItem::InputImage { .. }
+                                | ContentItem::InputImageFile { .. }
+                                | ContentItem::InputAudio { .. }
+                        ),
+                        "local compaction must strip media parts"
+                    );
+                }
+            }
+            assert!(
+                !is_image_resize_notice(item),
+                "local compaction must strip image resize notices"
+            );
+        }
+        assert_eq!(installed.len(), 6);
+        assert_eq!(
+            json_vec(&installed[2..4]),
+            json_vec(&initial_context),
+            "initial_context must be inserted right before the last real user message"
+        );
+        let ResponseItem::Message { content, .. } = &installed[1] else {
+            panic!("media-only user message retained as empty text message");
+        };
+        assert_eq!(
+            serde_json::to_value(content).expect("serialize content"),
+            serde_json::to_value([ContentItem::InputText {
+                text: Box::from(""),
+            }])
+            .expect("serialize expected")
+        );
+    }
+
+    #[test]
+    fn remote_compaction_v2_preserves_media_and_stops_on_overflow() {
+        let older_user = msg(MessageRole::User, "older short prompt");
+        let filler_user = msg(
+            MessageRole::User,
+            &"x".repeat((RETAINED_MESSAGE_TOKEN_BUDGET - 1_500) * APPROX_BYTES_PER_TOKEN),
+        );
+        let oversized_agent: ResponseItem = serde_json::from_value(serde_json::json!({
+            "type": "agent_message",
+            "author": "worker",
+            "recipient": "root",
+            "content": [{ "type": "text", "text": "a".repeat(2_000 * APPROX_BYTES_PER_TOKEN) }]
+        }))
+        .expect("agent_message deserializes");
+        let image_user = ResponseItem::message(
+            MessageRole::User,
+            [
+                ContentItem::InputText {
+                    text: "latest visual prompt".into(),
+                },
+                ContentItem::InputImage {
+                    image_url: "data:image/png;base64,iVBORw0KGgo=".into(),
+                    detail: Some(ImageDetail::Low),
+                },
+            ],
+        );
+        let initial_context = vec![msg(MessageRole::Developer, "canonical context")];
+        let compaction: ResponseItem = serde_json::from_value(serde_json::json!({
+            "type": "compaction",
+            "encrypted_content": "enc_blob_v2"
+        }))
+        .expect("compaction deserializes");
+
+        let installed = install_history_with_provenance(
+            &[older_user.clone(), oversized_agent, filler_user, image_user],
+            &initial_context,
+            compaction.clone(),
+            &BTreeSet::new(),
+        );
+
+        assert!(
+            !installed.iter().any(|item| json_vec(&[item.clone()]) == json_vec(&[older_user.clone()])),
+            "overflowing newer agent message must stop recency walk rather than retaining older messages out of order"
+        );
+        assert!(
+            installed.iter().any(|item| matches!(
+                item,
+                ResponseItem::Message { content, .. }
+                    if content.iter().any(|part| matches!(part, ContentItem::InputImage { .. }))
+            )),
+            "remote compaction v2 must preserve retained user images"
+        );
+        let ctx_pos = installed
+            .iter()
+            .position(|item| json_vec(&[item.clone()]) == json_vec(&initial_context))
+            .expect("initial_context present");
+        assert_eq!(
+            ctx_pos + 2,
+            installed.len() - 1,
+            "initial_context must sit immediately before the last real user message, followed by Compaction"
+        );
+        assert_eq!(
+            json_vec(&[installed.last().expect("compaction last").clone()]),
+            json_vec(&[compaction])
         );
     }
 }

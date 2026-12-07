@@ -2849,6 +2849,18 @@ impl ClaudeFold {
         self.indexed
     }
 
+    pub(crate) fn pending_steers(&self) -> Vec<String> {
+        self.pending
+            .iter()
+            .filter(|(_, steer)| {
+                self.open
+                    .as_ref()
+                    .is_some_and(|open| open.turn == steer.turn)
+            })
+            .map(|(id, _)| id.clone())
+            .collect()
+    }
+
     pub(crate) fn messages_len(&self) -> usize {
         self.messages.len()
     }
@@ -3608,6 +3620,24 @@ impl ClaudeFold {
         self.code_calls = code_calls;
         self.continuing = true;
         self.answered = None;
+        let queued: BTreeSet<&str> = self
+            .inputs
+            .iter()
+            .filter_map(|item| item.steer.as_deref())
+            .collect();
+        let placed: Vec<String> = self
+            .unplaced
+            .keys()
+            .filter(|id| !queued.contains(id.as_str()))
+            .cloned()
+            .collect();
+        for id in placed {
+            self.pending.remove(&id);
+            if let Some(input) = self.unplaced.remove(&id) {
+                self.steers.insert(id, input);
+            }
+        }
+        self.pending.retain(|id, _| self.unplaced.contains_key(id));
     }
 
     fn estimate(&self, kept: &FoldMessages) -> u64 {

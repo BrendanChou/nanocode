@@ -1,6 +1,7 @@
+use crate::fold::PiDecision;
 use crate::types::{PiContent, PiModelResponse};
 use nanocode_gatelog::{Block, Status};
-use nanocode_gates::{Extract, Extracted, Intended};
+use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized};
 use serde_json::value::RawValue;
 
 pub struct PiExtract {
@@ -27,6 +28,31 @@ impl PiExtract {
 }
 
 impl Extract for PiExtract {
+    fn decided(&self, decision: &RawValue) -> Decided {
+        match serde_json::from_str::<PiDecision>(decision.get()) {
+            Ok(PiDecision::Template {}) => Decided::Template,
+            Ok(PiDecision::Compacting { .. }) => Decided::Compaction,
+            Ok(
+                PiDecision::TurnStarted { .. }
+                | PiDecision::UserMessage { .. }
+                | PiDecision::Compacted { .. }
+                | PiDecision::TurnFinished { .. },
+            ) => Decided::Turn,
+            Err(_) => Decided::Template,
+        }
+    }
+
+    fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
+        serde_json::to_vec(&(decision, response))
+            .map_err(|error| format!("a Pi compaction cannot be encoded: {error}"))
+    }
+
+    fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
+        let (decision, response) = serde_json::from_slice(bytes)
+            .map_err(|error| format!("a Pi compaction cannot be read: {error}"))?;
+        Ok(Summarized { decision, response })
+    }
+
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let decoded: PiModelResponse = serde_json::from_str(response.get())
             .map_err(|error| format!("a pi reply does not decode: {error}"))?;

@@ -111,6 +111,32 @@ pub use crate::durability::fold::fold_cold_fixture_for_sim;
 #[doc(hidden)]
 pub use crate::durability::fold::fold_cold_reading_for_sim;
 
+#[doc(hidden)]
+pub fn claude_compacted_decision_for_sim(
+    fold: &crate::durability::ClaudeFold,
+    messages: Vec<nanocode_backend_claude_client::Message>,
+) -> crate::durability::ClaudeDecision {
+    crate::durability::ClaudeDecision::Compacted {
+        messages,
+        container: None,
+        lasting: Box::new(fold.lasting(0, Default::default(), None)),
+    }
+}
+
+#[doc(hidden)]
+pub fn claude_compaction_steers_for_sim(
+    fold: &crate::durability::ClaudeFold,
+    check_steers: &[&str],
+) -> (Vec<String>, Vec<String>, usize) {
+    let pending = fold.pending_steers();
+    let placed = check_steers
+        .iter()
+        .filter(|id| matches!(fold.steer(id), Some(crate::durability::fold::SteerReceipt::Placed(_))))
+        .map(|id| (*id).to_owned())
+        .collect();
+    (pending, placed, fold.messages_len())
+}
+
 pub fn claude_fold_compacted_state_for_sim(
     fold: &crate::durability::ClaudeFold,
 ) -> (bool, bool, u32) {

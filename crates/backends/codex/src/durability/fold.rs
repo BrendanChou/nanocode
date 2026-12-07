@@ -86,6 +86,10 @@ pub struct Compacting {
     settings: Option<Settings>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reasoning: Option<crate::reasoning::ReasoningState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placed_steers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pre_turn: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -109,6 +113,8 @@ pub struct CodexFold {
     prompted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     compacting: Option<Box<Compacting>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compaction_pre_turn: Option<bool>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unrooted: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -417,8 +423,9 @@ impl CodexFold {
                 matches!(
                     item,
                     ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. }
-                )
+                ) || crate::client::session::is_summary_message(item)
             })
+            && self.compaction_pre_turn.unwrap_or(true)
     }
 
     pub(crate) fn pending_steers(&self) -> Vec<(String, String, u32)> {
@@ -564,10 +571,14 @@ impl CodexFold {
 
     fn record(&mut self, items: impl IntoIterator<Item = ResponseItem>, name: &str) {
         let tokens = self.tokens();
-        let recorded = items
+        let recorded: Vec<ResponseItem> = items
             .into_iter()
             .enumerate()
-            .filter_map(|(index, item)| folded_item(item, tokens, &format!("{name}:{index}")));
+            .filter_map(|(index, item)| folded_item(item, tokens, &format!("{name}:{index}")))
+            .collect();
+        if !recorded.is_empty() {
+            self.compaction_pre_turn = None;
+        }
         match self.phase {
             Phase::Ready => self.history.extend(recorded),
             Phase::Prompting { .. } | Phase::Tools { .. } => self.queued.extend(recorded),
@@ -956,6 +967,7 @@ impl CodexFold {
         logical_turn: u64,
         owner: &str,
         settings: Option<Settings>,
+        pre_turn: bool,
     ) -> Compacting {
         Compacting {
             settings: settings.or(self.settings),
@@ -975,6 +987,8 @@ impl CodexFold {
                 sent: None,
                 owner: Some(owner.to_owned()),
             }),
+            placed_steers: self.steers.keys().cloned().collect(),
+            pre_turn: Some(pre_turn),
         }
     }
 
@@ -996,7 +1010,14 @@ impl CodexFold {
             render,
             settings,
             reasoning,
+            placed_steers,
+            pre_turn,
         } = compacting;
+        if pre_turn != Some(true) {
+            self.phase = Phase::Ready;
+            self.prompted = false;
+        }
+        self.compaction_pre_turn = pre_turn;
         self.settings = settings;
         self.reasoning = reasoning;
         self.template = template;
@@ -1004,6 +1025,12 @@ impl CodexFold {
         self.client_authored = client_authored;
         self.context = context;
         self.render = render;
+        for id in placed_steers {
+            if let Some(unplaced) = self.unplaced.remove(&id) {
+                self.steers.insert(id, unplaced.input);
+            }
+        }
+        self.place(&response.output);
         self.history = response.output;
         self.previous_response_id = None;
         self.queued.clear();
@@ -1041,6 +1068,7 @@ impl CodexFold {
             );
         }
         self.queued.clear();
+        self.compaction_pre_turn = None;
         self.history.splice(from..to, items.iter().cloned());
         self.discontinue();
         Ok(())

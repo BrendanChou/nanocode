@@ -8,6 +8,7 @@ use std::collections::BTreeSet;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PiDecision {
+    Template {},
     TurnStarted {
         request_id: String,
         prompt: Vec<PiContent>,
@@ -20,9 +21,18 @@ pub enum PiDecision {
     Compacted {
         messages: Vec<PiMessage>,
     },
+    Compacting {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_turn: Option<String>,
+    },
     TurnFinished {
         request_id: String,
     },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct PiCompacted {
+    pub messages: Vec<PiMessage>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -32,9 +42,18 @@ pub struct PiFold {
     pub active_turn: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub answered_calls: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    has_template: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    compacting: Option<Option<String>>,
 }
 
 impl PiFold {
+    #[must_use]
+    pub const fn has_template(&self) -> bool {
+        self.has_template
+    }
+
     #[must_use]
     pub fn pending_tool_calls(&self) -> Vec<PiToolCall> {
         let mut answered = BTreeSet::new();
@@ -115,6 +134,9 @@ impl DurableFold for PiFold {
                 self.answered_calls.clear();
             }
             Fact::Decision(Decision::Backend(decision)) => match decision {
+                PiDecision::Template {} => {
+                    self.has_template = true;
+                }
                 PiDecision::TurnStarted {
                     request_id,
                     prompt,
@@ -139,12 +161,32 @@ impl DurableFold for PiFold {
                 PiDecision::Compacted { messages } => {
                     self.messages.clone_from(messages);
                 }
+                PiDecision::Compacting { active_turn } => {
+                    if self.compacting.is_some() {
+                        return Err(FoldError::Rejected {
+                            seq,
+                            reason: "a Pi compaction opened twice".to_owned(),
+                        });
+                    }
+                    self.compacting = Some(active_turn.clone());
+                }
                 PiDecision::TurnFinished { .. } => {
                     self.active_turn = None;
                     self.answered_calls.clear();
                 }
             },
             Fact::ModelOut(out) => {
+                if let Some(active_turn) = self.compacting.take() {
+                    let compacted: PiCompacted = serde_json::from_str(out.response.get())
+                        .map_err(|error| FoldError::Decode {
+                            seq,
+                            reason: format!("pi compacted history does not decode: {error}"),
+                        })?;
+                    self.messages = compacted.messages;
+                    self.active_turn = active_turn;
+                    self.answered_calls.clear();
+                    return Ok(());
+                }
                 let response: PiModelResponse =
                     serde_json::from_str(out.response.get()).map_err(|error| {
                         FoldError::Decode {

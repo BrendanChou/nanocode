@@ -141,6 +141,6 @@ fn image_file_bytes(detail: Option<ImageDetail>) -> usize {
     }
 }
 
-fn audio_bytes(url: &str) -> usize {
+pub(super) fn audio_bytes(url: &str) -> usize {
     nanocode_audio::estimate_audio_token_count(url).saturating_mul(APPROX_BYTES_PER_TOKEN)
 }

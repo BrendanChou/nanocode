@@ -143,6 +143,7 @@ impl ModelRun {
                 self.model,
                 &self.config,
             ),
+            false,
         )
         .await?;
         session.conversation.commit_tail();

@@ -1,6 +1,6 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
-use crate::fold::{PiDecision, PiFold};
+use crate::fold::{PiCompacted, PiDecision, PiFold};
 use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
@@ -1197,6 +1197,50 @@ impl Inner {
         }
     }
 
+    async fn commit_compaction(
+        &self,
+        turn: &str,
+        active_turn: Option<String>,
+        messages: &[PiMessage],
+    ) {
+        if self.config.fact_log.is_none() {
+            return;
+        }
+        let has_template = self
+            .folded
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|folded| folded.state().has_template()))
+            .unwrap_or(false);
+        if !has_template {
+            let _ = self
+                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Template {})))
+                .await;
+        }
+        let Ok(raw) = serde_json::value::to_raw_value(&PiCompacted {
+            messages: messages.to_vec(),
+        }) else {
+            return;
+        };
+        let _ = self
+            .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Compacting {
+                active_turn,
+            })))
+            .await;
+        let _ = self
+            .commit_pi_fact(Fact::ModelOut(ModelOut {
+                turn: turn.to_owned(),
+                response: raw,
+                content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
+            }))
+            .await;
+    }
+
     async fn refold_for_turn(
         &self,
         request_id: Option<&str>,
@@ -1531,11 +1575,12 @@ impl Inner {
                     self.last_input_tokens.store(0, Ordering::Release);
                     self.last_est_tokens.store(0, Ordering::Release);
                     self.messages.set(messages.clone());
-                    let _ = self
-                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Compacted {
-                            messages: messages.clone(),
-                        })))
-                        .await;
+                    self.commit_compaction(
+                        &request_id_str,
+                        Some(request_id_str.clone()),
+                        &messages,
+                    )
+                    .await;
                 }
             }
 
@@ -1573,13 +1618,12 @@ impl Inner {
                             self.last_input_tokens.store(0, Ordering::Release);
                             self.last_est_tokens.store(0, Ordering::Release);
                             self.messages.set(messages.clone());
-                            let _ = self
-                                .commit_pi_fact(Fact::Decision(Decision::Backend(
-                                    PiDecision::Compacted {
-                                        messages: messages.clone(),
-                                    },
-                                )))
-                                .await;
+                            self.commit_compaction(
+                                &request_id_str,
+                                Some(request_id_str.clone()),
+                                &messages,
+                            )
+                            .await;
                             continue;
                         }
                     }
@@ -2145,9 +2189,10 @@ impl LifecycleBackend for Driver {
             let (events, _) = AgentEventPublisher::channel(inner.config.session_id.clone());
             let mut msgs = (*inner.messages.get()).clone();
             inner.compact_messages(&mut msgs, &events).await?;
-            inner.messages.set(msgs);
+            inner.messages.set(msgs.clone());
             inner.last_input_tokens.store(0, Ordering::Release);
             inner.last_est_tokens.store(0, Ordering::Release);
+            inner.commit_compaction("", None, &msgs).await;
             inner.persist_checkpoint().await
         })
     }

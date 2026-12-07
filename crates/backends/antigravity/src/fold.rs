@@ -52,6 +52,8 @@ pub struct Compaction {
     turn: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     call: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    placed_steers: Vec<String>,
 }
 
 impl Compaction {
@@ -59,12 +61,14 @@ impl Compaction {
         requests: Vec<String>,
         settings: (ModelSelection, Thinking),
         (turn, call): (Option<String>, Option<u32>),
+        placed_steers: Vec<String>,
     ) -> Self {
         Self {
             requests,
             settings: Some(settings),
             turn,
             call,
+            placed_steers,
         }
     }
 }
@@ -401,6 +405,13 @@ impl AntigravityFold {
         self.open.as_deref()
     }
 
+    pub(crate) fn placed_steers(&self) -> Vec<String> {
+        self.steers
+            .iter()
+            .filter_map(|(id, steer)| steer.placed.then(|| id.clone()))
+            .collect()
+    }
+
     pub(crate) fn answered_call(&self, turn: &str) -> Option<u32> {
         self.answered
             .as_ref()
@@ -719,8 +730,9 @@ impl AntigravityFold {
             self.answered = compaction.call.map(|call| (turn.clone(), call));
             self.open = Some(turn);
         }
-        for steer in self.steers.values_mut() {
-            if compaction.requests.contains(&steer.text) {
+        self.prompted = None;
+        for (id, steer) in &mut self.steers {
+            if compaction.placed_steers.contains(id) || compaction.requests.contains(&steer.text) {
                 steer.placed = true;
             }
         }

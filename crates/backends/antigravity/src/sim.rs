@@ -79,3 +79,36 @@ pub fn mutate(mutation: Mutation) {
 pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
+
+#[doc(hidden)]
+pub fn compaction_decision_for_sim(
+    fold: &crate::AntigravityFold,
+    requests: Vec<String>,
+    turn: Option<String>,
+    call: Option<u32>,
+) -> crate::AntigravityDecision {
+    crate::AntigravityDecision::Compacting(crate::fold::Compaction::new(
+        requests,
+        (
+            nanocode_agent_core::ModelSelection::default(),
+            nanocode_agent_core::Thinking::default(),
+        ),
+        (turn, call),
+        fold.placed_steers(),
+    ))
+}
+
+#[doc(hidden)]
+pub fn compaction_state_for_sim(
+    fold: &crate::AntigravityFold,
+    turn: &str,
+) -> (bool, Vec<String>, usize) {
+    let has_prompted = fold.prompted(turn).is_some();
+    let pending = fold
+        .resumed()
+        .steers
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    (has_prompted, pending, fold.contents().len())
+}

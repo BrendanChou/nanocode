@@ -301,13 +301,21 @@ impl Inner {
         };
         self.sync_settings(facts, turn).await?;
         let open = turn.to_owned();
-        let call = match within {
-            true => facts.read(move |fold| fold.answered_call(&open)).await?,
-            false => None,
-        };
+        let (call, placed_steers) = facts
+            .read(move |fold| {
+                (
+                    within.then(|| fold.answered_call(&open)).flatten(),
+                    fold.placed_steers(),
+                )
+            })
+            .await?;
         let settings = (self.config.model.clone(), self.thinking());
-        let compaction =
-            Compaction::new(requests, settings, (within.then(|| turn.to_owned()), call));
+        let compaction = Compaction::new(
+            requests,
+            settings,
+            (within.then(|| turn.to_owned()), call),
+            placed_steers,
+        );
         let decision = AntigravityDecision::Compacting(compaction);
         facts.commit(decided(facts, turn, decision)?).await?;
         let summary = Summary {
