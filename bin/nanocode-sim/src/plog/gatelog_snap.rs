@@ -91,6 +91,7 @@ struct SimLogPg {
 
 enum Cell {
     Int(i64),
+    Int4(i32),
     Bytes(Vec<u8>),
     Null,
 }
@@ -101,6 +102,8 @@ impl Cell {
             (Self::Null, _) => None,
             (Self::Int(v), true) => Some(v.to_be_bytes().to_vec()),
             (Self::Int(v), false) => Some(v.to_string().into_bytes()),
+            (Self::Int4(v), true) => Some(v.to_be_bytes().to_vec()),
+            (Self::Int4(v), false) => Some(v.to_string().into_bytes()),
             (Self::Bytes(b), true) => Some(b.clone()),
             (Self::Bytes(b), false) => {
                 let mut out = String::with_capacity(2 + b.len() * 2);
@@ -217,6 +220,7 @@ impl SimLogPg {
         operation: &str,
         statement: usize,
         total: usize,
+        sql: &str,
         params: &[SqlParam<'_>],
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let (operation, statement) = match (operation, total, statement) {
@@ -582,6 +586,8 @@ impl SimLogPg {
                 let seqs = parse_list(p_text(params, 1)?)?;
                 let ords = parse_list(p_text(params, 2)?)?;
                 let frame = p_bytes(params, 3)?;
+                let ord_int8 =
+                    sql.contains("c.ord::bigint") || sql.contains("CAST(c.ord AS BIGINT)");
                 let mut picked = std::collections::BTreeMap::new();
                 for (seq, ord) in seqs.iter().zip(&ords) {
                     if let Some((hash, body)) = tables.chunks.get(&(session, *seq, *ord)) {
@@ -593,18 +599,26 @@ impl SimLogPg {
                         picked.insert((*seq, 0), (hash, body));
                     }
                 }
-                Ok(picked
+                picked
                     .into_iter()
                     .map(|((seq, ord), (hash, body))| {
                         self.meter.chunks_read.fetch_add(1, Ordering::SeqCst);
-                        vec![
+                        let ord_cell = if ord_int8 {
+                            Cell::Int(ord)
+                        } else {
+                            let ord32 = i32::try_from(ord).map_err(|_| {
+                                StoreError::Backend("chunk ord overflows int4".to_owned())
+                            })?;
+                            Cell::Int4(ord32)
+                        };
+                        Ok(vec![
                             Cell::Int(seq),
-                            Cell::Int(ord),
+                            ord_cell,
                             Cell::Bytes(hash.clone()),
                             Cell::Bytes(body.clone()),
-                        ]
+                        ])
                     })
-                    .collect())
+                    .collect()
             }
             ("mws_log_template" | "mws_log_snapshot_head", 0) => {
                 let digest = p_bytes(params, 0)?;
@@ -804,7 +818,7 @@ impl Sql for SimLogPg {
                 return Ok(());
             }
             for (at, statement) in statements.iter().enumerate() {
-                for row in self.answer(operation, at, statements.len(), &statement.params)? {
+                for row in self.answer(operation, at, statements.len(), statement.sql, &statement.params)? {
                     let encoded: Vec<Option<Vec<u8>>> =
                         row.iter().map(|cell| cell.encode(self.binary)).collect();
                     let columns: Vec<Option<&[u8]>> =

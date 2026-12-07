@@ -11,10 +11,11 @@ pub enum Mutation {
     PartialTipSkipsGate,
     StaleRootSnapshotTrusted,
     StaleSnapshotFence,
+    SqlChunksOrdInt4,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
         Self::UnacquiredReadBusy,
@@ -22,6 +23,7 @@ impl Mutation {
         Self::PartialTipSkipsGate,
         Self::StaleRootSnapshotTrusted,
         Self::StaleSnapshotFence,
+        Self::SqlChunksOrdInt4,
     ];
 
     #[must_use]
@@ -35,6 +37,7 @@ impl Mutation {
             Self::PartialTipSkipsGate => "partial_tip_skips_gate",
             Self::StaleRootSnapshotTrusted => "stale_root_snapshot_trusted",
             Self::StaleSnapshotFence => "stale_snapshot_fence",
+            Self::SqlChunksOrdInt4 => "sql_chunks_ord_int4",
         }
     }
 

@@ -36,10 +36,11 @@ pub enum PgPoolMutation {
     PartialTipSkipsGate,
     StaleRootSnapshotTrusted,
     StaleSnapshotFence,
+    SqlChunksOrdInt4,
 }
 
 impl PgPoolMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::None,
         Self::WaitsUnbounded,
         Self::CallBoundSkipsCancel,
@@ -48,6 +49,7 @@ impl PgPoolMutation {
         Self::PartialTipSkipsGate,
         Self::StaleRootSnapshotTrusted,
         Self::StaleSnapshotFence,
+        Self::SqlChunksOrdInt4,
     ];
 
     const fn rule(self) -> Rule {
@@ -60,6 +62,7 @@ impl PgPoolMutation {
             Self::PartialTipSkipsGate => Rule::PartialTipSkipsGate,
             Self::StaleRootSnapshotTrusted => Rule::StaleRootSnapshotTrusted,
             Self::StaleSnapshotFence => Rule::StaleSnapshotFence,
+            Self::SqlChunksOrdInt4 => Rule::SqlChunksOrdInt4,
         }
     }
 
@@ -160,6 +163,9 @@ fn run_seed(seed: u64, mutation: PgPoolMutation) -> Outcome {
         }
         _ => crate::plog::gatelog_snap::SnapDefect::None,
     };
+    if mutation == PgPoolMutation::SqlChunksOrdInt4 {
+        nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::SqlChunksOrdInt4);
+    }
     let snap = match crate::plog::gatelog_snap::check(seed, snap_defect) {
         Ok(shape) => Outcome {
             digest: fnv(FNV_OFFSET, shape.as_bytes()),
@@ -174,6 +180,7 @@ fn run_seed(seed: u64, mutation: PgPoolMutation) -> Outcome {
             shape: String::new(),
         },
     };
+    nanocode_gatelog::sim::mutate(nanocode_gatelog::sim::Mutation::None);
     pool_sim::mutate(Rule::None);
     for part in [calls, startup, snap] {
         outcome.digest = fnv(outcome.digest, part.shape.as_bytes());

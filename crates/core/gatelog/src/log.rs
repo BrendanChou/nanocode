@@ -83,7 +83,9 @@ const GATES_AFTER: &str = "WITH h AS MATERIALIZED (SELECT o.epoch, (SELECT coale
 const SESSION_TIPS: &str = "SELECT o.id, coalesce((SELECT g.seq FROM mws_log g WHERE g.session = o.session ORDER BY g.seq DESC LIMIT 1), 0) FROM mws_log_owner o ORDER BY o.id";
 
 /// The chunk rows the keys name, and for a framed gate the one row holding all its chunks.
-const CHUNKS: &str = "SELECT DISTINCT ON (c.seq, c.ord) c.seq, c.ord, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) AS k(seq, ord) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND (c.ord = k.ord OR (c.ord = 0 AND c.hash = $4::bytea)) ORDER BY c.seq, c.ord";
+const CHUNKS: &str = "SELECT DISTINCT ON (c.seq, c.ord) c.seq, c.ord::bigint, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) AS k(seq, ord) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND (c.ord = k.ord OR (c.ord = 0 AND c.hash = $4::bytea)) ORDER BY c.seq, c.ord";
+
+const CHUNKS_INT4: &str = "SELECT DISTINCT ON (c.seq, c.ord) c.seq, c.ord, c.hash, c.body FROM unnest(CAST(string_to_array($2::text, ',') AS BIGINT[]), CAST(string_to_array($3::text, ',') AS INTEGER[])) AS k(seq, ord) JOIN mws_log_chunk c ON c.session = $1::bigint AND c.seq = k.seq AND (c.ord = k.ord OR (c.ord = 0 AND c.hash = $4::bytea)) ORDER BY c.seq, c.ord";
 
 pub(crate) const TEMPLATE: &str = "SELECT body FROM mws_log_template WHERE digest = $1::bytea";
 
@@ -1275,11 +1277,16 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 .push((ord, hash, rows.bytes(columns, 3)?.into_owned()));
             Ok(())
         };
+        let sql = if crate::sim::mutated(crate::sim::Mutation::SqlChunksOrdInt4) {
+            CHUNKS_INT4
+        } else {
+            CHUNKS
+        };
         self.log_query(
             SqlAccess::Read,
             Settle::Durable,
             "mws_log_chunks",
-            CHUNKS,
+            sql,
             vec![
                 SqlParam::Int(signed(session.key())),
                 SqlParam::Text(&seqs),

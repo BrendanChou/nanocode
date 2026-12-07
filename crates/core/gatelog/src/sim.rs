@@ -46,10 +46,11 @@ pub enum Mutation {
     CompactionRowsKept,
     RowsCopied,
     HarnessDeduplicated,
+    SqlChunksOrdInt4,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 42] = [
+    pub const ALL: [Self; 43] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -92,6 +93,7 @@ impl Mutation {
         Self::CompactionRowsKept,
         Self::RowsCopied,
         Self::HarnessDeduplicated,
+        Self::SqlChunksOrdInt4,
     ];
 
     #[must_use]
@@ -140,6 +142,7 @@ impl Mutation {
             Self::CompactionRowsKept => "compaction_rows_kept",
             Self::RowsCopied => "rows_copied",
             Self::HarnessDeduplicated => "harness_deduplicated",
+            Self::SqlChunksOrdInt4 => "sql_chunks_ord_int4",
         }
     }
 

@@ -1134,7 +1134,7 @@ impl LogHost {
         }])
     }
 
-    fn chunks(tables: &Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
+    fn chunks(tables: &Tables, sql: &str, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
         let session = param_int(params, 0)?;
         let seqs = list(param_text(params, 1)?)?;
         let ords = list(param_text(params, 2)?)?;
@@ -1150,18 +1150,26 @@ impl LogHost {
                 rows.insert((*seq, 0), (hash, body));
             }
         }
-        Ok(rows
-            .into_iter()
+        let ord_int8 = sql.contains("c.ord::bigint") || sql.contains("CAST(c.ord AS BIGINT)");
+        rows.into_iter()
             .map(|((seq, ord), (hash, body))| {
-                vec![int(seq), int(ord), Some(hash.clone()), Some(body.clone())]
+                let ord_cell = if ord_int8 {
+                    int(ord)
+                } else {
+                    let ord32 = i32::try_from(ord)
+                        .map_err(|_| StoreError::Backend("chunk ord overflows int4".to_owned()))?;
+                    Some(ord32.to_be_bytes().to_vec())
+                };
+                Ok(vec![int(seq), ord_cell, Some(hash.clone()), Some(body.clone())])
             })
-            .collect())
+            .collect()
     }
 
     fn answer(
         &self,
         operation: &str,
         statement: usize,
+        sql: &str,
         params: &[SqlParam<'_>],
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
         self.tables.modify(|tables| match (operation, statement) {
@@ -1306,7 +1314,7 @@ impl LogHost {
                 }])
             }
             ("mws_log_gate", 0) => Self::gate(tables, params),
-            ("mws_log_chunks", 0) => Self::chunks(tables, params),
+            ("mws_log_chunks", 0) => Self::chunks(tables, sql, params),
             ("mws_log_template", 0) => Ok(tables
                 .templates
                 .get(&param_bytes(params, 0)?)
@@ -1380,7 +1388,7 @@ impl Sql for LogHost {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             for (at, statement) in statements.iter().enumerate() {
-                for row in self.answer(operation, at, &statement.params)? {
+                for row in self.answer(operation, at, statement.sql, &statement.params)? {
                     let columns: Vec<Option<&[u8]>> = row.iter().map(Option::as_deref).collect();
                     sink.row(at, &columns)?;
                 }
