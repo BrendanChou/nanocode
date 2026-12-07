@@ -1156,12 +1156,12 @@ async fn lifecycle(case: &Case, wire: &Arc<Wire>, media: &Media) -> Result<(), S
     agent.requests_settled().await;
     drop(agent);
     drop(runtime.shutdown().await);
-    for (request_id, expected) in [(ROUTED_REQUEST, (1, 1)), (DROPPED_REQUEST, (1, 1))] {
+    for request_id in [ROUTED_REQUEST, DROPPED_REQUEST] {
         let held = closed(&facts, request_id).await?;
-        if held != expected {
+        if held != (1, 1) {
             return Err(format!(
-                "the runtime-driven gate log holds {request_id}'s prompt {} times and its finish {} times, not {} and {}",
-                held.0, held.1, expected.0, expected.1
+                "the runtime-driven gate log holds {request_id}'s prompt {} times and its finish {} times, not once each",
+                held.0, held.1
             ));
         }
     }
