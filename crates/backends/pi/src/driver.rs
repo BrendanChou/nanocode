@@ -46,8 +46,66 @@ const STOPPED: u8 = 2;
 
 const MAX_ROUNDS_PER_TURN: usize = 256;
 const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
+const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
+const MAX_COMPACTION_TOOL_RESULT_BYTES: usize = 16_000;
 const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
+
+fn is_context_window_exceeded_error(error: &NanocodeError) -> bool {
+    let lower = error.to_string().to_ascii_lowercase();
+    lower.contains("context_length_exceeded")
+        || lower.contains("prompt is too long")
+        || lower.contains("maximum context length")
+        || lower.contains("exceed context limit")
+        || lower.contains("exceeds the context window")
+        || (lower.contains("input length") && lower.contains("max_tokens") && lower.contains("exceed"))
+}
+
+fn find_compaction_split_index(messages: &[PiMessage], keep_recent_tokens: u64) -> Option<usize> {
+    if messages.len() < 4 {
+        return None;
+    }
+    let mut keep_tokens = 0u64;
+    let mut split_idx = None;
+    for idx in (1..messages.len()).rev() {
+        let est = estimate_messages_tokens(&messages[idx..=idx]);
+        if keep_tokens + est > keep_recent_tokens && split_idx.is_some() {
+            break;
+        }
+        keep_tokens = keep_tokens.saturating_add(est);
+        if matches!(
+            messages[idx],
+            PiMessage::User { .. } | PiMessage::Assistant { .. }
+        ) {
+            split_idx = Some(idx);
+        }
+    }
+    split_idx.filter(|&idx| idx > 0 && idx < messages.len())
+}
+
+fn truncate_compaction_snippet(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        return text.to_owned();
+    }
+    let head_budget = max_bytes / 3;
+    let tail_budget = max_bytes.saturating_sub(head_budget);
+    let head_end = text.floor_char_boundary(head_budget);
+    let tail_start = text.ceil_char_boundary(text.len().saturating_sub(tail_budget));
+    let omitted = text.len().saturating_sub(head_end + (text.len() - tail_start));
+    format!("{}...[{} bytes truncated]...{}", &text[..head_end], omitted, &text[tail_start..])
+}
+
+fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) -> bool {
+    content.iter().any(|block| match (provider, block) {
+        (ProviderKind::OpenAi, PiContent::ReasoningItem { item }) => !item.is_null(),
+        (ProviderKind::Anthropic, PiContent::Thinking { signature, .. }) => {
+            signature.as_deref().is_some_and(|sig| !sig.is_empty())
+        }
+        (ProviderKind::Anthropic, PiContent::RedactedThinking { data }) => !data.is_empty(),
+        _ => false,
+    })
+}
 const ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP: u64 = 190_000;
 const ANTHROPIC_LONG_CONTEXT_THRESHOLD: u64 = 200_000;
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
@@ -654,24 +712,10 @@ impl Inner {
         messages: &mut Vec<PiMessage>,
         events: &AgentEventPublisher,
     ) -> Result<()> {
-        if messages.len() < 4 {
+        let Some(split_idx) = find_compaction_split_index(messages, DEFAULT_KEEP_RECENT_TOKENS)
+        else {
             return Ok(());
-        }
-        let mut keep_tokens = 0u64;
-        let mut split_idx = messages.len();
-        for idx in (0..messages.len()).rev() {
-            let est = estimate_messages_tokens(&messages[idx..=idx]);
-            if keep_tokens + est > DEFAULT_KEEP_RECENT_TOKENS && split_idx < messages.len() {
-                break;
-            }
-            keep_tokens = keep_tokens.saturating_add(est);
-            if matches!(messages[idx], PiMessage::User { .. }) {
-                split_idx = idx;
-            }
-        }
-        if split_idx == 0 || split_idx >= messages.len() {
-            return Ok(());
-        }
+        };
 
         let to_summarize = &messages[..split_idx];
         let mut transcript = String::new();
@@ -680,7 +724,8 @@ impl Inner {
                 PiMessage::User { content } => {
                     for block in content {
                         if let PiContent::Text { text } = block {
-                            transcript.push_str(&format!("[User]: {text}\n\n"));
+                            let snippet = truncate_compaction_snippet(text, MAX_COMPACTION_TOOL_RESULT_BYTES);
+                            transcript.push_str(&format!("[User]: {snippet}\n\n"));
                         }
                     }
                 }
@@ -688,13 +733,18 @@ impl Inner {
                     for block in content {
                         match block {
                             PiContent::Text { text } => {
-                                transcript.push_str(&format!("[Assistant]: {text}\n\n"));
+                                let snippet = truncate_compaction_snippet(text, MAX_COMPACTION_TOOL_RESULT_BYTES);
+                                transcript.push_str(&format!("[Assistant]: {snippet}\n\n"));
                             }
                             PiContent::ToolCall {
                                 name, arguments, ..
                             } => {
+                                let args_str = truncate_compaction_snippet(
+                                    &arguments.to_string(),
+                                    MAX_COMPACTION_TOOL_RESULT_BYTES / 2,
+                                );
                                 transcript.push_str(&format!(
-                                    "[Assistant tool call: {name}({arguments})]\n\n"
+                                    "[Assistant tool call: {name}({args_str})]\n\n"
                                 ));
                             }
                             _ => {}
@@ -715,11 +765,13 @@ impl Inner {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
+                    let snippet = truncate_compaction_snippet(&text, MAX_COMPACTION_TOOL_RESULT_BYTES);
                     let tag = if *is_error { "error" } else { "result" };
-                    transcript.push_str(&format!("[Tool {tag} ({tool_name})]: {text}\n\n"));
+                    transcript.push_str(&format!("[Tool {tag} ({tool_name})]: {snippet}\n\n"));
                 }
             }
         }
+        let transcript = truncate_compaction_snippet(&transcript, MAX_COMPACTION_TRANSCRIPT_BYTES);
 
         let prompt =
             format!("<conversation>\n{transcript}\n</conversation>\n\n{SUMMARIZATION_PROMPT}");
@@ -896,6 +948,7 @@ impl Inner {
         )));
         let mut empty_nudged = false;
         let mut output_continuations: u32 = 0;
+        let mut overflow_recoveries: u32 = 0;
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
 
@@ -1136,19 +1189,42 @@ impl Inner {
 
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
-            let model_fut =
-                self.call_model(&system_prompt, &messages, &specs, thinking, None, &events);
-            let cancel_fut = cancel.wait();
-            let mut response = match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
-                Either::Left((res, _)) => match res {
-                    Ok(resp) => resp,
-                    Err(error) => {
-                        outcome = Err(error);
-                        break;
+            let model_result = {
+                let model_fut =
+                    self.call_model(&system_prompt, &messages, &specs, thinking, None, &events);
+                let cancel_fut = cancel.wait();
+                match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
+                    Either::Left((res, _)) => res,
+                    Either::Right(((), _)) => Err(NanocodeError::TurnCancelled),
+                }
+            };
+            let mut response = match model_result {
+                Ok(resp) => resp,
+                Err(error) => {
+                    if is_context_window_exceeded_error(&error)
+                        && overflow_recoveries < MAX_OVERFLOW_COMPACTION_RECOVERIES
+                    {
+                        overflow_recoveries += 1;
+                        let before_est = estimate_messages_tokens(&messages);
+                        if self.compact_messages(&mut messages, &events).await.is_ok()
+                            && estimate_messages_tokens(&messages) < before_est
+                        {
+                            last_input_tokens = 0;
+                            last_est_tokens = 0;
+                            self.last_input_tokens.store(0, Ordering::Release);
+                            self.last_est_tokens.store(0, Ordering::Release);
+                            self.messages.set(messages.clone());
+                            let _ = self
+                                .commit_pi_fact(Fact::Decision(Decision::Backend(
+                                    PiDecision::Compacted {
+                                        messages: messages.clone(),
+                                    },
+                                )))
+                                .await;
+                            continue;
+                        }
                     }
-                },
-                Either::Right(((), _)) => {
-                    outcome = Err(NanocodeError::TurnCancelled);
+                    outcome = Err(error);
                     break;
                 }
             };
@@ -1201,7 +1277,13 @@ impl Inner {
                 Err(_) => None,
             };
 
-            if !response.content.is_empty() && has_visible_content {
+            let is_output_truncated = matches!(
+                stop_lower.as_deref(),
+                Some("maxtokens" | "max_tokens" | "incomplete")
+            );
+            let preserve_reasoning_cut =
+                is_output_truncated && has_preservable_reasoning(&response.content, provider);
+            if !response.content.is_empty() && (has_visible_content || preserve_reasoning_cut) {
                 messages.push(PiMessage::Assistant {
                     content: response.content.clone(),
                     model: response.reported_model.clone(),
@@ -1987,6 +2069,69 @@ mod tests {
             .ok()
             .expect("unpinned session may have no tools");
         assert!(local_specs.is_empty());
+    }
+
+    #[test]
+    fn compaction_split_works_on_single_turn_tool_histories_without_orphaning_results() {
+        let mut messages = vec![PiMessage::user_text("Solve this long repo task".to_owned())];
+        for i in 0..30 {
+            messages.push(PiMessage::Assistant {
+                content: vec![PiContent::ToolCall {
+                    id: format!("call_{i}"),
+                    name: "bash".to_owned(),
+                    arguments: serde_json::json!({ "command": format!("step {i}") }),
+                }],
+                model: Some("claude-opus-5-5".to_owned()),
+                provider: Some(ProviderKind::Anthropic),
+            });
+            messages.push(PiMessage::ToolResult {
+                tool_call_id: format!("call_{i}"),
+                tool_name: "bash".to_owned(),
+                content: vec![PiContent::Text { text: "x".repeat(16_000) }],
+                is_error: false,
+            });
+        }
+        // Before fix, single-turn history had only messages[0] as User, so split_idx==0 and compaction was dead code.
+        let split = find_compaction_split_index(&messages, DEFAULT_KEEP_RECENT_TOKENS)
+            .expect("single-turn history must find a valid split point");
+        assert!(split > 0 && split < messages.len());
+        assert!(
+            matches!(messages[split], PiMessage::Assistant { .. } | PiMessage::User { .. }),
+            "split must never orphan a ToolResult"
+        );
+        // Oversized trailing tool result must still compact earlier rounds.
+        let big_split = find_compaction_split_index(&messages, 100)
+            .expect("oversized tail must still split before latest assistant");
+        assert_eq!(big_split, messages.len() - 2);
+        assert!(matches!(messages[big_split], PiMessage::Assistant { .. }));
+    }
+
+    #[test]
+    fn context_window_exceeded_detector_and_reasoning_preservation_work() {
+        assert!(is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
+            "OpenAI HTTP 400: context_length_exceeded".to_owned()
+        )));
+        assert!(is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
+            "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_owned()
+        )));
+        assert!(!is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
+            "invalid tool schema".to_owned()
+        )));
+        let openai_reasoning = vec![PiContent::ReasoningItem {
+            item: serde_json::json!({ "type": "reasoning", "encrypted_content": "enc_abc" }),
+        }];
+        assert!(has_preservable_reasoning(&openai_reasoning, ProviderKind::OpenAi));
+        assert!(!has_preservable_reasoning(&openai_reasoning, ProviderKind::Anthropic));
+        let anth_unsigned = vec![PiContent::Thinking {
+            thinking: "thought".to_owned(),
+            signature: None,
+        }];
+        assert!(!has_preservable_reasoning(&anth_unsigned, ProviderKind::Anthropic));
+        let anth_signed = vec![PiContent::Thinking {
+            thinking: "thought".to_owned(),
+            signature: Some("sig_1".to_owned()),
+        }];
+        assert!(has_preservable_reasoning(&anth_signed, ProviderKind::Anthropic));
     }
 
     #[test]

@@ -1413,6 +1413,7 @@ pub(super) fn run_rounds<'a>(
                 && !assistant_view.content.is_empty()
                 && assistant_view.content.iter().all(is_thinking);
             if output_exhausted
+                && !crate::openai_responses::is_openai_model(&cursor.template.model)
                 && !crate::sim::mutated(crate::sim::Mutation::MaxTokensKeepsThinking)
                 && let Some(cut) = pending.last_mut()
                 && cut.role() == Role::Assistant

@@ -102,6 +102,26 @@ fn split_call_and_item_id(id: &str) -> (String, String) {
     }
 }
 
+fn is_gpt6_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+}
+
+fn supports_verbosity(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-5") || tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+}
+
+fn image_detail_for_model(model: &str) -> &'static str {
+    if is_gpt6_model(model) {
+        "original"
+    } else {
+        "auto"
+    }
+}
+
 fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     match thinking {
         Thinking::None => None,
@@ -170,7 +190,7 @@ pub fn build_request_body(
                         })),
                         PiContent::Image { mime_type, data } => Some(json!({
                             "type": "input_image",
-                            "detail": "auto",
+                            "detail": image_detail_for_model(model),
                             "image_url": format!("data:{mime_type};base64,{data}"),
                         })),
                         _ => None,
@@ -273,7 +293,7 @@ pub fn build_request_body(
                         if let PiContent::Image { mime_type, data } = block {
                             parts.push(json!({
                                 "type": "input_image",
-                                "detail": "auto",
+                                "detail": image_detail_for_model(model),
                                 "image_url": format!("data:{mime_type};base64,{data}"),
                             }));
                         }
@@ -328,18 +348,26 @@ pub fn build_request_body(
         );
     }
     if let Some(effort) = reasoning_effort(model, thinking) {
-        body.insert(
-            "reasoning".to_owned(),
+        let reasoning = if is_gpt6_model(model) {
+            json!({
+                "effort": effort,
+                "context": "all_turns",
+            })
+        } else {
             json!({
                 "effort": effort,
                 "summary": "auto",
-            }),
-        );
+            })
+        };
+        body.insert("reasoning".to_owned(), reasoning);
         body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
     }
-    if endpoint.subscription {
+    if endpoint.subscription || supports_verbosity(model) {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
-    } else if let Some(max_tokens) = max_output_tokens {
+    }
+    if !endpoint.subscription
+        && let Some(max_tokens) = max_output_tokens
+    {
         body.insert(
             "max_output_tokens".to_owned(),
             Value::Number(serde_json::Number::from(max_tokens)),
@@ -854,6 +882,37 @@ mod tests {
             body.pointer("/reasoning/effort").and_then(Value::as_str),
             Some("max")
         );
+    }
+
+    #[test]
+    fn gpt6_wire_parity_sets_verbosity_all_turns_and_original_image_detail() {
+        let endpoint = OpenAiEndpoint::default();
+        let messages = vec![PiMessage::User {
+            content: vec![
+                PiContent::Text { text: "inspect".to_owned() },
+                PiContent::Image { mime_type: "image/png".to_owned(), data: "AAAA".to_owned() },
+            ],
+        }];
+        let body = build_request_body(
+            &endpoint,
+            OpenAiRequestOptions {
+                model: "gpt-6.2-sol",
+                session_id: "sess_pi",
+                thinking: Thinking::Max,
+                max_output_tokens: Some(128_000),
+            },
+            "sys",
+            &messages,
+            &[],
+        );
+        assert_eq!(body["text"]["verbosity"], "low");
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"]["context"], "all_turns");
+        assert!(body["reasoning"].get("summary").is_none());
+        assert_eq!(body["max_output_tokens"], 128_000);
+        let user_msg = body["input"].as_array().unwrap().last().unwrap();
+        let img = user_msg["content"].as_array().unwrap().iter().find(|p| p["type"] == "input_image").unwrap();
+        assert_eq!(img["detail"], "original");
     }
 
     #[test]

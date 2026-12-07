@@ -7111,12 +7111,14 @@ impl State {
             .collect()
     }
     fn compaction_threshold(&self) -> u64 {
+        let model = self.model();
         let output_reserve = u64::from(
             self.max_tokens
-                .or_else(|| model_max_tokens(&self.model()))
+                .or_else(|| model_max_tokens(&model))
                 .unwrap_or(0),
         );
-        compute_compaction_threshold(
+        compute_compaction_threshold_for_model(
+            &model,
             self.context_window_tokens,
             *self.auto_compact_token_limit.get(),
             self.auto_compact_window_tokens,
@@ -8903,6 +8905,20 @@ mod durable_prompt_tests {
             compute_compaction_threshold(STANDARD_CONTEXT_WINDOW_TOKENS, None, None, 64_000),
             STANDARD_CONTEXT_WINDOW_TOKENS - DEFAULT_COMPACTION_RESERVED_TOKENS
         );
+        // OpenAI 500k GPT-6.2 models must NOT be capped at Anthropic 190k cliff (157k).
+        assert_eq!(
+            compute_compaction_threshold_for_model("gpt-6.2-sol", 500_000, None, None, 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        assert_eq!(
+            compute_compaction_threshold_for_model("gpt-6.2-astra", 500_000, None, None, 128_000),
+            500_000 - (128_000 + 13_000)
+        );
+        // Anthropic 1M models stay safely capped under Anthropic 200k 2x pricing cliff.
+        assert_eq!(
+            compute_compaction_threshold_for_model("claude-opus-5-5", 1_000_000, None, None, 128_000),
+            157_000
+        );
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -9013,7 +9029,24 @@ mod durable_prompt_tests {
     }
 }
 
+#[cfg(test)]
 pub(crate) fn compute_compaction_threshold(
+    context_window_tokens: u64,
+    auto_compact_token_limit: Option<u64>,
+    auto_compact_window_tokens: Option<u64>,
+    output_reserve: u64,
+) -> u64 {
+    compute_compaction_threshold_for_model(
+        "claude-opus-5-5",
+        context_window_tokens,
+        auto_compact_token_limit,
+        auto_compact_window_tokens,
+        output_reserve,
+    )
+}
+
+pub(crate) fn compute_compaction_threshold_for_model(
+    model: &str,
     context_window_tokens: u64,
     auto_compact_token_limit: Option<u64>,
     auto_compact_window_tokens: Option<u64>,
@@ -9022,7 +9055,8 @@ pub(crate) fn compute_compaction_threshold(
     if let Some(limit) = auto_compact_token_limit {
         return limit.min(context_window_tokens);
     }
-    let default_window = if context_window_tokens > STANDARD_CONTEXT_WINDOW_TOKENS {
+    let is_openai = crate::openai_responses::is_openai_model(model);
+    let default_window = if !is_openai && context_window_tokens > STANDARD_CONTEXT_WINDOW_TOKENS {
         DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS
     } else {
         context_window_tokens

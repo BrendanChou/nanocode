@@ -94,7 +94,7 @@ pub fn build_request_body(
         .get("messages")
         .and_then(Value::as_array)
         .map_or(&[][..], Vec::as_slice);
-    let input = translate_messages(messages)?;
+    let input = translate_messages(messages, model)?;
     let tools = translate_tools(req.get("tools"));
     let tool_choice = translate_tool_choice(req.get("tool_choice"));
     let thinking_disabled = req
@@ -128,10 +128,12 @@ pub fn build_request_body(
             Value::String(session_id.to_owned()),
         );
     }
-    apply_reasoning_fields(&mut body, &req, thinking_disabled);
-    if subscription {
+    apply_reasoning_fields(&mut body, &req, model, thinking_disabled);
+    if subscription || supports_verbosity(model) {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
-    } else if let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
+    }
+    if !subscription
+        && let Some(max_tokens) = req.get("max_tokens").and_then(Value::as_u64)
         && max_tokens > 0
     {
         body.insert(
@@ -272,9 +274,30 @@ async fn poll_openai_stream(
     }
 }
 
+fn is_gpt6_model(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+}
+
+fn supports_verbosity(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    let tail = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    tail.starts_with("gpt-5") || tail.starts_with("gpt-6") || tail.starts_with("gpt-daybreak")
+}
+
+fn image_detail_for_model(model: &str) -> &'static str {
+    if is_gpt6_model(model) {
+        "original"
+    } else {
+        "auto"
+    }
+}
+
 fn apply_reasoning_fields(
     body: &mut Map<String, Value>,
     req: &Map<String, Value>,
+    model: &str,
     thinking_disabled: bool,
 ) {
     if thinking_disabled {
@@ -286,10 +309,12 @@ fn apply_reasoning_fields(
         .and_then(Value::as_str)
         .filter(|effort| matches!(*effort, "low" | "medium" | "high" | "xhigh" | "max"));
     if let Some(effort) = effort {
-        body.insert(
-            "reasoning".to_owned(),
-            json!({ "effort": effort, "summary": "auto" }),
-        );
+        let reasoning = if is_gpt6_model(model) {
+            json!({ "effort": effort, "context": "all_turns" })
+        } else {
+            json!({ "effort": effort, "summary": "auto" })
+        };
+        body.insert("reasoning".to_owned(), reasoning);
     }
     body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
 }
@@ -322,7 +347,8 @@ fn extract_instructions(system: Option<&Value>, subscription: bool) -> String {
     }
 }
 
-fn translate_messages(messages: &[Value]) -> Result<Vec<Value>, ClaudeError> {
+fn translate_messages(messages: &[Value], model: &str) -> Result<Vec<Value>, ClaudeError> {
+    let image_detail = image_detail_for_model(model);
     let mut input = Vec::with_capacity(messages.len());
     for (msg_idx, message) in messages.iter().enumerate() {
         let role = message
@@ -331,7 +357,7 @@ fn translate_messages(messages: &[Value]) -> Result<Vec<Value>, ClaudeError> {
             .unwrap_or_default();
         let content = message.get("content");
         match role {
-            "user" => push_user_message(&mut input, content),
+            "user" => push_user_message(&mut input, content, image_detail),
             "assistant" => push_assistant_message(&mut input, msg_idx, content)?,
             "system" => push_system_message(&mut input, content),
             _ => {}
@@ -363,7 +389,7 @@ fn push_system_message(input: &mut Vec<Value>, content: Option<&Value>) {
     }
 }
 
-fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>) {
+fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>, image_detail: &str) {
     match content {
         Some(Value::String(text)) if !text.is_empty() => {
             input.push(json!({
@@ -374,7 +400,7 @@ fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>) {
         Some(Value::Array(blocks)) => {
             let mut pending = Vec::new();
             for block in blocks {
-                push_user_block(input, &mut pending, block);
+                push_user_block(input, &mut pending, block, image_detail);
             }
             if !pending.is_empty() {
                 input.push(json!({ "role": "user", "content": pending }));
@@ -384,7 +410,7 @@ fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>) {
     }
 }
 
-fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Value) {
+fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Value, image_detail: &str) {
     let kind = block
         .get("type")
         .and_then(Value::as_str)
@@ -398,7 +424,7 @@ fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Val
             }
         }
         "image" => {
-            if let Some(image) = translate_image_block(block) {
+            if let Some(image) = translate_image_block(block, image_detail) {
                 pending.push(image);
             }
         }
@@ -428,7 +454,7 @@ fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Val
                 .get("tool_use_id")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            let output = translate_tool_result_content(block.get("content"));
+            let output = translate_tool_result_content(block.get("content"), image_detail);
             input.push(json!({
                 "type": "function_call_output",
                 "call_id": call_id,
@@ -720,7 +746,7 @@ fn reconcile_input_items(input: Vec<Value>) -> Vec<Value> {
     out
 }
 
-fn translate_image_block(block: &Value) -> Option<Value> {
+fn translate_image_block(block: &Value, detail: &str) -> Option<Value> {
     let source = block.get("source")?.as_object()?;
     let kind = source.get("type").and_then(Value::as_str)?;
     let image_url = match kind {
@@ -746,20 +772,20 @@ fn translate_image_block(block: &Value) -> Option<Value> {
     Some(json!({
         "type": "input_image",
         "image_url": image_url,
-        "detail": "auto",
+        "detail": detail,
     }))
 }
 
-fn translate_tool_result_content(content: Option<&Value>) -> Value {
+fn translate_tool_result_content(content: Option<&Value>, image_detail: &str) -> Value {
     match content {
         None | Some(Value::Null) => Value::String(String::new()),
         Some(Value::String(text)) => Value::String(text.clone()),
-        Some(Value::Array(blocks)) => translate_tool_result_blocks(blocks),
+        Some(Value::Array(blocks)) => translate_tool_result_blocks(blocks, image_detail),
         Some(other) => Value::String(other.to_string()),
     }
 }
 
-fn translate_tool_result_blocks(blocks: &[Value]) -> Value {
+fn translate_tool_result_blocks(blocks: &[Value], image_detail: &str) -> Value {
     let has_image = blocks
         .iter()
         .any(|block| block.get("type").and_then(Value::as_str) == Some("image"));
@@ -775,7 +801,7 @@ fn translate_tool_result_blocks(blocks: &[Value]) -> Value {
                     }
                 }
                 Some("image") => {
-                    if let Some(image) = translate_image_block(block) {
+                    if let Some(image) = translate_image_block(block, image_detail) {
                         items.push(image);
                     }
                 }
@@ -1448,7 +1474,8 @@ mod tests {
         let built = build_request_body(&raw, "sess_1", true, true).expect("request body builds");
         let body: Value = serde_json::from_slice(&built).expect("parse built body");
         assert_eq!(body["reasoning"]["effort"], "high");
-        assert_eq!(body["reasoning"]["summary"], "auto");
+        assert_eq!(body["reasoning"]["context"], "all_turns");
+        assert!(body["reasoning"].get("summary").is_none());
         assert_eq!(body["text"]["verbosity"], "low");
     }
 
@@ -1472,6 +1499,32 @@ mod tests {
         let stream = stream_response(response, Vec::new(), "gpt-6.2-sol".to_owned())
             .expect("stream_response should not reject non-SSE content-type header");
         drop(stream);
+    }
+
+    #[test]
+    fn api_key_gpt6_sets_verbosity_all_turns_and_original_image_detail() {
+        let req = json!({
+            "model": "gpt-6.2-astra",
+            "max_tokens": 128000,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "inspect"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AAAA"}}
+                ]
+            }],
+            "output_config": {"effort": "max"}
+        });
+        let raw = serde_json::to_vec(&req).expect("serialize request");
+        let built = build_request_body(&raw, "sess_api", false, false).expect("request body builds");
+        let body: Value = serde_json::from_slice(&built).expect("parse built body");
+        assert_eq!(body["text"]["verbosity"], "low");
+        assert_eq!(body["reasoning"]["effort"], "max");
+        assert_eq!(body["reasoning"]["context"], "all_turns");
+        assert!(body["reasoning"].get("summary").is_none());
+        assert_eq!(body["max_output_tokens"], 128000);
+        let img = body["input"][0]["content"][1].clone();
+        assert_eq!(img["detail"], "original");
     }
 
     #[test]

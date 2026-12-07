@@ -28,6 +28,65 @@ const CLAUDE_CODE_SYSTEM_PREAMBLE: &str =
 const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
 const THINKING_PREFIX: &str = "nc_anthropic_thinking:";
 const COMPACTION_PREFIX: &str = "nc_anthropic_compaction:";
+const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
+const SESSION_CACHE_TRACKER_CAP: usize = 512;
+
+fn cache_control_value(one_hour: bool) -> Value {
+    if one_hour {
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        json!({ "type": "ephemeral" })
+    }
+}
+
+fn session_cache_ttl_state(session_id: &str, now_ms: u64) -> bool {
+    use std::sync::{Mutex, OnceLock};
+    static SESSIONS: OnceLock<Mutex<HashMap<String, (u64, bool)>>> = OnceLock::new();
+    if session_id.is_empty() {
+        return false;
+    }
+    let map = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
+    let Ok(mut guard) = map.lock() else {
+        return false;
+    };
+    if let Some((last_ms, one_hour)) = guard.get_mut(session_id) {
+        if *last_ms > 0 && now_ms.saturating_sub(*last_ms) > CACHE_LIFETIME_MS {
+            *one_hour = true;
+        }
+        let upgraded = *one_hour;
+        *last_ms = now_ms;
+        return upgraded;
+    }
+    if guard.len() >= SESSION_CACHE_TRACKER_CAP
+        && let Some(oldest_key) = guard
+            .iter()
+            .min_by_key(|(_, (ts, _))| *ts)
+            .map(|(k, _)| k.clone())
+    {
+        guard.remove(&oldest_key);
+    }
+    guard.insert(session_id.to_owned(), (now_ms, false));
+    false
+}
+
+fn is_local_compaction_item(item: Option<&Value>) -> bool {
+    let Some(item) = item else {
+        return false;
+    };
+    if item.get("role").and_then(Value::as_str) != Some("user") {
+        return false;
+    }
+    let prompt = crate::session::compaction::SUMMARIZATION_PROMPT;
+    match item.get("content") {
+        Some(Value::String(text)) => text == prompt,
+        Some(Value::Array(parts)) => parts.iter().any(|part| {
+            part.get("text")
+                .and_then(Value::as_str)
+                .is_some_and(|text| text == prompt)
+        }),
+        _ => false,
+    }
+}
 const CHAT_COMPACTION_PREFIX: &str = "nanocode-chat-compaction-v1:";
 const CLAUDE_5_DEFAULT_MAX_TOKENS: u64 = 128_000;
 const CLAUDE_DEFAULT_MAX_TOKENS: u64 = 32_000;
@@ -179,7 +238,15 @@ pub fn translate_request(
     responses_json: &str,
     subscription: bool,
 ) -> Result<TranslatedAnthropicRequest, ResponsesError> {
-    let translated = translate_request_internal(responses_json, subscription)?;
+    translate_request_with_cache_ttl(responses_json, subscription, false)
+}
+
+pub fn translate_request_with_cache_ttl(
+    responses_json: &str,
+    subscription: bool,
+    cache_one_hour: bool,
+) -> Result<TranslatedAnthropicRequest, ResponsesError> {
+    let translated = translate_request_internal(responses_json, subscription, cache_one_hour)?;
     Ok((
         translated.body,
         translated.freeform_names,
@@ -192,6 +259,7 @@ pub type TranslatedAnthropicRequest = (String, HashSet<String>, HashMap<String, 
 fn translate_request_internal(
     responses_json: &str,
     subscription: bool,
+    cache_one_hour: bool,
 ) -> Result<TranslatedRequest, ResponsesError> {
     let root: Value =
         serde_json::from_str(responses_json).map_err(ResponsesError::EncodeRequest)?;
@@ -220,13 +288,16 @@ fn translate_request_internal(
     if compact {
         input_items.pop();
     }
+    let local_compact = !compact && is_local_compaction_item(input_items.last());
+    let summarizing = compact || local_compact;
+    let cache_control = cache_control_value(cache_one_hour);
 
     let mut system_blocks = Vec::new();
     if subscription {
         system_blocks.push(json!({
             "type": "text",
             "text": CLAUDE_CODE_SYSTEM_PREAMBLE,
-            "cache_control": { "type": "ephemeral" },
+            "cache_control": cache_control.clone(),
         }));
     }
     if let Some(instructions) = body.get("instructions").and_then(Value::as_str)
@@ -237,7 +308,7 @@ fn translate_request_internal(
 
     let mut freeform_names = HashSet::new();
     let mut tools = Vec::new();
-    if !compact {
+    if !summarizing {
         let mut tool_sources: Vec<&Value> = Vec::new();
         if let Some(top_tools) = body.get("tools").and_then(Value::as_array) {
             tool_sources.extend(top_tools.iter());
@@ -412,11 +483,11 @@ fn translate_request_internal(
     }
 
     finalize_messages(&mut messages);
-    apply_system_cache_control(&mut system_blocks, subscription);
+    apply_system_cache_control(&mut system_blocks, subscription, &cache_control);
     if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
-        last_tool.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+        last_tool.insert("cache_control".to_owned(), cache_control.clone());
     }
-    apply_last_message_cache_control(&mut messages);
+    apply_last_message_cache_control(&mut messages, &cache_control);
 
     let max_tokens = body
         .get("max_output_tokens")
@@ -448,9 +519,12 @@ fn translate_request_internal(
         .collect();
     out.insert("messages".to_owned(), Value::Array(serialized_messages));
 
-    let thinking_enabled = effort.as_deref().is_some_and(|value| value != "none") && !compact;
+    let thinking_enabled = effort.as_deref().is_some_and(|value| value != "none") && !summarizing;
     if thinking_enabled && let Some(effort_value) = effort {
-        out.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+        out.insert(
+            "thinking".to_owned(),
+            json!({ "type": "adaptive", "display": "omitted" }),
+        );
         out.insert(
             "output_config".to_owned(),
             json!({ "effort": effort_value }),
@@ -545,22 +619,26 @@ fn finalize_messages(messages: &mut Vec<AnthropicMessage>) {
     }
 }
 
-fn apply_system_cache_control(system_blocks: &mut [Value], subscription: bool) {
+fn apply_system_cache_control(
+    system_blocks: &mut [Value],
+    subscription: bool,
+    cache_control: &Value,
+) {
     let min_len = if subscription { 2 } else { 1 };
     if system_blocks.len() >= min_len
         && let Some(last) = system_blocks.last_mut().and_then(Value::as_object_mut)
     {
-        last.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+        last.insert("cache_control".to_owned(), cache_control.clone());
     }
 }
 
-fn apply_last_message_cache_control(messages: &mut [AnthropicMessage]) {
+fn apply_last_message_cache_control(messages: &mut [AnthropicMessage], cache_control: &Value) {
     for message in messages.iter_mut().rev() {
         for block in message.content.iter_mut().rev() {
             if is_cache_eligible_block(block)
                 && let Some(object) = block.as_object_mut()
             {
-                object.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+                object.insert("cache_control".to_owned(), cache_control.clone());
                 return;
             }
         }
@@ -1066,7 +1144,8 @@ pub(crate) async fn send(
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
     let subscription = auth.mode() == OpenAiAuthMode::ChatGpt;
     let raw_request = request.text()?;
-    let translated = translate_request_internal(&raw_request, subscription)?;
+    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
+    let translated = translate_request_internal(&raw_request, subscription, cache_one_hour)?;
     let endpoint = endpoint_url(api_base_url, subscription);
     let mut builder = client
         .post(endpoint)
@@ -1166,7 +1245,8 @@ pub(crate) async fn send_host(
 ) -> Result<(ResponsesHttpStream, HttpMetadata), ResponsesError> {
     let subscription = auth.mode() == OpenAiAuthMode::ChatGpt;
     let raw_request = request.text()?;
-    let translated = translate_request_internal(&raw_request, subscription)?;
+    let cache_one_hour = session_cache_ttl_state(session_id, nanocode_platform::unix_millis());
+    let translated = translate_request_internal(&raw_request, subscription, cache_one_hour)?;
     let endpoint = endpoint_url(api_base_url, subscription);
     let headers = build_host_headers(auth, session_id, subscription);
     let connect = HostConnectRequest::new_with_thread_id(
@@ -2079,6 +2159,20 @@ impl AnthropicStream {
                     }
                 }));
             }
+            Some("pause_turn") => {
+                self.emit(json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": self.response_id,
+                        "object": "response",
+                        "model": self.model,
+                        "status": "completed",
+                        "output": output,
+                        "usage": usage,
+                        "end_turn": false,
+                    }
+                }));
+            }
             _ => {
                 let has_tool_call = output.iter().any(|item| {
                     matches!(
@@ -2178,4 +2272,78 @@ fn wrap_received(text: String) -> ReceivedText {
 
 fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", nanocode_platform::uuid_v4())
+}
+
+#[cfg(test)]
+mod pareto_anthropic_tests {
+    use super::*;
+
+    #[test]
+    fn thinking_omits_display_and_cache_upgrades_to_1h_and_local_compact_strips_tools() {
+        let req = json!({
+            "model": "claude-opus-5-5",
+            "instructions": "sys",
+            "reasoning": { "effort": "max" },
+            "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": {"type": "object"} }],
+            "input": [{ "type": "message", "role": "user", "content": "hi" }]
+        }).to_string();
+        let (body_5m, _, _) = translate_request_with_cache_ttl(&req, false, false).unwrap();
+        let v5: Value = serde_json::from_str(&body_5m).unwrap();
+        assert_eq!(v5["thinking"], json!({ "type": "adaptive", "display": "omitted" }));
+        assert_eq!(v5["system"][0]["cache_control"], json!({ "type": "ephemeral" }));
+        assert_eq!(v5["tools"][0]["cache_control"], json!({ "type": "ephemeral" }));
+
+        let (body_1h, _, _) = translate_request_with_cache_ttl(&req, false, true).unwrap();
+        let v1: Value = serde_json::from_str(&body_1h).unwrap();
+        assert_eq!(v1["system"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
+        assert_eq!(v1["tools"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
+        assert_eq!(v1["messages"][0]["content"][0]["cache_control"], json!({ "type": "ephemeral", "ttl": "1h" }));
+
+        // Session gap > 5m upgrades cache TTL sticky.
+        assert!(!session_cache_ttl_state("pareto_sess_gap_test", 1_000));
+        assert!(!session_cache_ttl_state("pareto_sess_gap_test", 100_000));
+        assert!(session_cache_ttl_state("pareto_sess_gap_test", 100_000 + CACHE_LIFETIME_MS + 1));
+        assert!(session_cache_ttl_state("pareto_sess_gap_test", 100_000 + CACHE_LIFETIME_MS + 5_000));
+
+        // Local compaction prompt strips tools & disables max thinking while keeping non-compact stream mode.
+        let compact_req = json!({
+            "model": "claude-opus-5-5",
+            "instructions": "sys",
+            "reasoning": { "effort": "max" },
+            "tools": [{ "type": "function", "name": "exec_command", "description": "run", "parameters": {"type": "object"} }],
+            "input": [
+                { "type": "message", "role": "user", "content": "long history" },
+                { "type": "message", "role": "user", "content": [{ "type": "input_text", "text": crate::session::compaction::SUMMARIZATION_PROMPT }] }
+            ]
+        }).to_string();
+        let translated = translate_request_internal(&compact_req, false, false).unwrap();
+        assert!(!translated.compact, "local compaction must return normal assistant message");
+        let vc: Value = serde_json::from_str(&translated.body).unwrap();
+        assert!(vc.get("tools").is_none(), "local compaction must strip tools");
+        assert!(vc.get("thinking").is_none(), "local compaction must disable max thinking");
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn pause_turn_stop_reason_emits_non_terminal_completed_event() {
+        let mut stream = AnthropicStream::new(
+            AnthropicBody::Layered(Box::pin(nanocode_sync::stream::empty())),
+            "claude-opus-5-5".to_owned(),
+            HashSet::new(),
+            HashMap::new(),
+            false,
+        );
+        stream.on_message_start(&json!({"message": {"id": "msg_1", "usage": {"input_tokens": 100}}}));
+        stream.on_message_delta(&json!({"delta": {"stop_reason": "pause_turn"}, "usage": {"output_tokens": 50}}));
+        stream.finish_message();
+        let mut found_pause = false;
+        while let Some(item) = stream.try_next_text() {
+            let v: Value = serde_json::from_str(&item.text).unwrap();
+            if v["type"] == "response.completed" {
+                assert_eq!(v["response"]["end_turn"], false, "pause_turn must keep turn active");
+                found_pause = true;
+            }
+        }
+        assert!(found_pause, "expected response.completed event for pause_turn");
+    }
 }
