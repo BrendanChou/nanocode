@@ -620,7 +620,7 @@ impl SimLogPg {
                     })
                     .collect()
             }
-            ("mws_log_template" | "mws_log_snapshot_head", 0) => {
+            ("mws_log_template" | "mws_log_snapshot_head" | "mws_row_read", 0) => {
                 let digest = p_bytes(params, 0)?;
                 let is_snap = digest.starts_with(SNAPSHOT_PREFIX);
                 if is_snap {
@@ -640,7 +640,7 @@ impl SimLogPg {
                     .into_iter()
                     .collect())
             }
-            ("mws_log_snapshot_missing", 0) => {
+            ("mws_log_snapshot_missing" | "mws_row_read_many", 0) => {
                 let mut keys = p_array(params, 0)?;
                 keys.sort();
                 keys.dedup();
