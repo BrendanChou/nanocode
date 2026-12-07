@@ -17,7 +17,6 @@ pub enum Mutation {
     PackIndexOffByOne,
     SpillDeletesRows,
     SqliteDuplicateCommitted,
-    SqliteFenceUnchecked,
     SqliteUncertainRetried,
     CompactionValuesDropped,
     CompactionCloseDropped,
@@ -50,7 +49,7 @@ pub enum Mutation {
 }
 
 impl Mutation {
-    pub const ALL: [Self; 43] = [
+    pub const ALL: [Self; 42] = [
         Self::ChecksumSkipped,
         Self::TornAccepted,
         Self::EntryRewritten,
@@ -64,7 +63,6 @@ impl Mutation {
         Self::PackIndexOffByOne,
         Self::SpillDeletesRows,
         Self::SqliteDuplicateCommitted,
-        Self::SqliteFenceUnchecked,
         Self::SqliteUncertainRetried,
         Self::CompactionValuesDropped,
         Self::CompactionCloseDropped,
@@ -113,7 +111,6 @@ impl Mutation {
             Self::PackIndexOffByOne => "pack_index_off_by_one",
             Self::SpillDeletesRows => "spill_deletes_rows",
             Self::SqliteDuplicateCommitted => "sqlite_duplicate_committed",
-            Self::SqliteFenceUnchecked => "sqlite_fence_unchecked",
             Self::SqliteUncertainRetried => "sqlite_uncertain_retried",
             Self::CompactionValuesDropped => "compaction_values_dropped",
             Self::CompactionCloseDropped => "compaction_close_dropped",

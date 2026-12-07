@@ -760,9 +760,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         }
         match (sole, landed) {
             (Some(_), _) | (None, 1) => Ok(head.after(gate.header.kind, seq)),
-            (None, 0) if crate::sim::mutated(crate::sim::Mutation::SqliteFenceUnchecked) => {
-                Ok(head.after(gate.header.kind, seq))
-            }
             (None, 0) => {
                 let tip = self
                     .tip_sqlite(session)

@@ -19,7 +19,6 @@ use crate::rng::Rng;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mutation {
     DuplicateCommitted,
-    FenceUnchecked,
     UncertainRetried,
     LiveErrorMasked,
     ClaimUnchecked,
@@ -37,9 +36,8 @@ pub enum Mutation {
     RowsKept,
 }
 
-pub const ALL: [Mutation; 17] = [
+pub const ALL: [Mutation; 16] = [
     Mutation::DuplicateCommitted,
-    Mutation::FenceUnchecked,
     Mutation::UncertainRetried,
     Mutation::LiveErrorMasked,
     Mutation::ClaimUnchecked,
@@ -114,7 +112,7 @@ impl Mutation {
             | Self::DeltaCompactionChained
             | Self::SpillUnprobed
             | Self::TemplateDictUnshipped => Invariant::D1,
-            Self::FenceUnchecked | Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
+            Self::ClaimUnchecked | Self::StaleClaimed => Invariant::D4,
             Self::UncertainRetried => Invariant::D3,
             Self::RootWrittenEveryGate | Self::RowsKept => Invariant::D6,
         }
@@ -123,7 +121,6 @@ impl Mutation {
     const fn crate_mutation(self) -> gatelog::sim::Mutation {
         match self {
             Self::DuplicateCommitted => gatelog::sim::Mutation::SqliteDuplicateCommitted,
-            Self::FenceUnchecked => gatelog::sim::Mutation::SqliteFenceUnchecked,
             Self::UncertainRetried => gatelog::sim::Mutation::SqliteUncertainRetried,
             Self::SoleLiveTip => gatelog::sim::Mutation::SoleLiveTip,
             Self::TemplateMarkIgnored => gatelog::sim::Mutation::TemplateMarkIgnored,

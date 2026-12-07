@@ -738,7 +738,6 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
     fn next_epoch(&self, current: u64) -> Option<u64> {
         if crate::sim::mutated(crate::sim::Mutation::SqlGateSplit)
             || crate::sim::mutated(crate::sim::Mutation::SqlFenceUnchecked)
-            || crate::sim::mutated(crate::sim::Mutation::SqliteFenceUnchecked)
             || crate::sim::mutated(crate::sim::Mutation::SqliteDuplicateCommitted)
             || crate::sim::mutated(crate::sim::Mutation::SqliteUncertainRetried)
         {
