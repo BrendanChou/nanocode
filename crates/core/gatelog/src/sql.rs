@@ -307,6 +307,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) deltas: crate::delta::Windows,
     pub(crate) last_stored: AtomMap<u64, u64>,
     pub(crate) spill: AtomicBool,
+    pub(crate) retired_log: AtomicBool,
     #[cfg(not(target_family = "wasm"))]
     pub(crate) row_reader: Option<Arc<nanocode_sync::Rows>>,
 }
@@ -351,6 +352,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
+            retired_log: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
         })
@@ -384,6 +386,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
+            retired_log: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
         })
@@ -416,6 +419,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
+            retired_log: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
         })

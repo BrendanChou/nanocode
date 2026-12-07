@@ -406,6 +406,15 @@ impl SimLogPg {
                     .log
                     .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
                 let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
+                if bases == 1 && sql.contains("DELETE FROM mws_log") {
+                    tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+                    tables
+                        .chunks
+                        .retain(|&(s, q, _), _| s != session || q >= deferred);
+                    tables
+                        .bases
+                        .retain(|&(s, q)| s != session || q >= deferred);
+                }
                 let chunks = hashes.len() as i64;
                 for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
                     tables.chunks.insert((session, seq, ord as i64), (hash, chunk));
@@ -469,6 +478,15 @@ impl SimLogPg {
                     .log
                     .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
                 let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
+                if bases == 1 && sql.contains("DELETE FROM mws_log") {
+                    tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+                    tables
+                        .chunks
+                        .retain(|&(s, q, _), _| s != session || q >= deferred);
+                    tables
+                        .bases
+                        .retain(|&(s, q)| s != session || q >= deferred);
+                }
                 let chunks = hashes.len() as i64;
                 for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
                     tables
@@ -690,6 +708,7 @@ impl SimLogPg {
                 tables.templates.insert(digest, body);
                 Ok(Vec::new())
             }
+            ("mws_log_vacuum", 0) => Ok(Vec::new()),
             ("mws_put_snapshot", _) => {
                 self.meter.snapshot_writes.fetch_add(1, Ordering::SeqCst);
                 if let (Ok(names), Ok(bodies)) = (p_array(params, 0), p_array(params, 1)) {

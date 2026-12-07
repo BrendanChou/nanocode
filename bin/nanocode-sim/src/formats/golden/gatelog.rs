@@ -1074,7 +1074,11 @@ impl LogHost {
         ]])
     }
 
-    fn gate(tables: &mut Tables, params: &[SqlParam<'_>]) -> Result<Vec<Vec<Cell>>, StoreError> {
+    fn gate(
+        tables: &mut Tables,
+        sql: &str,
+        params: &[SqlParam<'_>],
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let session = param_int(params, 0)?;
         let epoch = param_int(params, 1)?;
         let seq = param_int(params, 2)?;
@@ -1118,6 +1122,15 @@ impl LogHost {
             .log
             .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
         let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
+        if bases == 1 && sql.contains("DELETE FROM mws_log") {
+            tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+            tables
+                .chunks
+                .retain(|&(s, q, _), _| s != session || q >= deferred);
+            tables
+                .bases
+                .retain(|&(s, q)| s != session || q >= deferred);
+        }
         let chunks = hashes.len() as i64;
         for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
             tables
@@ -1300,6 +1313,15 @@ impl LogHost {
                     .log
                     .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
                 let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
+                if bases == 1 && sql.contains("DELETE FROM mws_log") {
+                    tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+                    tables
+                        .chunks
+                        .retain(|&(s, q, _), _| s != session || q >= deferred);
+                    tables
+                        .bases
+                        .retain(|&(s, q)| s != session || q >= deferred);
+                }
                 let chunks = hashes.len() as i64;
                 for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
                     tables.chunks.insert((session, seq, ord as i64), (hash, chunk));
@@ -1313,7 +1335,8 @@ impl LogHost {
                     vec![int(1), int(bases), int(chunks)]
                 }])
             }
-            ("mws_log_gate", 0) => Self::gate(tables, params),
+            ("mws_log_gate", 0) => Self::gate(tables, sql, params),
+            ("mws_log_vacuum", 0) => Ok(Vec::new()),
             ("mws_log_chunks", 0) => Self::chunks(tables, sql, params),
             ("mws_log_template", 0) => Ok(tables
                 .templates

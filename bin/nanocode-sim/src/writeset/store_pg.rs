@@ -318,6 +318,43 @@ impl PgStore {
         })
     }
 
+    pub fn retire_below(&mut self, root: u64) {
+        if root <= 1 {
+            return;
+        }
+        let keys: Vec<Key> = self
+            .disk
+            .table(GATE, 0)
+            .take_while(|(k, _)| k.a < root)
+            .map(|(k, _)| *k)
+            .chain(
+                self.disk
+                    .table(CHUNK, 0)
+                    .take_while(|(k, _)| k.a < root)
+                    .map(|(k, _)| *k),
+            )
+            .collect();
+        for key in keys {
+            self.disk.remove(key);
+        }
+        self.disk.sync();
+    }
+
+    pub fn retained_below(&self, root: u64) -> usize {
+        if root <= 1 {
+            return 0;
+        }
+        self.disk
+            .table(GATE, 0)
+            .take_while(|(k, _)| k.a < root)
+            .count()
+            + self
+                .disk
+                .table(CHUNK, 0)
+                .take_while(|(k, _)| k.a < root)
+                .count()
+    }
+
     fn put(&mut self, request: Request) -> Result<Appended, Crashed> {
         let seq = request.seq;
         let log = request.base.is_some();

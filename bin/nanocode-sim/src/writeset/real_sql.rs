@@ -25,17 +25,20 @@ pub enum Mutation {
     FenceUnchecked,
     GateSplit,
     DeferredBaseDropped,
+    RowsKept,
 }
 
-pub const ALL: [Mutation; 3] = [
+pub const ALL: [Mutation; 4] = [
     Mutation::FenceUnchecked,
     Mutation::GateSplit,
     Mutation::DeferredBaseDropped,
+    Mutation::RowsKept,
 ];
 
 impl Mutation {
     pub const fn name(self) -> &'static str {
         match self {
+            Self::RowsKept => "sql_compaction_rows_kept",
             _ => self.crate_mutation().name(),
         }
     }
@@ -45,6 +48,7 @@ impl Mutation {
             Self::FenceUnchecked => Invariant::D4,
             Self::GateSplit => Invariant::D7,
             Self::DeferredBaseDropped => Invariant::D8,
+            Self::RowsKept => Invariant::D8,
         }
     }
 
@@ -53,6 +57,7 @@ impl Mutation {
             Self::FenceUnchecked => gatelog::sim::Mutation::SqlFenceUnchecked,
             Self::GateSplit => gatelog::sim::Mutation::SqlGateSplit,
             Self::DeferredBaseDropped => gatelog::sim::Mutation::SqlLogDeferredBaseDropped,
+            Self::RowsKept => gatelog::sim::Mutation::CompactionRowsKept,
         }
     }
 }
@@ -237,11 +242,16 @@ impl SimPg {
             .collect()
     }
 
-    fn answer(&self, operation: &str, params: Params<'_>) -> Result<Vec<Vec<Cell>>, StoreError> {
+    fn answer(
+        &self,
+        operation: &str,
+        sql: &str,
+        params: Params<'_>,
+    ) -> Result<Vec<Vec<Cell>>, StoreError> {
         let mut store = self.store.take().ok_or_else(|| {
             StoreError::Backend("no store is lent to the sim Postgres".to_owned())
         })?;
-        let answer = self.on(&mut store, operation, params);
+        let answer = self.on(&mut store, operation, sql, params);
         self.store.put(store);
         answer
     }
@@ -250,6 +260,7 @@ impl SimPg {
         &self,
         store: &mut PgStore,
         operation: &str,
+        sql: &str,
         params: Params<'_>,
     ) -> Result<Vec<Vec<Cell>>, StoreError> {
         match operation {
@@ -375,11 +386,18 @@ impl SimPg {
                     hashes,
                     bodies,
                 };
+                let retires = deferred_base > 0
+                    && sql.contains("DELETE FROM mws_log")
+                    && sql.contains("DELETE FROM mws_log_chunk")
+                    && sql.contains("DELETE FROM mws_log_base");
                 Ok(self
                     .gate(store, gate)?
                     .into_iter()
                     .map(|[gates, chunks]| {
                         let bases = if gates == 1 && deferred_base > 0 { 1 } else { 0 };
+                        if bases == 1 && retires {
+                            store.retire_below(deferred_base);
+                        }
                         if single_col {
                             vec![Cell::Int(gates)]
                         } else {
@@ -414,6 +432,10 @@ impl SimPg {
                     hashes,
                     bodies,
                 };
+                let retires = deferred_base > 0
+                    && sql.contains("DELETE FROM mws_log")
+                    && sql.contains("DELETE FROM mws_log_chunk")
+                    && sql.contains("DELETE FROM mws_log_base");
                 Ok(self
                     .gate(store, gate)?
                     .into_iter()
@@ -423,6 +445,9 @@ impl SimPg {
                         } else {
                             0
                         };
+                        if bases == 1 && retires {
+                            store.retire_below(deferred_base);
+                        }
                         if simple {
                             vec![Cell::Int(gates)]
                         } else {
@@ -431,6 +456,7 @@ impl SimPg {
                     })
                     .collect())
             }
+            "mws_log_vacuum" => Ok(Vec::new()),
             "mws_log_live" => {
                 let mut gates = Vec::new();
                 let head = store
@@ -562,7 +588,8 @@ impl Sql for SimPg {
             if operation == "format" {
                 return Ok(self.format(statements));
             }
-            let rows = self.answer(operation, Params::Text(&first(statements)?.params))?;
+            let stmt = first(statements)?;
+            let rows = self.answer(operation, stmt.sql, Params::Text(&stmt.params))?;
             Ok(vec![
                 rows.iter()
                     .map(|row| row.iter().map(Cell::text).collect())
@@ -611,9 +638,10 @@ impl Sql for BinaryPg {
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.0.count(operation, statements.len());
+            let stmt = first(statements)?;
             let rows = self
                 .0
-                .answer(operation, Params::Typed(&first(statements)?.params))?;
+                .answer(operation, stmt.sql, Params::Typed(&stmt.params))?;
             for row in rows {
                 let cells: Vec<Option<Vec<u8>>> = row.iter().map(Cell::binary).collect();
                 let columns: Vec<Option<&[u8]>> = cells.iter().map(Option::as_deref).collect();
@@ -854,6 +882,19 @@ impl Store for RealSql {
                 self.deferred_base = after.deferred_base;
                 if self.log && root {
                     self.reread(seq)?;
+                }
+                if self.log && after.root > 1 {
+                    let retained = self.store().retained_below(after.root);
+                    self.checked.push(Invariant::D8);
+                    if retained > 0 {
+                        self.wrong.push((
+                            Invariant::D8,
+                            format!(
+                                "the SQL log kept {retained} retired gate/chunk rows below root {} after gate {seq}",
+                                after.root
+                            ),
+                        ));
+                    }
                 }
                 Appended::Durable
             }

@@ -143,6 +143,21 @@ impl Disk {
         self.unsynced.push(Write { key, before });
     }
 
+    pub fn remove(&mut self, key: Key) {
+        let Some(before) = self.state.remove(&key) else {
+            return;
+        };
+        self.held -= before.len() as u64;
+        self.event(Some(Write {
+            key,
+            before: Some(Arc::clone(&before)),
+        }));
+        self.unsynced.push(Write {
+            key,
+            before: Some(before),
+        });
+    }
+
     pub fn sync(&mut self) {
         self.event(None);
         if self.lazy {
