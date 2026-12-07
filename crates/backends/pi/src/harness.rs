@@ -5,9 +5,11 @@ use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
 use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
 use crate::extract::PiExtract;
 use crate::fold::PiFold;
+use crate::google::GoogleEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::openai::DEFAULT_OPENAI_BASE_URL;
 use crate::openai::OpenAiEndpoint;
+use crate::prompts::ContextFile;
 use crate::tools::local_tools;
 use nanocode_agent_config::configuration::{
     AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
@@ -136,6 +138,16 @@ fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn default_google_endpoint() -> Option<GoogleEndpoint> {
+    GoogleEndpoint::from_env()
+}
+
+#[cfg(target_family = "wasm")]
+fn default_google_endpoint() -> Option<GoogleEndpoint> {
+    None
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn default_shell(
     services: &dyn nanocode_agent_config::configuration::HostServices,
 ) -> Result<Arc<dyn ShellExecutor>> {
@@ -156,10 +168,13 @@ pub struct PiHarness {
     anthropic: Option<AnthropicEndpoint>,
     anthropic_sender: Option<Arc<dyn Sender>>,
     openai: Option<OpenAiEndpoint>,
+    google: Option<GoogleEndpoint>,
+    google_sender: Option<Arc<dyn Sender>>,
     sender: Option<Arc<dyn Sender>>,
     workspace: Option<Arc<std::path::Path>>,
     tools: Option<Tools>,
     instructions: Option<String>,
+    context_files: Vec<ContextFile>,
     max_output_tokens: Option<u32>,
     context_window_tokens: Option<u64>,
     auto_compact_window_tokens: Option<u64>,
@@ -193,6 +208,24 @@ impl PiHarness {
     #[must_use]
     pub fn openai(mut self, endpoint: OpenAiEndpoint) -> Self {
         self.openai = Some(endpoint);
+        self
+    }
+
+    #[must_use]
+    pub fn google(mut self, endpoint: GoogleEndpoint) -> Self {
+        self.google = Some(endpoint);
+        self
+    }
+
+    #[must_use]
+    pub fn google_sender(mut self, sender: Arc<dyn Sender>) -> Self {
+        self.google_sender = Some(sender);
+        self
+    }
+
+    #[must_use]
+    pub fn context_files(mut self, files: Vec<ContextFile>) -> Self {
+        self.context_files = files;
         self
     }
 
@@ -286,7 +319,7 @@ impl RuntimeBackend for PiHarness {
     }
 
     fn default_thinking(&self) -> Option<Thinking> {
-        Some(Thinking::High)
+        None
     }
 
     fn validate_model(&self, model: &str) -> Result<()> {
@@ -450,11 +483,13 @@ impl RuntimeBackend for PiHarness {
                 .clone()
                 .or_else(default_anthropic_endpoint);
             let openai = harness.openai.clone().or_else(default_openai_endpoint);
+            let google = harness.google.clone().or_else(default_google_endpoint);
             let sender = match harness.sender.clone() {
                 Some(sender) => Some(sender),
                 None => native_sender().ok(),
             };
             let anthropic_sender = harness.anthropic_sender.clone().or_else(|| sender.clone());
+            let google_sender = harness.google_sender.clone().or_else(|| sender.clone());
 
             let append_system_prompt = harness
                 .instructions
@@ -473,9 +508,12 @@ impl RuntimeBackend for PiHarness {
                 headless: harness.headless,
                 deadline: harness.deadline,
                 append_system_prompt,
+                context_files: harness.context_files.clone(),
                 anthropic,
                 anthropic_sender,
                 openai,
+                google,
+                google_sender,
                 sender,
                 runtime: tool_runtime,
                 handle,

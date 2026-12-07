@@ -152,13 +152,30 @@ impl DurableFold for PiFold {
                             reason: format!("pi model output does not decode: {error}"),
                         }
                     })?;
+                let provider = response
+                    .reported_model
+                    .as_deref()
+                    .map(crate::types::ProviderKind::for_model);
                 let has_visible =
                     !response.text().trim().is_empty() || !response.tool_calls().is_empty();
-                if !response.content.is_empty() && has_visible {
+                let has_reasoning =
+                    provider.is_some_and(|p| {
+                        crate::types::has_preservable_reasoning(&response.content, p)
+                    }) || crate::types::has_preservable_reasoning(
+                        &response.content,
+                        crate::types::ProviderKind::Anthropic,
+                    ) || crate::types::has_preservable_reasoning(
+                        &response.content,
+                        crate::types::ProviderKind::OpenAi,
+                    ) || crate::types::has_preservable_reasoning(
+                        &response.content,
+                        crate::types::ProviderKind::Google,
+                    );
+                if !response.content.is_empty() && (has_visible || has_reasoning) {
                     self.messages.push(PiMessage::Assistant {
                         content: response.content,
                         model: response.reported_model,
-                        provider: None,
+                        provider,
                     });
                     self.answered_calls.clear();
                 }
@@ -186,7 +203,7 @@ impl DurableFold for PiFold {
                     .unwrap_or_else(|| result.status.as_deref() == Some("failed"));
                 if self.answered_calls.insert(result.call_id.clone()) {
                     self.messages.push(PiMessage::ToolResult {
-                        tool_call_id: result.call_id.clone(),
+                        tool_call_id: result.call_id,
                         tool_name,
                         content,
                         is_error,

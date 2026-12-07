@@ -3,6 +3,7 @@ pub mod driver;
 pub mod durability;
 pub mod extract;
 pub mod fold;
+pub mod google;
 pub mod harness;
 pub mod openai;
 pub mod prompts;
@@ -16,6 +17,7 @@ pub use anthropic::{
 pub use durability::{FAMILY, FORMAT, PiCheckpointFormat, PiCheckpointPayload};
 pub use extract::PiExtract;
 pub use fold::{PiDecision, PiFold};
+pub use google::{DEFAULT_GOOGLE_BASE_URL, GoogleEndpoint, GoogleRequestOptions};
 pub use harness::{DEFAULT_MODEL, PiHarness, native_sender};
 pub use nanocode_backend_pi_tools::{
     BASH_DESCRIPTION, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, EDIT_DESCRIPTION, EditItem, LocalFiles,
@@ -32,10 +34,12 @@ pub use openai::{
 pub use prompts::{
     ADDITIONAL_TOOLS_NOTE, ContextFile, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
     ExtraToolPrompt, PREAMBLE, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT,
-    SystemPromptOptions, UPDATE_SUMMARIZATION_PROMPT, build_system_prompt,
+    SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT, UPDATE_SUMMARIZATION_PROMPT,
+    build_system_prompt,
 };
 pub use tools::{HAND_TOOLS, builtin_tool_specs, host_tools, local_tools};
 pub use types::{
     PiContent, PiMessage, PiModelResponse, PiToolCall, PiToolSpec, PiUsage, ProviderKind,
-    default_context_window, default_max_output_tokens, estimate_messages_tokens,
+    default_context_window, default_max_output_tokens, default_thinking_for_model,
+    estimate_messages_tokens, has_preservable_reasoning,
 };

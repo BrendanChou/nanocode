@@ -1,4 +1,4 @@
-use nanocode_agent_core::{CostStatus, EstimatedUsdCost, ReportedTurnUsage, TurnUsage};
+use nanocode_agent_core::{CostStatus, EstimatedUsdCost, ReportedTurnUsage, Thinking, TurnUsage};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -7,6 +7,7 @@ use serde_json::Value;
 pub enum ProviderKind {
     Anthropic,
     OpenAi,
+    Google,
 }
 
 impl ProviderKind {
@@ -22,6 +23,13 @@ impl ProviderKind {
             || lower.starts_with("fable-")
         {
             Self::Anthropic
+        } else if lower.starts_with("gemini")
+            || lower.contains("/gemini")
+            || lower.starts_with("google/")
+            || lower.starts_with("gemma")
+            || lower.contains("/gemma")
+        {
+            Self::Google
         } else {
             Self::OpenAi
         }
@@ -32,6 +40,7 @@ impl ProviderKind {
         match self {
             Self::Anthropic => "anthropic_sse",
             Self::OpenAi => "openai_responses_sse",
+            Self::Google => "google_generative_ai_sse",
         }
     }
 }
@@ -61,6 +70,11 @@ pub enum PiContent {
         id: String,
         name: String,
         arguments: Value,
+    },
+    GoogleThoughtSignature {
+        signature: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tool_call_id: Option<String>,
     },
 }
 
@@ -247,7 +261,9 @@ impl PiModelResponse {
 #[must_use]
 pub fn default_context_window(model: &str) -> u64 {
     let lower = model.to_ascii_lowercase();
-    if lower.contains("claude")
+    if lower.contains("gemini-4") || lower.contains("gemini-3") || lower.contains("gemini-2.5") {
+        1_048_576
+    } else if lower.contains("claude")
         || lower.contains("opus")
         || lower.contains("sonnet")
         || lower.contains("fable")
@@ -270,11 +286,63 @@ pub fn default_max_output_tokens(model: &str) -> u32 {
         || lower.contains("claude-mythos-5")
         || lower.contains("claude-opus-4-6")
         || lower.contains("claude-sonnet-4-6")
+        || lower.contains("gpt-6")
     {
         128_000
+    } else if lower.contains("gemini-4")
+        || lower.contains("gemini-3")
+        || lower.contains("gemini-2.5")
+    {
+        65_536
     } else {
         32_000
     }
+}
+
+#[must_use]
+pub fn default_thinking_for_model(model: &str) -> Thinking {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.contains("haiku-4-5") || lower.contains("haiku-4.5") {
+        Thinking::None
+    } else if lower.contains("opus-5-5")
+        || lower.contains("opus-5.5")
+        || lower.contains("haiku-5-5")
+        || lower.contains("haiku-5.5")
+        || lower.contains("gemini-4-carbon")
+        || lower.contains("gemini-4-argon")
+    {
+        Thinking::Medium
+    } else if lower.contains("fable-5")
+        || lower.contains("mythos-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("opus-4-6")
+        || lower.contains("sonnet-4-6")
+        || lower.contains("opus-4-7")
+        || lower.contains("gemini-4")
+        || lower.contains("gemini-3")
+    {
+        Thinking::High
+    } else {
+        Thinking::Medium
+    }
+}
+
+#[must_use]
+pub fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) -> bool {
+    content.iter().any(|block| match (provider, block) {
+        (ProviderKind::OpenAi, PiContent::ReasoningItem { item }) => !item.is_null(),
+        (ProviderKind::Anthropic, PiContent::Thinking { signature, .. }) => {
+            signature.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        (ProviderKind::Anthropic, PiContent::RedactedThinking { data }) => !data.is_empty(),
+        (ProviderKind::Google, PiContent::Thinking { signature, .. }) => {
+            signature.as_deref().is_some_and(|s| !s.is_empty())
+        }
+        (ProviderKind::Google, PiContent::GoogleThoughtSignature { signature, .. }) => {
+            !signature.is_empty()
+        }
+        _ => false,
+    })
 }
 
 #[must_use]
@@ -338,5 +406,6 @@ fn estimate_block_chars(block: &PiContent) -> usize {
         PiContent::ToolCall {
             name, arguments, ..
         } => name.len() + arguments.to_string().len(),
+        PiContent::GoogleThoughtSignature { .. } => 0,
     }
 }

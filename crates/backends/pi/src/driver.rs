@@ -1,15 +1,18 @@
 use crate::anthropic::{self, AnthropicEndpoint};
 use crate::durability::{FAMILY, PiCheckpointPayload, decode_messages, prompt_messages};
 use crate::fold::{PiDecision, PiFold};
+use crate::google::{self, GoogleEndpoint};
 use crate::openai::{self, OpenAiEndpoint};
 use crate::prompts::{
-    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS, SUMMARIZATION_PROMPT,
-    SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, build_system_prompt,
+    ContextFile, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS, SUMMARIZATION_PROMPT,
+    SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions, TURN_PREFIX_SUMMARIZATION_PROMPT,
+    UPDATE_SUMMARIZATION_PROMPT, build_system_prompt,
 };
 use crate::tools::tool_output_to_pi_content;
 use crate::types::{
     PiContent, PiMessage, PiModelResponse, PiToolSpec, PiUsage, ProviderKind,
     default_context_window, default_max_output_tokens, estimate_messages_tokens,
+    has_preservable_reasoning,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, AgentSessionContext, Capabilities, ForkRequest, HarnessFamily, Lineage,
@@ -48,7 +51,7 @@ const MAX_ROUNDS_PER_TURN: usize = 256;
 const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
 const MAX_OVERFLOW_COMPACTION_RECOVERIES: u32 = 2;
 const MAX_COMPACTION_TRANSCRIPT_BYTES: usize = 400_000;
-const MAX_COMPACTION_TOOL_RESULT_BYTES: usize = 16_000;
+pub const COMPACTION_TOOL_RESULT_MAX_CHARS: usize = 2_000;
 const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
 
@@ -59,10 +62,17 @@ fn is_context_window_exceeded_error(error: &NanocodeError) -> bool {
         || lower.contains("maximum context length")
         || lower.contains("exceed context limit")
         || lower.contains("exceeds the context window")
-        || (lower.contains("input length") && lower.contains("max_tokens") && lower.contains("exceed"))
+        || lower.contains("exceeds the maximum number of tokens")
+        || (lower.contains("input token count") && lower.contains("exceed"))
+        || (lower.contains("input length")
+            && lower.contains("max_tokens")
+            && lower.contains("exceed"))
 }
 
-fn find_compaction_split_index(messages: &[PiMessage], keep_recent_tokens: u64) -> Option<usize> {
+pub fn find_compaction_split_index(
+    messages: &[PiMessage],
+    keep_recent_tokens: u64,
+) -> Option<usize> {
     if messages.len() < 4 {
         return None;
     }
@@ -84,7 +94,75 @@ fn find_compaction_split_index(messages: &[PiMessage], keep_recent_tokens: u64) 
     split_idx.filter(|&idx| idx > 0 && idx < messages.len())
 }
 
-fn truncate_compaction_snippet(text: &str, max_bytes: usize) -> String {
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CompactionPlan {
+    pub split_idx: usize,
+    pub history_start: usize,
+    pub turn_start_idx: Option<usize>,
+    pub previous_summary: Option<String>,
+}
+
+pub fn extract_previous_summary(message: &PiMessage) -> Option<String> {
+    let PiMessage::User { content } = message else {
+        return None;
+    };
+    let text = content
+        .iter()
+        .filter_map(|block| match block {
+            PiContent::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let start_tag = "<summary>\n";
+    let end_tag = "\n</summary>";
+    let start = text.find(start_tag)? + start_tag.len();
+    let end = text[start..].rfind(end_tag)? + start;
+    let inner = text[start..end].trim();
+    if inner.is_empty() {
+        None
+    } else {
+        Some(inner.to_owned())
+    }
+}
+
+pub fn plan_compaction_split(
+    messages: &[PiMessage],
+    keep_recent_tokens: u64,
+) -> Option<CompactionPlan> {
+    let split_idx = find_compaction_split_index(messages, keep_recent_tokens)?;
+    let previous_summary = messages.first().and_then(extract_previous_summary);
+    let history_start = usize::from(previous_summary.is_some());
+    let is_turn_start = matches!(messages[split_idx], PiMessage::User { .. });
+    let turn_start_idx = if is_turn_start {
+        None
+    } else {
+        (history_start..split_idx)
+            .rev()
+            .find(|&idx| matches!(messages[idx], PiMessage::User { .. }))
+    };
+    Some(CompactionPlan {
+        split_idx,
+        history_start,
+        turn_start_idx,
+        previous_summary,
+    })
+}
+
+pub fn truncate_tool_result_for_summary(text: &str) -> String {
+    let total_chars = text.chars().count();
+    if total_chars <= COMPACTION_TOOL_RESULT_MAX_CHARS {
+        return text.to_owned();
+    }
+    let head: String = text
+        .chars()
+        .take(COMPACTION_TOOL_RESULT_MAX_CHARS)
+        .collect();
+    let omitted = total_chars - COMPACTION_TOOL_RESULT_MAX_CHARS;
+    format!("{head}\n\n[... {omitted} more characters truncated]")
+}
+
+fn truncate_compaction_transcript(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
@@ -92,25 +170,239 @@ fn truncate_compaction_snippet(text: &str, max_bytes: usize) -> String {
     let tail_budget = max_bytes.saturating_sub(head_budget);
     let head_end = text.floor_char_boundary(head_budget);
     let tail_start = text.ceil_char_boundary(text.len().saturating_sub(tail_budget));
-    let omitted = text.len().saturating_sub(head_end + (text.len() - tail_start));
-    format!("{}...[{} bytes truncated]...{}", &text[..head_end], omitted, &text[tail_start..])
+    let omitted = text
+        .len()
+        .saturating_sub(head_end + (text.len() - tail_start));
+    format!(
+        "{}...[{} bytes truncated]...{}",
+        &text[..head_end],
+        omitted,
+        &text[tail_start..]
+    )
 }
 
-fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) -> bool {
-    content.iter().any(|block| match (provider, block) {
-        (ProviderKind::OpenAi, PiContent::ReasoningItem { item }) => !item.is_null(),
-        (ProviderKind::Anthropic, PiContent::Thinking { signature, .. }) => {
-            signature.as_deref().is_some_and(|sig| !sig.is_empty())
+pub fn serialize_messages_for_summary(messages: &[PiMessage]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for msg in messages {
+        match msg {
+            PiMessage::User { content } => {
+                let text = content
+                    .iter()
+                    .filter_map(|block| match block {
+                        PiContent::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !text.is_empty() {
+                    parts.push(format!("[User]: {text}"));
+                }
+            }
+            PiMessage::Assistant { content, .. } => {
+                let mut text_parts = Vec::new();
+                let mut tool_calls = Vec::new();
+                for block in content {
+                    match block {
+                        PiContent::Text { text } if !text.is_empty() => {
+                            text_parts.push(text.as_str());
+                        }
+                        PiContent::ToolCall {
+                            name, arguments, ..
+                        } => {
+                            let args_str = arguments
+                                .as_object()
+                                .map(|obj| {
+                                    obj.iter()
+                                        .map(|(k, v)| {
+                                            let rendered = v
+                                                .as_str()
+                                                .map_or_else(|| v.to_string(), ToOwned::to_owned);
+                                            format!("{k}={rendered}")
+                                        })
+                                        .collect::<Vec<_>>()
+                                        .join(", ")
+                                })
+                                .unwrap_or_else(|| arguments.to_string());
+                            tool_calls.push(format!("{name}({args_str})"));
+                        }
+                        _ => {}
+                    }
+                }
+                if !text_parts.is_empty() {
+                    parts.push(format!("[Assistant]: {}", text_parts.join("\n")));
+                }
+                if !tool_calls.is_empty() {
+                    parts.push(format!("[Assistant tool calls]: {}", tool_calls.join("; ")));
+                }
+            }
+            PiMessage::ToolResult { content, .. } => {
+                let text = content
+                    .iter()
+                    .filter_map(|c| match c {
+                        PiContent::Text { text } => Some(text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("");
+                if !text.is_empty() {
+                    parts.push(format!(
+                        "[Tool result]: {}",
+                        truncate_tool_result_for_summary(&text)
+                    ));
+                }
+            }
         }
-        (ProviderKind::Anthropic, PiContent::RedactedThinking { data }) => !data.is_empty(),
-        _ => false,
-    })
+    }
+    truncate_compaction_transcript(&parts.join("\n\n"), MAX_COMPACTION_TRANSCRIPT_BYTES)
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileOps {
+    pub read: std::collections::BTreeSet<String>,
+    pub written: std::collections::BTreeSet<String>,
+    pub edited: std::collections::BTreeSet<String>,
+}
+
+fn extract_tag_lines(text: &str, tag: &str) -> Vec<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let Some(start) = text.find(&open) else {
+        return Vec::new();
+    };
+    let rest = &text[start + open.len()..];
+    let Some(end) = rest.find(&close) else {
+        return Vec::new();
+    };
+    rest[..end]
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+pub fn extract_file_ops(messages: &[PiMessage], previous_summary: Option<&str>) -> FileOps {
+    let mut ops = FileOps::default();
+    if let Some(prev) = previous_summary {
+        for path in extract_tag_lines(prev, "read-files") {
+            ops.read.insert(path);
+        }
+        for path in extract_tag_lines(prev, "modified-files") {
+            ops.edited.insert(path);
+        }
+    }
+    for msg in messages {
+        let PiMessage::Assistant { content, .. } = msg else {
+            continue;
+        };
+        for block in content {
+            let PiContent::ToolCall {
+                name, arguments, ..
+            } = block
+            else {
+                continue;
+            };
+            let Some(path) = arguments.get("path").and_then(Value::as_str) else {
+                continue;
+            };
+            match name.as_str() {
+                "read" => {
+                    ops.read.insert(path.to_owned());
+                }
+                "write" => {
+                    ops.written.insert(path.to_owned());
+                }
+                "edit" => {
+                    ops.edited.insert(path.to_owned());
+                }
+                _ => {}
+            }
+        }
+    }
+    ops
+}
+
+pub fn format_file_ops_xml(ops: &FileOps) -> String {
+    let mut modified: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for path in &ops.edited {
+        modified.insert(path.as_str());
+    }
+    for path in &ops.written {
+        modified.insert(path.as_str());
+    }
+    let read_only: Vec<&str> = ops
+        .read
+        .iter()
+        .map(String::as_str)
+        .filter(|path| !modified.contains(path))
+        .collect();
+    let modified_list: Vec<&str> = modified.into_iter().collect();
+    let mut out = String::new();
+    if !read_only.is_empty() {
+        out.push_str(&format!(
+            "\n\n<read-files>\n{}\n</read-files>",
+            read_only.join("\n")
+        ));
+    }
+    if !modified_list.is_empty() {
+        out.push_str(&format!(
+            "\n\n<modified-files>\n{}\n</modified-files>",
+            modified_list.join("\n")
+        ));
+    }
+    out
+}
+
+pub fn build_compaction_prompt(transcript: &str, previous_summary: Option<&str>) -> String {
+    let mut prompt = format!("<conversation>\n{transcript}\n</conversation>\n\n");
+    if let Some(prev) = previous_summary {
+        prompt.push_str(&format!(
+            "<previous-summary>\n{prev}\n</previous-summary>\n\n{UPDATE_SUMMARIZATION_PROMPT}"
+        ));
+    } else {
+        prompt.push_str(SUMMARIZATION_PROMPT);
+    }
+    prompt
+}
+
+pub fn build_turn_prefix_prompt(transcript: &str) -> String {
+    format!("<conversation>\n{transcript}\n</conversation>\n\n{TURN_PREFIX_SUMMARIZATION_PROMPT}")
+}
+
+pub fn validate_compaction_response(response: &PiModelResponse, label: &str) -> Result<String> {
+    if let Some(stop) = response.stop_reason.as_deref() {
+        let lower = stop.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "max_tokens" | "maxtokens" | "incomplete" | "length"
+        ) {
+            return Err(NanocodeError::InvalidRequest(format!(
+                "{label} failed: generation hit the token cap and the summary is incomplete"
+            )));
+        }
+        if lower == "error" {
+            return Err(NanocodeError::InvalidRequest(format!("{label} failed")));
+        }
+    }
+    if !response.tool_calls().is_empty() {
+        return Err(NanocodeError::InvalidRequest(format!(
+            "{label} failed: model attempted a tool call during summarization"
+        )));
+    }
+    let text = response.text();
+    if text.trim().is_empty() {
+        return Err(NanocodeError::InvalidRequest(format!(
+            "{label} failed: empty summary response"
+        )));
+    }
+    Ok(text)
 }
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
 const OUTPUT_CONTINUATION_PROMPT: &str =
     "Output token limit hit. Resume directly — no apology, no recap of what you already wrote.";
 
+#[cfg(test)]
 const fn usage_input_tokens(usage: &PiUsage) -> u64 {
     usage
         .input_tokens
@@ -162,8 +454,21 @@ fn run_started_payload(model: &str, provider: ProviderKind, thinking: Thinking) 
         "disabled"
     } else {
         match provider {
-            ProviderKind::Anthropic => "adaptive",
+            ProviderKind::Anthropic => {
+                if anthropic::supports_adaptive_thinking(model) {
+                    "adaptive"
+                } else {
+                    "budget"
+                }
+            }
             ProviderKind::OpenAi => "standard",
+            ProviderKind::Google => {
+                if google::uses_google_thinking_level(model) {
+                    "level"
+                } else {
+                    "budget"
+                }
+            }
         }
     };
     json!({
@@ -187,9 +492,12 @@ pub struct DriverConfig {
     pub headless: bool,
     pub deadline: Option<nanocode_tool_host::deadline::Deadline>,
     pub append_system_prompt: Option<String>,
+    pub context_files: Vec<ContextFile>,
     pub anthropic: Option<AnthropicEndpoint>,
     pub anthropic_sender: Option<Arc<dyn Sender>>,
     pub openai: Option<OpenAiEndpoint>,
+    pub google: Option<GoogleEndpoint>,
+    pub google_sender: Option<Arc<dyn Sender>>,
     pub sender: Option<Arc<dyn Sender>>,
     pub runtime: ToolRuntime,
     pub handle: AgentHandle,
@@ -326,7 +634,10 @@ fn pi_spec(name: &str) -> Option<PiToolSpec> {
 fn collect_tool_specs(
     runtime: &ToolRuntime,
     session_id: &str,
-) -> Result<(Vec<PiToolSpec>, std::collections::HashMap<String, ToolRoute>)> {
+) -> Result<(
+    Vec<PiToolSpec>,
+    std::collections::HashMap<String, ToolRoute>,
+)> {
     let mut raw = Vec::new();
     let mut names = std::collections::HashSet::new();
     let defs = runtime
@@ -381,12 +692,13 @@ fn collect_tool_specs(
                     routes.insert(pi_name.to_owned(), route);
                     hidden_aliases.insert(hand_name);
                 }
-            } else if pi_name == "bash" && names.contains("exec_command") {
-                if let Some(spec) = pi_spec("bash") {
-                    specs.push(spec);
-                    routes.insert("bash".to_owned(), ToolRoute::CodexExecCommand);
-                    hidden_aliases.insert("exec_command");
-                }
+            } else if pi_name == "bash"
+                && names.contains("exec_command")
+                && let Some(spec) = pi_spec("bash")
+            {
+                specs.push(spec);
+                routes.insert("bash".to_owned(), ToolRoute::CodexExecCommand);
+                hidden_aliases.insert("exec_command");
             }
         }
         if routes.contains_key("bash") {
@@ -537,7 +849,7 @@ async fn execute_routed_tool(
                     "old_string": old_text,
                     "new_string": new_text,
                 });
-                let (content, is_err) = run_one_tool(runtime, "Edit", &mapped, ctx.clone()).await?;
+                let (content, is_err) = run_one_tool(runtime, "Edit", &mapped, ctx).await?;
                 combined.extend(content);
                 if is_err {
                     return Ok((combined, true));
@@ -611,11 +923,12 @@ impl Inner {
             selected_tools,
             extra_tools,
             append_system_prompt: self.config.append_system_prompt.clone(),
-            context_files: Vec::new(),
+            context_files: self.config.context_files.clone(),
             custom_prompt: None,
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn call_model(
         &self,
         system_prompt: &str,
@@ -623,6 +936,7 @@ impl Inner {
         specs: &[PiToolSpec],
         thinking: Thinking,
         session_id_override: Option<&str>,
+        cache_enabled: bool,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
         let model = self.model_name();
@@ -647,28 +961,46 @@ impl Inner {
                         "Pi backend requires an Anthropic endpoint for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
                     )
                 })?;
-                let now_ms = nanocode_platform::unix_millis();
-                let prev_ms = self.last_request_unix_ms.load(Ordering::Acquire);
-                if prev_ms > 0 && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS {
-                    self.cache_one_hour.store(true, Ordering::Release);
+                if cache_enabled {
+                    let now_ms = nanocode_platform::unix_millis();
+                    let prev_ms = self.last_request_unix_ms.load(Ordering::Acquire);
+                    if prev_ms > 0 && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS {
+                        self.cache_one_hour.store(true, Ordering::Release);
+                    }
                 }
-                let request = anthropic::build_request_with_options(
-                    model,
-                    system_prompt,
-                    messages,
-                    specs,
-                    thinking,
-                    max_tokens,
-                    endpoint.subscription,
-                    anthropic::AnthropicRequestOptions {
-                        headless: self.config.headless,
-                        cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
-                    },
-                );
+                let opts = anthropic::AnthropicRequestOptions {
+                    headless: self.config.headless,
+                    cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                };
+                let request = if cache_enabled {
+                    anthropic::build_request_with_options(
+                        model,
+                        system_prompt,
+                        messages,
+                        specs,
+                        thinking,
+                        max_tokens,
+                        endpoint.subscription,
+                        opts,
+                    )
+                } else {
+                    anthropic::build_request_uncached(
+                        model,
+                        system_prompt,
+                        messages,
+                        specs,
+                        thinking,
+                        max_tokens,
+                        endpoint.subscription,
+                        opts,
+                    )
+                };
                 let res =
                     anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await;
-                self.last_request_unix_ms
-                    .store(nanocode_platform::unix_millis(), Ordering::Release);
+                if cache_enabled {
+                    self.last_request_unix_ms
+                        .store(nanocode_platform::unix_millis(), Ordering::Release);
+                }
                 res
             }
             ProviderKind::OpenAi => {
@@ -682,7 +1014,11 @@ impl Inner {
                         "Pi backend requires an OpenAI endpoint for GPT models (set OPENAI_API_KEY or configure providers.codex)".into(),
                     )
                 })?;
-                let wire_session_id = session_id_override.unwrap_or(&self.config.session_id);
+                let wire_session_id = if cache_enabled {
+                    session_id_override.unwrap_or(&self.config.session_id)
+                } else {
+                    ""
+                };
                 let body = openai::build_request_body(
                     endpoint,
                     openai::OpenAiRequestOptions {
@@ -697,6 +1033,34 @@ impl Inner {
                 );
                 openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events).await
             }
+            ProviderKind::Google => {
+                let sender = self
+                    .config
+                    .google_sender
+                    .as_ref()
+                    .or(self.config.sender.as_ref())
+                    .ok_or_else(|| {
+                        NanocodeError::InvalidRequest(
+                            "Pi backend requires an HTTP sender for Google models".into(),
+                        )
+                    })?;
+                let endpoint = self.config.google.as_ref().ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "Pi backend requires a Google endpoint for Gemini models (set GEMINI_API_KEY or configure google)".into(),
+                    )
+                })?;
+                let body = google::build_request_body(
+                    google::GoogleRequestOptions {
+                        model,
+                        thinking,
+                        max_output_tokens: max_tokens,
+                    },
+                    system_prompt,
+                    messages,
+                    specs,
+                );
+                google::run_stream(sender.as_ref(), endpoint, model, &body, events).await
+            }
         }
     }
 
@@ -705,84 +1069,77 @@ impl Inner {
         messages: &mut Vec<PiMessage>,
         events: &AgentEventPublisher,
     ) -> Result<()> {
-        let Some(split_idx) = find_compaction_split_index(messages, DEFAULT_KEEP_RECENT_TOKENS)
-        else {
+        let Some(plan) = plan_compaction_split(messages, DEFAULT_KEEP_RECENT_TOKENS) else {
             return Ok(());
         };
+        let split_idx = plan.split_idx;
+        let history_end = plan.turn_start_idx.unwrap_or(split_idx);
+        let history_msgs = &messages[plan.history_start..history_end];
+        let turn_prefix_msgs = plan
+            .turn_start_idx
+            .map(|start| &messages[start..split_idx])
+            .unwrap_or(&[]);
 
-        let to_summarize = &messages[..split_idx];
-        let mut transcript = String::new();
-        for msg in to_summarize {
-            match msg {
-                PiMessage::User { content } => {
-                    for block in content {
-                        if let PiContent::Text { text } = block {
-                            let snippet = truncate_compaction_snippet(text, MAX_COMPACTION_TOOL_RESULT_BYTES);
-                            transcript.push_str(&format!("[User]: {snippet}\n\n"));
-                        }
-                    }
-                }
-                PiMessage::Assistant { content, .. } => {
-                    for block in content {
-                        match block {
-                            PiContent::Text { text } => {
-                                let snippet = truncate_compaction_snippet(text, MAX_COMPACTION_TOOL_RESULT_BYTES);
-                                transcript.push_str(&format!("[Assistant]: {snippet}\n\n"));
-                            }
-                            PiContent::ToolCall {
-                                name, arguments, ..
-                            } => {
-                                let args_str = truncate_compaction_snippet(
-                                    &arguments.to_string(),
-                                    MAX_COMPACTION_TOOL_RESULT_BYTES / 2,
-                                );
-                                transcript.push_str(&format!(
-                                    "[Assistant tool call: {name}({args_str})]\n\n"
-                                ));
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                PiMessage::ToolResult {
-                    tool_name,
-                    content,
-                    is_error,
-                    ..
-                } => {
-                    let text = content
-                        .iter()
-                        .filter_map(|c| match c {
-                            PiContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    let snippet = truncate_compaction_snippet(&text, MAX_COMPACTION_TOOL_RESULT_BYTES);
-                    let tag = if *is_error { "error" } else { "result" };
-                    transcript.push_str(&format!("[Tool {tag} ({tool_name})]: {snippet}\n\n"));
-                }
-            }
-        }
-        let transcript = truncate_compaction_snippet(&transcript, MAX_COMPACTION_TRANSCRIPT_BYTES);
+        let summary_body = if let Some(turn_start) = plan.turn_start_idx {
+            let history_text = if history_msgs.is_empty() {
+                plan.previous_summary
+                    .clone()
+                    .unwrap_or_else(|| "No prior history.".to_owned())
+            } else {
+                let transcript = serialize_messages_for_summary(history_msgs);
+                let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
+                let resp = self
+                    .call_model(
+                        SUMMARIZATION_SYSTEM_PROMPT,
+                        &[PiMessage::user_text(prompt)],
+                        &[],
+                        Thinking::Low,
+                        None,
+                        false,
+                        events,
+                    )
+                    .await?;
+                validate_compaction_response(&resp, "Summarization")?
+            };
+            let prefix_transcript =
+                serialize_messages_for_summary(&messages[turn_start..split_idx]);
+            let prefix_prompt = build_turn_prefix_prompt(&prefix_transcript);
+            let prefix_resp = self
+                .call_model(
+                    SUMMARIZATION_SYSTEM_PROMPT,
+                    &[PiMessage::user_text(prefix_prompt)],
+                    &[],
+                    Thinking::Low,
+                    None,
+                    false,
+                    events,
+                )
+                .await?;
+            let prefix_text =
+                validate_compaction_response(&prefix_resp, "Turn prefix summarization")?;
+            format!("{history_text}\n\n---\n\n**Turn Context (split turn):**\n\n{prefix_text}")
+        } else {
+            let transcript = serialize_messages_for_summary(history_msgs);
+            let prompt = build_compaction_prompt(&transcript, plan.previous_summary.as_deref());
+            let resp = self
+                .call_model(
+                    SUMMARIZATION_SYSTEM_PROMPT,
+                    &[PiMessage::user_text(prompt)],
+                    &[],
+                    Thinking::Low,
+                    None,
+                    false,
+                    events,
+                )
+                .await?;
+            validate_compaction_response(&resp, "Summarization")?
+        };
 
-        let prompt =
-            format!("<conversation>\n{transcript}\n</conversation>\n\n{SUMMARIZATION_PROMPT}");
-        let compact_session = format!("{}:compact", self.config.session_id);
-        let summary_resp = self
-            .call_model(
-                SUMMARIZATION_SYSTEM_PROMPT,
-                &[PiMessage::user_text(prompt)],
-                &[],
-                Thinking::Low,
-                Some(&compact_session),
-                events,
-            )
-            .await?;
-        let summary_text = summary_resp.text();
-        if summary_text.trim().is_empty() {
-            return Ok(());
-        }
+        let mut summarized_msgs = Vec::with_capacity(history_msgs.len() + turn_prefix_msgs.len());
+        summarized_msgs.extend_from_slice(history_msgs);
+        summarized_msgs.extend_from_slice(turn_prefix_msgs);
+        let file_ops = extract_file_ops(&summarized_msgs, plan.previous_summary.as_deref());
+        let summary_text = format!("{summary_body}{}", format_file_ops_xml(&file_ops));
 
         let mut compacted = Vec::with_capacity(messages.len() - split_idx + 1);
         compacted.push(PiMessage::user_text(format!(
@@ -939,7 +1296,6 @@ impl Inner {
         let mut outcome: Result<TurnResult> = Err(NanocodeError::InvalidRequest(format!(
             "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
         )));
-        let mut empty_nudged = false;
         let mut output_continuations: u32 = 0;
         let mut overflow_recoveries: u32 = 0;
         let mut last_tool_error: Option<String> = None;
@@ -979,130 +1335,133 @@ impl Inner {
                 outcome = Err(error);
                 preflight_failed = true;
             } else {
-            let mut cancelled_at: Option<usize> = None;
-            for (idx, call) in resumed_pending_calls.iter().enumerate() {
-                if cancel.is_fired() || self.life() != OPEN {
-                    outcome = Err(NanocodeError::TurnCancelled);
-                    cancelled_at = Some(idx);
-                    break;
-                }
-                emit_event(
-                    &events,
-                    AgentEventKind::ToolCall,
-                    json!({
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "arguments": call.arguments,
-                    }),
-                );
-                let tool_started = nanocode_platform::now();
-                let (result_content, is_error) = if let Some(unparsed) = call
-                    .arguments
-                    .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
-                {
-                    let err_msg = unparsed
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("invalid JSON arguments");
-                    (
-                        vec![PiContent::Text {
-                            text: format!(
-                                "Malformed JSON arguments for tool '{}': {err_msg}. Retry with valid JSON object arguments.",
-                                call.name
-                            ),
-                        }],
-                        true,
-                    )
-                } else {
-                    let ctx = ToolContext::new(
-                        self.model_name(),
-                        &self.config.session_id,
-                        &call.id,
-                        &[],
-                        0,
-                    )
-                    .with_turn_id(Some(&turn_id))
-                    .with_root_session_id(Some(&self.config.lineage.root_session_id));
-                    let route = tool_routes
-                        .get(&call.name)
-                        .copied()
-                        .unwrap_or(ToolRoute::Direct);
-                    let tool_fut = execute_routed_tool(
-                        &self.config.runtime,
-                        route,
-                        &call.name,
-                        &call.arguments,
-                        ctx,
-                    );
-                    let cancel_tool = cancel.wait();
-                    match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
-                        Either::Left((Ok(result), _)) => result,
-                        Either::Left((Err(error), _)) => {
-                            (vec![PiContent::Text { text: error }], true)
-                        }
-                        Either::Right(((), _)) => {
-                            outcome = Err(NanocodeError::TurnCancelled);
-                            cancelled_at = Some(idx);
-                            break;
-                        }
+                let mut cancelled_at: Option<usize> = None;
+                for (idx, call) in resumed_pending_calls.iter().enumerate() {
+                    if cancel.is_fired() || self.life() != OPEN {
+                        outcome = Err(NanocodeError::TurnCancelled);
+                        cancelled_at = Some(idx);
+                        break;
                     }
-                };
-                let tool_duration_ns =
-                    u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
-                        .unwrap_or(u64::MAX);
-                emit_event(
-                    &events,
-                    AgentEventKind::ToolResult,
-                    json!({
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "status": if is_error { "failed" } else { "completed" },
-                        "duration_ns": tool_duration_ns,
-                    }),
-                );
-                if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
-                    "tool_name": call.name,
-                    "content": result_content,
-                    "is_error": is_error,
-                    "success": !is_error,
-                })) {
-                    let _ = self
-                        .commit_pi_fact(Fact::EffectResult(EffectResult {
-                            call_id: call.id.clone(),
-                            output: output_raw,
-                            duration_ns: Some(tool_duration_ns),
-                            status: Some(if is_error { "failed" } else { "completed" }.to_owned()),
-                            tool: Some(call.name.clone()),
-                            structured_result: None,
-                        }))
-                        .await;
-                }
-                messages.push(PiMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    content: result_content,
-                    is_error,
-                });
-                self.messages.set(messages.clone());
-            }
-            if let Some(from_idx) = cancelled_at {
-                for call in &resumed_pending_calls[from_idx..] {
+                    emit_event(
+                        &events,
+                        AgentEventKind::ToolCall,
+                        json!({
+                            "call_id": call.id,
+                            "tool": call.name,
+                            "arguments": call.arguments,
+                        }),
+                    );
+                    let tool_started = nanocode_platform::now();
+                    let (result_content, is_error) = if let Some(unparsed) = call
+                        .arguments
+                        .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
+                    {
+                        let err_msg = unparsed
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("invalid JSON arguments");
+                        (
+                            vec![PiContent::Text {
+                                text: format!(
+                                    "Malformed JSON arguments for tool '{}': {err_msg}. Retry with valid JSON object arguments.",
+                                    call.name
+                                ),
+                            }],
+                            true,
+                        )
+                    } else {
+                        let ctx = ToolContext::new(
+                            self.model_name(),
+                            &self.config.session_id,
+                            &call.id,
+                            &[],
+                            0,
+                        )
+                        .with_turn_id(Some(&turn_id))
+                        .with_root_session_id(Some(&self.config.lineage.root_session_id));
+                        let route = tool_routes
+                            .get(&call.name)
+                            .copied()
+                            .unwrap_or(ToolRoute::Direct);
+                        let tool_fut = execute_routed_tool(
+                            &self.config.runtime,
+                            route,
+                            &call.name,
+                            &call.arguments,
+                            ctx,
+                        );
+                        let cancel_tool = cancel.wait();
+                        match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
+                            Either::Left((Ok(result), _)) => result,
+                            Either::Left((Err(error), _)) => {
+                                (vec![PiContent::Text { text: error }], true)
+                            }
+                            Either::Right(((), _)) => {
+                                outcome = Err(NanocodeError::TurnCancelled);
+                                cancelled_at = Some(idx);
+                                break;
+                            }
+                        }
+                    };
+                    let tool_duration_ns =
+                        u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
+                            .unwrap_or(u64::MAX);
+                    emit_event(
+                        &events,
+                        AgentEventKind::ToolResult,
+                        json!({
+                            "call_id": call.id,
+                            "tool": call.name,
+                            "status": if is_error { "failed" } else { "completed" },
+                            "duration_ns": tool_duration_ns,
+                        }),
+                    );
+                    if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+                        "tool_name": call.name,
+                        "content": result_content,
+                        "is_error": is_error,
+                        "success": !is_error,
+                    })) {
+                        let _ = self
+                            .commit_pi_fact(Fact::EffectResult(EffectResult {
+                                call_id: call.id.clone(),
+                                output: output_raw,
+                                duration_ns: Some(tool_duration_ns),
+                                status: Some(
+                                    if is_error { "failed" } else { "completed" }.to_owned(),
+                                ),
+                                tool: Some(call.name.clone()),
+                                structured_result: None,
+                            }))
+                            .await;
+                    }
                     messages.push(PiMessage::ToolResult {
                         tool_call_id: call.id.clone(),
                         tool_name: call.name.clone(),
-                        content: vec![PiContent::Text {
-                            text: "Tool call cancelled before completion.".to_owned(),
-                        }],
-                        is_error: true,
+                        content: result_content,
+                        is_error,
                     });
+                    self.messages.set(messages.clone());
                 }
-                self.messages.set(messages.clone());
-            }
+                if let Some(from_idx) = cancelled_at {
+                    for call in &resumed_pending_calls[from_idx..] {
+                        messages.push(PiMessage::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: vec![PiContent::Text {
+                                text: "Tool call cancelled before completion.".to_owned(),
+                            }],
+                            is_error: true,
+                        });
+                    }
+                    self.messages.set(messages.clone());
+                }
             }
         }
 
-        let skip_rounds =
-            preflight_failed || outcome.is_ok() || matches!(outcome, Err(NanocodeError::TurnCancelled));
+        let skip_rounds = preflight_failed
+            || outcome.is_ok()
+            || matches!(outcome, Err(NanocodeError::TurnCancelled));
         for _round in 0..if skip_rounds { 0 } else { MAX_ROUNDS_PER_TURN } {
             if cancel.is_fired() || self.life() != OPEN {
                 outcome = Err(NanocodeError::TurnCancelled);
@@ -1183,8 +1542,15 @@ impl Inner {
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
             let model_result = {
-                let model_fut =
-                    self.call_model(&system_prompt, &messages, &specs, thinking, None, &events);
+                let model_fut = self.call_model(
+                    &system_prompt,
+                    &messages,
+                    &specs,
+                    thinking,
+                    None,
+                    true,
+                    &events,
+                );
                 let cancel_fut = cancel.wait();
                 match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
                     Either::Left((res, _)) => res,
@@ -1229,15 +1595,6 @@ impl Inner {
             }
 
             total_usage.accumulate(&response.usage);
-            let reported_input = usage_input_tokens(&response.usage);
-            if reported_input > 0 {
-                last_input_tokens = reported_input;
-                last_est_tokens = est_now;
-                self.last_input_tokens
-                    .store(last_input_tokens, Ordering::Release);
-                self.last_est_tokens
-                    .store(last_est_tokens, Ordering::Release);
-            }
 
             let stop_lower = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
             let tool_calls = response.tool_calls();
@@ -1286,6 +1643,16 @@ impl Inner {
                 let _ = self.persist_checkpoint().await;
             }
 
+            let reported_context = response.usage.context_tokens();
+            if reported_context > 0 {
+                last_input_tokens = reported_context;
+                last_est_tokens = estimate_messages_tokens(&messages);
+                self.last_input_tokens
+                    .store(last_input_tokens, Ordering::Release);
+                self.last_est_tokens
+                    .store(last_est_tokens, Ordering::Release);
+            }
+
             if tool_calls.is_empty() {
                 if matches!(stop_lower.as_deref(), Some("pauseturn" | "pause_turn")) {
                     continue;
@@ -1316,29 +1683,6 @@ impl Inner {
                     )));
                     break;
                 }
-                if text.trim().is_empty() {
-                    if !empty_nudged {
-                        empty_nudged = true;
-                        empty_recovered = true;
-                        let nudge = vec![PiContent::Text {
-                            text: "Your previous response contained no visible output or tool calls. Please provide your answer or call a tool.".to_owned(),
-                        }];
-                        messages.push(PiMessage::User {
-                            content: nudge.clone(),
-                        });
-                        self.messages.set(messages.clone());
-                        let _ = self
-                            .commit_pi_fact(Fact::Decision(Decision::Backend(
-                                PiDecision::UserMessage { content: nudge },
-                            )))
-                            .await;
-                        continue;
-                    }
-                    outcome = Err(NanocodeError::InvalidRequest(
-                        "Pi model returned an empty response with no tool calls".into(),
-                    ));
-                    break;
-                }
                 if let Some(recovery_prompt) =
                     turn_recovery_prompt(&text, &mut empty_recovered, &mut incomplete_nudged)
                 {
@@ -1355,6 +1699,12 @@ impl Inner {
                         )))
                         .await;
                     continue;
+                }
+                if text.trim().is_empty() {
+                    outcome = Err(NanocodeError::InvalidRequest(
+                        "Pi model returned an empty response with no tool calls".into(),
+                    ));
+                    break;
                 }
                 final_message = text;
                 let turn_usage = total_usage.to_turn_usage(None);
@@ -1985,7 +2335,8 @@ mod tests {
         fn tool_definitions(
             &self,
             session_id: &str,
-        ) -> std::result::Result<Vec<ToolDefinition>, nanocode_tool_host::embedded::CodeModeHostError> {
+        ) -> std::result::Result<Vec<ToolDefinition>, nanocode_tool_host::embedded::CodeModeHostError>
+        {
             if session_id != self.pinned_session {
                 return Ok(Vec::new());
             }
@@ -2000,9 +2351,17 @@ mod tests {
             &'a self,
             _source: &'a str,
             _context: ToolContext<'a>,
-        ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<nanocode_tool_host::embedded::CodeModeExecution, nanocode_tool_host::embedded::CodeModeHostError>> {
+        ) -> nanocode_tool_host::embedded::HostFuture<
+            'a,
+            std::result::Result<
+                nanocode_tool_host::embedded::CodeModeExecution,
+                nanocode_tool_host::embedded::CodeModeHostError,
+            >,
+        > {
             Box::pin(async {
-                Err(nanocode_tool_host::embedded::CodeModeHostError::new("unused"))
+                Err(nanocode_tool_host::embedded::CodeModeHostError::new(
+                    "unused",
+                ))
             })
         }
     }
@@ -2018,19 +2377,24 @@ mod tests {
                     .to_owned(),
             )),
         });
-        let selected = Tools::builder()
-            .code_mode_host(Arc::clone(&host) as Arc<dyn nanocode_tool_host::embedded::CodeModeHost>)
-            .exposure(ToolExposure::DirectOnly)
-            .build()
-            .expect("build tools");
-        let runtime = ToolRuntime::new_with_tools(std::path::PathBuf::from("/"), Vec::new(), &selected);
+        let selected =
+            Tools::builder()
+                .code_mode_host(
+                    Arc::clone(&host) as Arc<dyn nanocode_tool_host::embedded::CodeModeHost>
+                )
+                .exposure(ToolExposure::DirectOnly)
+                .build()
+                .expect("build tools");
+        let runtime =
+            ToolRuntime::new_with_tools(std::path::PathBuf::from("/"), Vec::new(), &selected);
 
         // 1. Disconnected pinned hand must fail immediately instead of returning empty specs.
         let err = collect_tool_specs(&runtime, "sess-pi")
             .err()
             .expect("disconnected hand must fail");
         assert!(
-            err.to_string().contains("hand `sandbox` selected for this session is not connected"),
+            err.to_string()
+                .contains("hand `sandbox` selected for this session is not connected"),
             "unexpected error: {err}"
         );
 
@@ -2085,7 +2449,9 @@ mod tests {
             messages.push(PiMessage::ToolResult {
                 tool_call_id: format!("call_{i}"),
                 tool_name: "bash".to_owned(),
-                content: vec![PiContent::Text { text: "x".repeat(16_000) }],
+                content: vec![PiContent::Text {
+                    text: "x".repeat(16_000),
+                }],
                 is_error: false,
             });
         }
@@ -2094,7 +2460,10 @@ mod tests {
             .expect("single-turn history must find a valid split point");
         assert!(split > 0 && split < messages.len());
         assert!(
-            matches!(messages[split], PiMessage::Assistant { .. } | PiMessage::User { .. }),
+            matches!(
+                messages[split],
+                PiMessage::Assistant { .. } | PiMessage::User { .. }
+            ),
             "split must never orphan a ToolResult"
         );
         // Oversized trailing tool result must still compact earlier rounds.
@@ -2106,30 +2475,44 @@ mod tests {
 
     #[test]
     fn context_window_exceeded_detector_and_reasoning_preservation_work() {
-        assert!(is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
-            "OpenAI HTTP 400: context_length_exceeded".to_owned()
-        )));
-        assert!(is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
-            "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_owned()
-        )));
-        assert!(!is_context_window_exceeded_error(&NanocodeError::InvalidRequest(
-            "invalid tool schema".to_owned()
-        )));
+        assert!(is_context_window_exceeded_error(
+            &NanocodeError::InvalidRequest("OpenAI HTTP 400: context_length_exceeded".to_owned())
+        ));
+        assert!(is_context_window_exceeded_error(
+            &NanocodeError::InvalidRequest(
+                "Anthropic HTTP 400: prompt is too long: 210000 tokens > 200000 maximum".to_owned()
+            )
+        ));
+        assert!(!is_context_window_exceeded_error(
+            &NanocodeError::InvalidRequest("invalid tool schema".to_owned())
+        ));
         let openai_reasoning = vec![PiContent::ReasoningItem {
             item: serde_json::json!({ "type": "reasoning", "encrypted_content": "enc_abc" }),
         }];
-        assert!(has_preservable_reasoning(&openai_reasoning, ProviderKind::OpenAi));
-        assert!(!has_preservable_reasoning(&openai_reasoning, ProviderKind::Anthropic));
+        assert!(has_preservable_reasoning(
+            &openai_reasoning,
+            ProviderKind::OpenAi
+        ));
+        assert!(!has_preservable_reasoning(
+            &openai_reasoning,
+            ProviderKind::Anthropic
+        ));
         let anth_unsigned = vec![PiContent::Thinking {
             thinking: "thought".to_owned(),
             signature: None,
         }];
-        assert!(!has_preservable_reasoning(&anth_unsigned, ProviderKind::Anthropic));
+        assert!(!has_preservable_reasoning(
+            &anth_unsigned,
+            ProviderKind::Anthropic
+        ));
         let anth_signed = vec![PiContent::Thinking {
             thinking: "thought".to_owned(),
             signature: Some("sig_1".to_owned()),
         }];
-        assert!(has_preservable_reasoning(&anth_signed, ProviderKind::Anthropic));
+        assert!(has_preservable_reasoning(
+            &anth_signed,
+            ProviderKind::Anthropic
+        ));
     }
 
     #[test]

@@ -120,15 +120,80 @@ fn normalize_tool_call_id(id: &str) -> String {
     }
 }
 
-const fn map_effort(thinking: Thinking) -> Option<&'static str> {
+pub fn supports_adaptive_thinking(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("opus-4-6")
+        || lower.contains("opus-4.6")
+        || lower.contains("sonnet-4-6")
+        || lower.contains("sonnet-4.6")
+        || lower.contains("opus-4-7")
+        || lower.contains("opus-4.7")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("fable-5")
+        || lower.contains("mythos-5")
+        || lower.contains("haiku-5")
+}
+
+pub fn supports_xhigh_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("opus-4-7")
+        || lower.contains("opus-4.7")
+        || lower.contains("opus-5")
+        || lower.contains("sonnet-5")
+        || lower.contains("fable-5")
+        || lower.contains("mythos-5")
+        || lower.contains("haiku-5")
+}
+
+fn supports_reasoning(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    if supports_adaptive_thinking(&lower) {
+        return true;
+    }
+    if lower.contains("haiku-4-5")
+        || lower.contains("haiku-4.5")
+        || lower.contains("claude-3-5")
+        || lower.contains("claude-3.5")
+        || lower.contains("claude-3-haiku")
+        || lower.contains("claude-3-opus")
+        || lower.contains("claude-3-sonnet")
+    {
+        return false;
+    }
+    lower.contains("claude-3-7")
+        || lower.contains("claude-3.7")
+        || lower.contains("sonnet-4")
+        || lower.contains("opus-4")
+}
+
+fn map_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     match thinking {
         Thinking::None => None,
         Thinking::Low => Some("low"),
         Thinking::Medium => Some("medium"),
         Thinking::High => Some("high"),
-        Thinking::Xhigh => Some("xhigh"),
+        Thinking::Xhigh => {
+            if supports_xhigh_effort(model) {
+                Some("xhigh")
+            } else {
+                Some("high")
+            }
+        }
         Thinking::Max | Thinking::Ultra => Some("max"),
     }
+}
+
+fn budget_tokens_for_thinking(thinking: Thinking, max_tokens: u32) -> Option<u32> {
+    let raw = match thinking {
+        Thinking::None => return None,
+        Thinking::Low => 4_096,
+        Thinking::Medium => 10_240,
+        Thinking::High => 16_384,
+        Thinking::Xhigh | Thinking::Max | Thinking::Ultra => 32_768,
+    };
+    let cap = max_tokens.saturating_sub(1_024).max(1_024);
+    Some(raw.min(cap))
 }
 
 #[must_use]
@@ -165,6 +230,56 @@ pub fn build_request_with_options(
     is_subscription: bool,
     options: AnthropicRequestOptions,
 ) -> Value {
+    build_request_inner(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        thinking,
+        max_tokens,
+        is_subscription,
+        options,
+        true,
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_request_uncached(
+    model: &str,
+    system_prompt: &str,
+    messages: &[PiMessage],
+    tools: &[PiToolSpec],
+    thinking: Thinking,
+    max_tokens: u32,
+    is_subscription: bool,
+    options: AnthropicRequestOptions,
+) -> Value {
+    build_request_inner(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        thinking,
+        max_tokens,
+        is_subscription,
+        options,
+        false,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_request_inner(
+    model: &str,
+    system_prompt: &str,
+    messages: &[PiMessage],
+    tools: &[PiToolSpec],
+    thinking: Thinking,
+    max_tokens: u32,
+    is_subscription: bool,
+    options: AnthropicRequestOptions,
+    cache_enabled: bool,
+) -> Value {
     let cache_control = cache_control_value(options.cache_one_hour);
     let mut system_blocks: Vec<Value> = Vec::new();
     if is_subscription {
@@ -179,7 +294,7 @@ pub fn build_request_with_options(
             "text": system_prompt,
         }));
     }
-    if let Some(Value::Object(last)) = system_blocks.last_mut() {
+    if cache_enabled && let Some(Value::Object(last)) = system_blocks.last_mut() {
         last.insert("cache_control".to_owned(), cache_control.clone());
     }
 
@@ -202,7 +317,7 @@ pub fn build_request_with_options(
             Value::String(tool.description.clone()),
         );
         entry.insert("input_schema".to_owned(), input_schema);
-        if index + 1 == tools.len() {
+        if cache_enabled && index + 1 == tools.len() {
             entry.insert("cache_control".to_owned(), cache_control.clone());
         }
         api_tools.push(Value::Object(entry));
@@ -271,10 +386,11 @@ pub fn build_request_with_options(
         }
     }
 
-    if let Some((_, blocks)) = wire_messages
-        .iter_mut()
-        .rev()
-        .find(|(role, _)| *role == "user")
+    if cache_enabled
+        && let Some((_, blocks)) = wire_messages
+            .iter_mut()
+            .rev()
+            .find(|(role, _)| *role == "user")
         && let Some(last_block) = blocks.last_mut()
         && let Some(obj) = last_block.as_object_mut()
     {
@@ -305,29 +421,43 @@ pub fn build_request_with_options(
     if !api_tools.is_empty() {
         body.insert("tools".to_owned(), Value::Array(api_tools));
     }
-    match map_effort(thinking) {
-        Some(effort) => {
-            let display = if options.headless {
-                "omitted"
-            } else {
-                "summarized"
-            };
+    if supports_adaptive_thinking(model) {
+        match map_effort(model, thinking) {
+            Some(effort) => {
+                let display = if options.headless {
+                    "omitted"
+                } else {
+                    "summarized"
+                };
+                body.insert(
+                    "thinking".to_owned(),
+                    json!({ "type": "adaptive", "display": display }),
+                );
+                body.insert("output_config".to_owned(), json!({ "effort": effort }));
+                body.insert(
+                    "context_management".to_owned(),
+                    json!({
+                        "edits": [{
+                            "type": "clear_thinking_20251015",
+                            "keep": "all",
+                        }],
+                    }),
+                );
+            }
+            None => {
+                body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+            }
+        }
+    } else if supports_reasoning(model) {
+        if let Some(budget_tokens) = budget_tokens_for_thinking(thinking, max_tokens) {
             body.insert(
                 "thinking".to_owned(),
-                json!({ "type": "adaptive", "display": display }),
-            );
-            body.insert("output_config".to_owned(), json!({ "effort": effort }));
-            body.insert(
-                "context_management".to_owned(),
                 json!({
-                    "edits": [{
-                        "type": "clear_thinking_20251015",
-                        "keep": "all",
-                    }],
+                    "type": "enabled",
+                    "budget_tokens": budget_tokens,
                 }),
             );
-        }
-        None => {
+        } else {
             body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
         }
     }

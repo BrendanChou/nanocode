@@ -134,7 +134,7 @@ impl CheckpointFormat for PiCheckpointFormat {
             .get("thinking")
             .and_then(Value::as_str)
             .and_then(parse_thinking)
-            .unwrap_or(Thinking::High);
+            .unwrap_or_else(|| crate::types::default_thinking_for_model(&model.model));
         Ok(SessionCheckpoint::native(
             record.session_id.clone(),
             model,
@@ -147,12 +147,16 @@ impl CheckpointFormat for PiCheckpointFormat {
         ))
     }
 
-    fn thinking(&self, _record: &SessionRecord, checkpoint: &Value) -> DurableResult<Thinking> {
+    fn thinking(&self, record: &SessionRecord, checkpoint: &Value) -> DurableResult<Thinking> {
+        let model_name = checkpoint
+            .get("model")
+            .and_then(Value::as_str)
+            .unwrap_or(record.model.model.as_str());
         Ok(checkpoint
             .get("thinking")
             .and_then(Value::as_str)
             .and_then(parse_thinking)
-            .unwrap_or(Thinking::High))
+            .unwrap_or_else(|| crate::types::default_thinking_for_model(model_name)))
     }
 
     fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {

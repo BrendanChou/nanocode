@@ -45,6 +45,9 @@ pub enum PiParityMutation {
     EditFuzzyDrift,
     AnthropicWireDrift,
     OpenAiWireDrift,
+    GoogleWireDrift,
+    CompactionDrift,
+    FoldReasoningDrift,
 }
 
 impl PiParityMutation {
@@ -55,6 +58,9 @@ impl PiParityMutation {
         Self::EditFuzzyDrift,
         Self::AnthropicWireDrift,
         Self::OpenAiWireDrift,
+        Self::GoogleWireDrift,
+        Self::CompactionDrift,
+        Self::FoldReasoningDrift,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -66,6 +72,9 @@ impl PiParityMutation {
             Self::EditFuzzyDrift => "edit_fuzzy_drift",
             Self::AnthropicWireDrift => "anthropic_wire_drift",
             Self::OpenAiWireDrift => "openai_wire_drift",
+            Self::GoogleWireDrift => "google_wire_drift",
+            Self::CompactionDrift => "compaction_drift",
+            Self::FoldReasoningDrift => "fold_reasoning_drift",
         }
     }
 
@@ -295,8 +304,44 @@ fn run_checks_inner(
             "Pi 1.8.0 system prompt drift:\nexpected:\n{EXPECTED_PI_1_8_0_PROMPT}\ngot:\n{prompt}"
         ));
     }
-    stats.prompt_checks += 1;
+    let ctx_prompt = build_system_prompt(&SystemPromptOptions {
+        cwd: "/workspace".to_owned(),
+        selected_tools: vec!["bash".to_owned(), "grep".to_owned()],
+        extra_tools: Vec::new(),
+        append_system_prompt: None,
+        context_files: vec![nanocode_backend_pi::ContextFile {
+            path: "AGENTS.md".to_owned(),
+            content: "Always run checks.".to_owned(),
+        }],
+        custom_prompt: None,
+    });
+    if !ctx_prompt.contains(
+        "<project_instructions path=\"AGENTS.md\">\nAlways run checks.\n</project_instructions>",
+    ) || ctx_prompt.contains("## AGENTS.md")
+        || ctx_prompt.contains("Prefer grep/find/ls tools over bash")
+    {
+        return Err(format!(
+            "Pi 1.8.0 project_instructions/rules drift: {ctx_prompt}"
+        ));
+    }
+    let empty_tools_prompt = build_system_prompt(&SystemPromptOptions {
+        cwd: "/workspace".to_owned(),
+        selected_tools: vec!["unknown_tool".to_owned()],
+        extra_tools: Vec::new(),
+        append_system_prompt: None,
+        context_files: Vec::new(),
+        custom_prompt: None,
+    });
+    if !empty_tools_prompt
+        .contains("<tools>\n(none)\n\nAdditional tools may be available.\n</tools>")
+    {
+        return Err(format!(
+            "Pi 1.8.0 empty tools note drift: {empty_tools_prompt}"
+        ));
+    }
+    stats.prompt_checks += 3;
     digest = fnv(digest, prompt.as_bytes());
+    digest = fnv(digest, ctx_prompt.as_bytes());
 
     let specs = builtin_tool_specs();
     let expected_names = ["read", "bash", "edit", "write"];
@@ -630,9 +675,87 @@ fn run_checks_inner(
             "Pi OpenAI Thinking::Max clamped instead of 'max': {openai_max_body}"
         ));
     }
-    stats.wire_checks += 5;
+    if nanocode_backend_pi::default_max_output_tokens("gpt-6.2-astra") != 128_000
+        || nanocode_backend_pi::default_max_output_tokens("gpt-6.2-sol") != 128_000
+    {
+        return Err("Pi GPT-6.2 default_max_output_tokens must be 128_000".to_owned());
+    }
+    let long_session = "s".repeat(96);
+    let oai_clamped = openai::build_request_body(
+        &openai_endpoint,
+        openai::OpenAiRequestOptions {
+            model: "gpt-6.2-sol",
+            session_id: &long_session,
+            thinking: Thinking::None,
+            max_output_tokens: Some(4),
+        },
+        &prompt,
+        &msgs,
+        &specs,
+    );
+    if oai_clamped
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .map(str::len)
+        != Some(64)
+        || oai_clamped.get("max_output_tokens").and_then(Value::as_u64) != Some(16)
+        || oai_clamped
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            != Some("none")
+        || oai_clamped.get("include").is_some()
+    {
+        return Err(format!(
+            "Pi OpenAI clamping/none-reasoning parity failed: {oai_clamped}"
+        ));
+    }
+    let anth_opus46 = anthropic::build_request(
+        "claude-opus-4-6",
+        &prompt,
+        &msgs,
+        &specs,
+        Thinking::Xhigh,
+        64_000,
+        false,
+    );
+    let anth_sonnet45 = anthropic::build_request(
+        "claude-sonnet-4-5",
+        &prompt,
+        &msgs,
+        &specs,
+        Thinking::High,
+        32_000,
+        false,
+    );
+    let anth_haiku45 = anthropic::build_request(
+        "claude-haiku-4-5",
+        &prompt,
+        &msgs,
+        &specs,
+        Thinking::High,
+        16_000,
+        false,
+    );
+    if anth_opus46
+        .pointer("/output_config/effort")
+        .and_then(Value::as_str)
+        != Some("high")
+        || anth_sonnet45
+            .pointer("/thinking/type")
+            .and_then(Value::as_str)
+            != Some("enabled")
+        || anth_sonnet45.get("output_config").is_some()
+        || anth_sonnet45.get("context_management").is_some()
+        || anth_haiku45.get("thinking").is_some()
+    {
+        return Err(format!(
+            "Pi Anthropic model-aware thinking parity failed: opus46={anth_opus46} sonnet45={anth_sonnet45} haiku45={anth_haiku45}"
+        ));
+    }
+    stats.wire_checks += 9;
     digest = fnv(digest, openai_body.to_string().as_bytes());
     digest = fnv(digest, openai_max_body.to_string().as_bytes());
+    digest = fnv(digest, oai_clamped.to_string().as_bytes());
 
     let cp_format = PiCheckpointFormat;
     if cp_format.family() != HarnessFamily::new(FAMILY) {
@@ -1006,6 +1129,367 @@ fn run_checks_inner(
         }
         stats.wire_checks += 3;
         digest = fnv(digest, b"pi_anth_max_tokens_deadline_ok");
+    }
+
+    {
+        use nanocode_backend_pi::google::{self, GoogleEndpoint, GoogleRequestOptions};
+        let mut routed = ProviderKind::for_model("gemini-4-neon");
+        if mutation == PiParityMutation::GoogleWireDrift {
+            routed = ProviderKind::OpenAi;
+        }
+        if routed != ProviderKind::Google
+            || ProviderKind::for_model("gemini-3-flash") != ProviderKind::Google
+            || nanocode_backend_pi::default_context_window("gemini-4-neon") != 1_048_576
+            || nanocode_backend_pi::default_max_output_tokens("gemini-4-neon") != 65_536
+        {
+            return Err(format!(
+                "Pi Google model routing/limits parity failed: routed={routed:?}"
+            ));
+        }
+        let google_msgs = vec![
+            PiMessage::user_text("Inspect main.rs"),
+            PiMessage::Assistant {
+                content: vec![
+                    PiContent::Thinking {
+                        thinking: "checking file".to_owned(),
+                        signature: Some("QUJDRA==".to_owned()),
+                    },
+                    PiContent::GoogleThoughtSignature {
+                        signature: "RVZHSA==".to_owned(),
+                        tool_call_id: Some("call_g1".to_owned()),
+                    },
+                    PiContent::ToolCall {
+                        id: "call_g1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({ "path": "main.rs" }),
+                    },
+                ],
+                model: Some("gemini-4-neon".to_owned()),
+                provider: Some(ProviderKind::Google),
+            },
+            PiMessage::ToolResult {
+                tool_call_id: "call_g1".to_owned(),
+                tool_name: "read".to_owned(),
+                content: vec![PiContent::Text {
+                    text: "fn main() {}".to_owned(),
+                }],
+                is_error: false,
+            },
+        ];
+        let const_tool = nanocode_backend_pi::PiToolSpec {
+            name: "mode".to_owned(),
+            description: "Select mode".to_owned(),
+            parameters: json!({
+                "type": "object",
+                "properties": {
+                    "kind": { "const": "fast" }
+                }
+            }),
+        };
+        let gbody = google::build_request_body(
+            GoogleRequestOptions {
+                model: "gemini-4-neon",
+                thinking: Thinking::Xhigh,
+                max_output_tokens: 65_536,
+            },
+            &prompt,
+            &google_msgs,
+            &[const_tool],
+        );
+        if gbody
+            .pointer("/systemInstruction/parts/0/text")
+            .and_then(Value::as_str)
+            != Some(EXPECTED_PI_1_8_0_PROMPT)
+            || gbody
+                .pointer("/generationConfig/thinkingConfig/thinkingLevel")
+                .and_then(Value::as_str)
+                != Some("XHIGH")
+            || gbody
+                .pointer("/toolConfig/functionCallingConfig/mode")
+                .and_then(Value::as_str)
+                != Some("VALIDATED")
+            || gbody.pointer(
+                "/tools/0/functionDeclarations/0/parametersJsonSchema/properties/kind/enum",
+            ) != Some(&json!(["fast"]))
+            || gbody
+                .pointer("/contents/1/parts/0/thoughtSignature")
+                .and_then(Value::as_str)
+                != Some("QUJDRA==")
+            || gbody
+                .pointer("/contents/1/parts/1/thoughtSignature")
+                .and_then(Value::as_str)
+                != Some("RVZHSA==")
+            || gbody
+                .pointer("/contents/2/parts/0/functionResponse/id")
+                .and_then(Value::as_str)
+                != Some("call_g1")
+        {
+            return Err(format!("Pi Google wire parity failed: {gbody}"));
+        }
+        let g25_body = google::build_request_body(
+            GoogleRequestOptions {
+                model: "gemini-2.5-pro",
+                thinking: Thinking::High,
+                max_output_tokens: 65_536,
+            },
+            "",
+            &[PiMessage::user_text("hi")],
+            &[],
+        );
+        if g25_body
+            .pointer("/generationConfig/thinkingConfig/thinkingBudget")
+            .and_then(Value::as_u64)
+            != Some(32_768)
+        {
+            return Err(format!(
+                "Pi Gemini 2.5 thinkingBudget parity failed: {g25_body}"
+            ));
+        }
+        let g_sse = "data: {\"modelVersion\":\"gemini-4-neon\",\"candidates\":[{\"content\":{\"role\":\"model\",\"parts\":[{\"thought\":true,\"text\":\"plan\",\"thoughtSignature\":\"QUJDRA==\"},{\"text\":\"Done!\"}]},\"finishReason\":\"STOP\"}],\"usageMetadata\":{\"promptTokenCount\":120,\"cachedContentTokenCount\":40,\"candidatesTokenCount\":15,\"thoughtsTokenCount\":5}}\n\n";
+        let parsed = google::parse_sse_stream(g_sse).map_err(|e| e.to_string())?;
+        if parsed.text() != "Done!"
+            || parsed.usage.input_tokens != 80
+            || parsed.usage.cached_input_tokens != 40
+            || parsed.usage.output_tokens != 20
+            || parsed.usage.reasoning_output_tokens != 5
+            || parsed.stop_reason.as_deref() != Some("stop")
+        {
+            return Err(format!("Pi Google SSE parse parity failed: {parsed:?}"));
+        }
+        let g_sender = Arc::new(ScriptedOpenAiSender::new(vec![g_sse.to_owned()]));
+        let g_harness = PiHarness::new()
+            .google(GoogleEndpoint {
+                base_url: "https://sim.google.local/v1beta".to_owned(),
+                api_key: Some("sim-google-key".to_owned()),
+            })
+            .google_sender(g_sender.clone())
+            .workspace("/workspace");
+        let g_result = std::cell::RefCell::new(None);
+        let mut g_exec = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_google_e2e"));
+        let g_task: Task<'_> = Box::pin(async {
+            let res = async {
+                use nanocode::pi::PiBuilder;
+                let kv = SimSql::open(seed.wrapping_add(31), clock);
+                let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
+                let runtime = nanocode::Nanocode::builder()
+                    .runner_management(false)
+                    .durability(store)
+                    .pi(g_harness)
+                    .for_backend::<nanocode::pi::Pi>()
+                    .model("gemini-4-neon".to_owned())
+                    .workspace("/workspace")
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let (agent, events) = runtime
+                    .spawn()
+                    .thinking(Thinking::High)
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                drop(events);
+                let turn = agent
+                    .prompt("Hello Gemini")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let result = turn.result().await.map_err(|e| e.to_string())?;
+                let _ = agent.shutdown().await;
+                Ok::<_, String>(result.final_message)
+            }
+            .await;
+            g_result.replace(Some(res));
+        });
+        let _ = g_exec.run(vec![g_task], Some(clock.now_ns() + 30_000_000_000));
+        while !host::spawned().is_empty() {}
+        let g_final = g_result
+            .into_inner()
+            .ok_or_else(|| "PiHarness Google E2E task did not complete".to_owned())??;
+        if g_final != "Done!" || g_sender.captured().len() != 1 {
+            return Err(format!("PiHarness Google E2E failed: final={g_final:?}"));
+        }
+        stats.wire_checks += 4;
+        digest = fnv(digest, gbody.to_string().as_bytes());
+    }
+
+    {
+        use nanocode_backend_pi::driver::{
+            build_compaction_prompt, build_turn_prefix_prompt, extract_file_ops,
+            format_file_ops_xml, plan_compaction_split, truncate_tool_result_for_summary,
+            validate_compaction_response,
+        };
+        let prior_summary = PiMessage::user_text(
+            "The conversation history before this point was compacted into the following summary:
+
+<summary>
+## Goal
+Ship parser
+
+<read-files>
+old.rs
+</read-files>
+</summary>",
+        );
+        let mut compact_msgs = vec![
+            prior_summary,
+            PiMessage::user_text("Continue work"),
+            PiMessage::Assistant {
+                content: vec![
+                    PiContent::ToolCall {
+                        id: "c1".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({ "path": "src/a.rs" }),
+                    },
+                    PiContent::ToolCall {
+                        id: "c2".to_owned(),
+                        name: "edit".to_owned(),
+                        arguments: json!({ "path": "src/a.rs" }),
+                    },
+                    PiContent::ToolCall {
+                        id: "c3".to_owned(),
+                        name: "read".to_owned(),
+                        arguments: json!({ "path": "src/b.rs" }),
+                    },
+                ],
+                model: Some("claude-opus-5-5".to_owned()),
+                provider: Some(ProviderKind::Anthropic),
+            },
+            PiMessage::ToolResult {
+                tool_call_id: "c1".to_owned(),
+                tool_name: "read".to_owned(),
+                content: vec![PiContent::Text {
+                    text: "x".repeat(5_000),
+                }],
+                is_error: false,
+            },
+            PiMessage::Assistant {
+                content: vec![PiContent::Text {
+                    text: "Recent reply".to_owned(),
+                }],
+                model: Some("claude-opus-5-5".to_owned()),
+                provider: Some(ProviderKind::Anthropic),
+            },
+        ];
+        if mutation == PiParityMutation::CompactionDrift {
+            compact_msgs.truncate(2);
+        }
+        let plan = plan_compaction_split(&compact_msgs, 50)
+            .ok_or_else(|| "compaction split plan missing".to_owned())?;
+        if plan.previous_summary.is_none() || plan.turn_start_idx != Some(1) {
+            return Err(format!("compaction plan mismatch: {plan:?}"));
+        }
+        let update_prompt = build_compaction_prompt("new msgs", plan.previous_summary.as_deref());
+        let prefix_prompt = build_turn_prefix_prompt("prefix msgs");
+        if !update_prompt.contains("<previous-summary>")
+            || !update_prompt.contains(nanocode_backend_pi::UPDATE_SUMMARIZATION_PROMPT)
+            || !prefix_prompt.contains(nanocode_backend_pi::TURN_PREFIX_SUMMARIZATION_PROMPT)
+        {
+            return Err("compaction update/turn-prefix prompt mismatch".to_owned());
+        }
+        let ops = extract_file_ops(&compact_msgs[1..], plan.previous_summary.as_deref());
+        let xml = format_file_ops_xml(&ops);
+        if !xml.contains(
+            "<read-files>
+old.rs
+src/b.rs
+</read-files>",
+        ) || !xml.contains(
+            "<modified-files>
+src/a.rs
+</modified-files>",
+        ) || xml.contains(
+            "<read-files>
+old.rs
+src/a.rs",
+        ) {
+            return Err(format!("compaction file ops XML mismatch: {xml}"));
+        }
+        let trunc = truncate_tool_result_for_summary(&"a".repeat(3_500));
+        if !trunc.ends_with("[... 1500 more characters truncated]") {
+            return Err(format!(
+                "compaction 2000-char tool truncation mismatch: {trunc}"
+            ));
+        }
+        let length_resp = PiModelResponse {
+            content: vec![PiContent::Text {
+                text: "partial".to_owned(),
+            }],
+            usage: PiUsage::default(),
+            stop_reason: Some("max_tokens".to_owned()),
+            reported_model: None,
+        };
+        if validate_compaction_response(&length_resp, "Summarization").is_ok() {
+            return Err("compaction must reject max_tokens truncated summary".to_owned());
+        }
+        let uncached = anthropic::build_request_uncached(
+            "claude-opus-5-5",
+            nanocode_backend_pi::SUMMARIZATION_SYSTEM_PROMPT,
+            &[PiMessage::user_text("summarize")],
+            &[],
+            Thinking::Low,
+            4096,
+            true,
+            nanocode_backend_pi::AnthropicRequestOptions::default(),
+        );
+        if uncached.to_string().contains("cache_control") {
+            return Err(format!(
+                "uncached compaction request must omit cache_control: {uncached}"
+            ));
+        }
+        stats.durability_checks += 4;
+        digest = fnv(digest, xml.as_bytes());
+    }
+
+    {
+        use nanocode::RuntimeBackend;
+        use nanocode_backend_pi::{PiDecision, PiFold, default_thinking_for_model};
+        use nanocode_durability::facts::{DurableFold, Fact, ModelOut};
+
+        let harness_default = PiHarness::new().default_thinking();
+        if harness_default.is_some()
+            || default_thinking_for_model("claude-opus-5-5") != Thinking::Medium
+            || default_thinking_for_model("claude-fable-5-2") != Thinking::High
+            || default_thinking_for_model("claude-sonnet-5-5") != Thinking::High
+            || default_thinking_for_model("gpt-6.2-astra") != Thinking::Medium
+            || default_thinking_for_model("gemini-4-neon") != Thinking::High
+            || default_thinking_for_model("gemini-4-argon") != Thinking::Medium
+            || default_thinking_for_model("claude-haiku-4-5") != Thinking::None
+        {
+            return Err(format!(
+                "Pi default_thinking parity failed: harness={harness_default:?}"
+            ));
+        }
+        let reasoning_only = PiModelResponse {
+            content: vec![PiContent::Thinking {
+                thinking: "deep thought".to_owned(),
+                signature: Some("sig_keep".to_owned()),
+            }],
+            usage: PiUsage::default(),
+            stop_reason: Some("max_tokens".to_owned()),
+            reported_model: Some("claude-opus-5-5".to_owned()),
+        };
+        let raw = serde_json::value::to_raw_value(&reasoning_only).map_err(|e| e.to_string())?;
+        let mut fold = PiFold::default();
+        let fact: Fact<Box<serde_json::value::RawValue>, PiDecision> = Fact::ModelOut(ModelOut {
+            turn: "req-r".to_owned(),
+            response: raw,
+            content: None,
+            duration_ns: Some(100),
+            attempt: None,
+            time_to_first_event_ns: None,
+            time_to_first_output_ns: None,
+            replayed: false,
+        });
+        fold.apply(1, fact.seen()).map_err(|e| e.to_string())?;
+        let mut kept = fold.messages.len();
+        if mutation == PiParityMutation::FoldReasoningDrift {
+            kept = 0;
+        }
+        if kept != 1 {
+            return Err(format!(
+                "PiFold dropped reasoning-only assistant message: kept={kept}"
+            ));
+        }
+        stats.durability_checks += 2;
+        digest = fnv(digest, b"pi_fold_reasoning_default_thinking_ok");
     }
 
     Ok((digest, stats))

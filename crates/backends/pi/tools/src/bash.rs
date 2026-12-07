@@ -1,5 +1,9 @@
-use crate::truncate::{DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail};
-use nanocode_process_contracts::{ExecCommand, FileHost, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin};
+use crate::truncate::{
+    DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, TruncatedBy, format_size, truncate_tail,
+};
+use nanocode_process_contracts::{
+    ExecCommand, FileHost, OutputUnit, SessionEnvironment, ShellExecutor, WriteStdin,
+};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -113,14 +117,10 @@ pub async fn run(
         let end_line = truncation.total_lines;
 
         if truncation.last_line_partial {
-            let last_line_size = format_size(
-                full_output
-                    .split('\n')
-                    .next_back()
-                    .map_or(0, str::len),
-            );
+            let last_line_size =
+                format_size(full_output.split('\n').next_back().map_or(0, str::len));
             output_text.push_str(&format!(
-                "\n\n[Showing last {} of line {end_line} (line is {last_line_size}). {full_output_note}]",
+                "\n\n[Showing last {} of line {start_line} (line is {last_line_size}). {full_output_note}]",
                 format_size(truncation.output_bytes)
             ));
         } else if truncation.truncated_by == Some(TruncatedBy::Lines) {

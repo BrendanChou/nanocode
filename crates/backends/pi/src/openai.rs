@@ -122,9 +122,33 @@ fn image_detail_for_model(model: &str) -> &'static str {
     }
 }
 
+const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
+const OPENAI_RESPONSES_MIN_OUTPUT_TOKENS: u32 = 16;
+
+fn supports_none_reasoning_effort(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    let lower = lower.rsplit('/').next().unwrap_or(lower.as_str());
+    lower.starts_with("gpt-6")
+        || lower.starts_with("gpt-5.1")
+        || lower.starts_with("gpt-5.2")
+        || lower.starts_with("gpt-5.3")
+        || lower.starts_with("gpt-5.4")
+}
+
+pub fn clamp_prompt_cache_key(session_id: &str) -> &str {
+    if session_id.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH {
+        return session_id;
+    }
+    let mut end = OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH;
+    while !session_id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &session_id[..end]
+}
+
 fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
     match thinking {
-        Thinking::None => None,
+        Thinking::None => supports_none_reasoning_effort(model).then_some("none"),
         Thinking::Low => Some("low"),
         Thinking::Medium => Some("medium"),
         Thinking::High => Some("high"),
@@ -344,11 +368,13 @@ pub fn build_request_body(
     if !session_id.is_empty() {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(session_id.to_owned()),
+            Value::String(clamp_prompt_cache_key(session_id).to_owned()),
         );
     }
     if let Some(effort) = reasoning_effort(model, thinking) {
-        let reasoning = if is_gpt6_model(model) {
+        let reasoning = if effort == "none" {
+            json!({ "effort": "none" })
+        } else if is_gpt6_model(model) {
             json!({
                 "effort": effort,
                 "context": "all_turns",
@@ -360,7 +386,9 @@ pub fn build_request_body(
             })
         };
         body.insert("reasoning".to_owned(), reasoning);
-        body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+        if effort != "none" {
+            body.insert("include".to_owned(), json!(["reasoning.encrypted_content"]));
+        }
     }
     if endpoint.subscription || supports_verbosity(model) {
         body.insert("text".to_owned(), json!({ "verbosity": "low" }));
@@ -368,9 +396,10 @@ pub fn build_request_body(
     if !endpoint.subscription
         && let Some(max_tokens) = max_output_tokens
     {
+        let clamped = max_tokens.max(OPENAI_RESPONSES_MIN_OUTPUT_TOKENS);
         body.insert(
             "max_output_tokens".to_owned(),
-            Value::Number(serde_json::Number::from(max_tokens)),
+            Value::Number(serde_json::Number::from(clamped)),
         );
     }
 
@@ -852,8 +881,14 @@ mod tests {
 
     #[test]
     fn reasoning_effort_allows_max_on_gpt_6_2_and_clamps_older_models() {
-        assert_eq!(reasoning_effort("gpt-6.2-astra", Thinking::Max), Some("max"));
-        assert_eq!(reasoning_effort("gpt-6.2-sol", Thinking::Ultra), Some("max"));
+        assert_eq!(
+            reasoning_effort("gpt-6.2-astra", Thinking::Max),
+            Some("max")
+        );
+        assert_eq!(
+            reasoning_effort("gpt-6.2-sol", Thinking::Ultra),
+            Some("max")
+        );
         assert_eq!(
             reasoning_effort("openai/gpt-6.2-astra", Thinking::Max),
             Some("max")
@@ -889,8 +924,13 @@ mod tests {
         let endpoint = OpenAiEndpoint::default();
         let messages = vec![PiMessage::User {
             content: vec![
-                PiContent::Text { text: "inspect".to_owned() },
-                PiContent::Image { mime_type: "image/png".to_owned(), data: "AAAA".to_owned() },
+                PiContent::Text {
+                    text: "inspect".to_owned(),
+                },
+                PiContent::Image {
+                    mime_type: "image/png".to_owned(),
+                    data: "AAAA".to_owned(),
+                },
             ],
         }];
         let body = build_request_body(
@@ -911,7 +951,12 @@ mod tests {
         assert!(body["reasoning"].get("summary").is_none());
         assert_eq!(body["max_output_tokens"], 128_000);
         let user_msg = body["input"].as_array().unwrap().last().unwrap();
-        let img = user_msg["content"].as_array().unwrap().iter().find(|p| p["type"] == "input_image").unwrap();
+        let img = user_msg["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["type"] == "input_image")
+            .unwrap();
         assert_eq!(img["detail"], "original");
     }
 
