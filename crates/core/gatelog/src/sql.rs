@@ -651,6 +651,21 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
+    fn cells_many<'a>(
+        &'a self,
+        sessions: &'a [Session],
+    ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
+        Box::pin(async move {
+            match self.layout {
+                Layout::Sole(_) => {
+                    let keys: Vec<Vec<u8>> = sessions.iter().map(cells_key).collect();
+                    self.keyed_many_sqlite(&keys, "mws_cells_many").await
+                }
+                Layout::Log(_) | Layout::Sqlite(_) => Ok(vec![None; sessions.len()]),
+            }
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {

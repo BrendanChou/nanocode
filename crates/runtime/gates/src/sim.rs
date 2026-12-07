@@ -58,10 +58,11 @@ pub enum Mutation {
     TurnCostUnread,
     ExecNamedCell,
     HarnessDeduplicated,
+    CellSlotsReadEach,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 51] = [
+    pub const ALL: [Self; 52] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -113,6 +114,7 @@ impl Mutation {
         Self::TurnCostUnread,
         Self::ExecNamedCell,
         Self::HarnessDeduplicated,
+        Self::CellSlotsReadEach,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -168,6 +170,7 @@ impl Mutation {
             Self::TurnCostUnread => "gates_turn_cost_unread",
             Self::ExecNamedCell => "gates_exec_named_cell",
             Self::HarnessDeduplicated => "gates_harness_deduplicated",
+            Self::CellSlotsReadEach => "gates_cell_slots_read_each",
         }
     }
 }

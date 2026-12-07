@@ -1800,6 +1800,38 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         Ok(body)
     }
 
+    pub(crate) async fn keyed_many_sqlite(
+        &self,
+        keys: &[Vec<u8>],
+        name: &'static str,
+    ) -> Result<Vec<Option<Vec<u8>>>, StoreError> {
+        let rows = self.sqlite_rows();
+        let mut bodies: Vec<Option<Vec<u8>>> = vec![None; keys.len()];
+        if keys.is_empty() {
+            return Ok(bodies);
+        }
+        let statements: Vec<SqlQuery<'_>> = keys
+            .iter()
+            .map(|key| SqlQuery {
+                sql: statements(rows).template,
+                params: vec![SqlParam::Bytes(key)],
+            })
+            .collect();
+        {
+            let mut sink = |statement: usize, columns: &[Option<&[u8]>]| {
+                let total = bodies.len();
+                let body = bodies.get_mut(statement).ok_or_else(|| {
+                    invalid(format!("{name} answered statement {statement} of {total}"))
+                })?;
+                *body = Some(blob(rows, columns, 0)?.into_owned());
+                Ok(())
+            };
+            self.batch(SqlAccess::Read, name, &statements, &mut sink)
+                .await?;
+        }
+        Ok(bodies)
+    }
+
     pub(crate) async fn snapshot_sqlite(
         &self,
         session: &Session,

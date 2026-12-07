@@ -525,6 +525,20 @@ impl GateStore for MemoryGates {
         })
     }
 
+    fn cells_many<'a>(
+        &'a self,
+        sessions: &'a [Session],
+    ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
+        Box::pin(async move {
+            Ok(self.memory.read(|memory| {
+                sessions
+                    .iter()
+                    .map(|session| memory.cells.get(session.id()).map(|body| body.to_vec()))
+                    .collect()
+            }))
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move { Ok(self.claim_now(session)) })
     }

@@ -525,6 +525,19 @@ pub trait GateStore: MaybeSend + MaybeSync {
         Box::pin(async { Ok(None) })
     }
 
+    fn cells_many<'a>(
+        &'a self,
+        sessions: &'a [Session],
+    ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
+        Box::pin(async move {
+            let mut bodies = Vec::with_capacity(sessions.len());
+            for session in sessions {
+                bodies.push(self.cells(session).await?);
+            }
+            Ok(bodies)
+        })
+    }
+
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;
 
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>>;
@@ -852,6 +865,13 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         session: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         self.inner.cells(session)
+    }
+
+    fn cells_many<'a>(
+        &'a self,
+        sessions: &'a [Session],
+    ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
+        self.inner.cells_many(sessions)
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {

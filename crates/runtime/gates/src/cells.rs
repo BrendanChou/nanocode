@@ -383,12 +383,13 @@ impl Cells {
             named.extend(refs.named().map(|(name, slot)| (name.to_owned(), slot)));
         }
         let mut values: BTreeMap<(String, u32), serde_json::Value> = BTreeMap::new();
-        for (name, slot) in named {
-            let Some(body) = store
-                .cells(&slot_session(session_id, &name, slot))
-                .await
-                .map_err(|error| error.to_string())?
-            else {
+        let sessions: Vec<Session> = named
+            .iter()
+            .map(|(name, slot)| slot_session(session_id, name, *slot))
+            .collect();
+        let bodies = cells_many(store, &sessions).await?;
+        for ((name, slot), body) in named.into_iter().zip(bodies) {
+            let Some(body) = body else {
                 return Err(format!(
                     "Code Mode cell journals name stored value {name:?} in slot {slot}, which holds no row"
                 ));
@@ -696,7 +697,10 @@ async fn read<S: GateStore + ?Sized>(
     id: &Session,
     stored_id: &Session,
 ) -> Result<Cells, String> {
-    let read = store.cells(id).await.map_err(|error| error.to_string())?;
+    let mut rows = cells_many(store, &[id.clone(), stored_id.clone()])
+        .await?
+        .into_iter();
+    let (read, stored) = (rows.next().flatten(), rows.next().flatten());
     let mut cells = match read {
         Some(body) => Cells::decode(&body)?,
         None => Cells {
@@ -705,13 +709,27 @@ async fn read<S: GateStore + ?Sized>(
         },
     };
     if cells.split {
-        let stored = store
-            .cells(stored_id)
-            .await
-            .map_err(|error| error.to_string())?;
         cells.fill(store, id.id(), stored).await?;
     }
     Ok(cells)
+}
+
+#[cfg(not(nanocode_gates_only))]
+async fn cells_many<S: GateStore + ?Sized>(
+    store: &S,
+    sessions: &[Session],
+) -> Result<Vec<Option<Vec<u8>>>, String> {
+    if crate::sim::mutated(crate::sim::Mutation::CellSlotsReadEach) {
+        let mut bodies = Vec::with_capacity(sessions.len());
+        for session in sessions {
+            bodies.push(store.cells(session).await.map_err(|error| error.to_string())?);
+        }
+        return Ok(bodies);
+    }
+    store
+        .cells_many(sessions)
+        .await
+        .map_err(|error| error.to_string())
 }
 
 /// Writes what `write` changed. Format 2 writes the queued slots, then the
@@ -736,16 +754,27 @@ async fn persist<S: GateStore + ?Sized>(
     } else {
         None
     };
-    for (name, slot, text) in std::mem::take(&mut cells.pending) {
-        let session = slot_session(id.id(), &name, slot);
-        let body = versioned(text.as_bytes());
-        if cells.unverified.remove(&(name, slot))
-            && store
-                .cells(&session)
-                .await
-                .map_err(|error| error.to_string())?
-                .is_some_and(|stored| stored == body)
-        {
+    let pending: Vec<(Session, Vec<u8>, bool)> = std::mem::take(&mut cells.pending)
+        .into_iter()
+        .map(|(name, slot, text)| {
+            let session = slot_session(id.id(), &name, slot);
+            let unverified = cells.unverified.remove(&(name, slot));
+            (session, versioned(text.as_bytes()), unverified)
+        })
+        .collect();
+    let checked: Vec<Session> = pending
+        .iter()
+        .filter(|(_, _, unverified)| *unverified)
+        .map(|(session, _, _)| session.clone())
+        .collect();
+    let mut found = if checked.is_empty() {
+        Vec::new()
+    } else {
+        cells_many(store, &checked).await?
+    }
+    .into_iter();
+    for (session, body, unverified) in pending {
+        if unverified && found.next().flatten().is_some_and(|stored| stored == body) {
             continue;
         }
         store

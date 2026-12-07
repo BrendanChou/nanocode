@@ -40,6 +40,7 @@ mod factsreads;
 mod faults;
 mod flips;
 mod formats;
+mod gatecells;
 mod gatelog_sim;
 mod gatetable;
 mod gatetools;

@@ -124,11 +124,12 @@ pub enum CarryMutation {
     GatesToolTableDropped,
     GatesCellsUnreplayed,
     GatesCellsRedispatched,
+    GatesCellSlotsReadEach,
     GatesSteerReadFromOperations,
 }
 
 impl CarryMutation {
-    const ALL: [Self; 59] = [
+    const ALL: [Self; 60] = [
         Self::None,
         Self::CarryAsText,
         Self::IgnoresEarlierRead,
@@ -187,6 +188,7 @@ impl CarryMutation {
         Self::GatesToolTableDropped,
         Self::GatesCellsUnreplayed,
         Self::GatesCellsRedispatched,
+        Self::GatesCellSlotsReadEach,
         Self::GatesSteerReadFromOperations,
     ];
 
@@ -256,6 +258,7 @@ impl CarryMutation {
             Self::GatesToolTableDropped => "gates_tool_table_dropped",
             Self::GatesCellsUnreplayed => "gates_cells_unreplayed",
             Self::GatesCellsRedispatched => "gates_cells_redispatched",
+            Self::GatesCellSlotsReadEach => "gates_cell_slots_read_each",
             Self::GatesSteerReadFromOperations => "gates_steer_read_from_operations",
         }
     }
@@ -336,6 +339,7 @@ impl CarryMutation {
             | Self::GatesToolTableDropped
             | Self::GatesCellsUnreplayed
             | Self::GatesCellsRedispatched
+            | Self::GatesCellSlotsReadEach
             | Self::GatesSteerReadFromOperations
             | Self::ClaudeMaxTokensKeepsThinking => nanocode_durability::sim::Mutation::None,
         }
@@ -353,6 +357,7 @@ impl CarryMutation {
             Self::GatesToolTableDropped => nanocode_gates::sim::Mutation::ToolTableDropped,
             Self::GatesCellsUnreplayed => nanocode_gates::sim::Mutation::CellsUnreplayed,
             Self::GatesCellsRedispatched => nanocode_gates::sim::Mutation::CellsRedispatched,
+            Self::GatesCellSlotsReadEach => nanocode_gates::sim::Mutation::CellSlotsReadEach,
             Self::GatesSteerReadFromOperations => {
                 nanocode_gates::sim::Mutation::SteerReadFromOperations
             }
@@ -1273,6 +1278,7 @@ async fn carry_turn(
         | CarryMutation::GatesToolTableDropped
         | CarryMutation::GatesCellsUnreplayed
         | CarryMutation::GatesCellsRedispatched
+        | CarryMutation::GatesCellSlotsReadEach
         | CarryMutation::GatesSteerReadFromOperations
         | CarryMutation::ClaudeMaxTokensKeepsThinking => {
             PromptRequest::new("NEXTTURN continue").carry_steer(STEER_ID, Prompt::new(STEER_TEXT))
@@ -2431,6 +2437,11 @@ fn simulate(seed: u64, mutation: CarryMutation, gatelog: bool) -> Outcome {
             stats.model_calls += calls;
             digest = fnv(digest, format!("gate_table {calls}").as_bytes());
         }
+        Err(error) => wrong.push(error),
+    }
+    stats.cases += 1;
+    match crate::gatecells::check(seed) {
+        Ok(turns) => digest = fnv(digest, format!("gate_cells {turns}").as_bytes()),
         Err(error) => wrong.push(error),
     }
     Outcome {
