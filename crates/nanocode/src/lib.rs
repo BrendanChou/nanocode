@@ -23,15 +23,15 @@ pub use nanocode_backend_claude::ClaudeHarness;
 #[cfg(not(nanocode_claude_only))]
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
-        AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL,
-        Endpoint, FAMILY, Failure, GoogleAuth, GoogleConfig, HOST_TOOLS, LocalFiles,
-        PLAN_CALLBACK_PATH, PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND,
-        PLAN_STATE_FILE, PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin,
-        PlanStorage, PlanStore, Probe, Profile, Project, ProjectSource, Projects, RetryPolicy,
-        Route, SETUP_COMMAND, SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND,
-        SUBSCRIPTION_REDIRECT_URI, Saved, Store, SubscriptionAuth, SubscriptionCredentials,
-        SubscriptionLogin, SubscriptionStorage, SubscriptionStore, USER_AGENT_SUBSCRIPTION,
-        VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE, host_tools, vertex_base_url,
+        AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL, Endpoint, FAMILY,
+        Failure, GoogleAuth, GoogleConfig, HOST_TOOLS, LocalFiles, PLAN_CALLBACK_PATH,
+        PLAN_CLIENT_ID_VAR, PLAN_CLIENT_SECRET_VAR, PLAN_LOGIN_COMMAND, PLAN_STATE_FILE,
+        PLAN_USER_AGENT, PlanAuth, PlanClient, PlanCredentials, PlanLogin, PlanStorage, PlanStore,
+        Probe, Profile, Project, ProjectSource, Projects, RetryPolicy, Route, SETUP_COMMAND,
+        SUBSCRIPTION_BASE_URL, SUBSCRIPTION_LOGIN_COMMAND, SUBSCRIPTION_REDIRECT_URI, Saved, Store,
+        SubscriptionAuth, SubscriptionCredentials, SubscriptionLogin, SubscriptionStorage,
+        SubscriptionStore, USER_AGENT_SUBSCRIPTION, VERTEX_GLOBAL_LOCATION, VERTEX_SERVICE,
+        host_tools, vertex_base_url,
     };
 
     pub trait GoogleBuilder {
@@ -48,21 +48,22 @@ pub mod antigravity {
 #[cfg(not(nanocode_claude_only))]
 pub mod pi {
     pub use nanocode_backend_pi::{
-        ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, BASH_DESCRIPTION, ContextFile,
-        DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL,
-        DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL,
-        DEFAULT_OPENAI_BASE_URL, DEFAULT_RESERVE_TOKENS, EDIT_DESCRIPTION, EditItem,
-        ExtraToolPrompt, FAMILY, FORMAT, HAND_TOOLS, LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE,
-        PiCheckpointFormat, PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage,
-        PiModelResponse, PiToolCall, PiToolSpec, PiUsage, ProviderKind, READ_DESCRIPTION,
-        ReadOutput, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT, SystemPromptOptions,
-        ToolRunOutput, TruncatedBy, TruncationResult, UPDATE_SUMMARIZATION_PROMPT,
-        WRITE_DESCRIPTION, anthropic, apply_edits, build_system_prompt, builtin_tool_specs,
-        default_context_window, default_max_output_tokens, description, estimate_messages_tokens,
-        expand_path, format_size, host_tools, local_tools, native_sender,
-        normalize_for_fuzzy_match, openai, parameters, prepare_edit_arguments, prompt_guidelines,
-        prompt_snippet, resolve_to_cwd, truncate_head, truncate_string_to_bytes_from_end,
-        truncate_tail,
+        ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, AnthropicRequestOptions, BASH_DESCRIPTION,
+        ContextFile, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_BETAS,
+        DEFAULT_ANTHROPIC_VERSION, DEFAULT_CODEX_BASE_URL, DEFAULT_KEEP_RECENT_TOKENS,
+        DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, DEFAULT_MODEL, DEFAULT_OPENAI_BASE_URL,
+        DEFAULT_RESERVE_TOKENS, Deadline, EDIT_DESCRIPTION, EditItem, ExtraToolPrompt, FAMILY,
+        FORMAT, HAND_TOOLS, LocalFiles, NAMES, OpenAiEndpoint, PREAMBLE, PiCheckpointFormat,
+        PiCheckpointPayload, PiContent, PiExtract, PiHarness, PiMessage, PiModelResponse,
+        PiToolCall, PiToolSpec, PiUsage, ProviderKind, READ_DESCRIPTION, ReadOutput,
+        SUBSCRIPTION_ANTHROPIC_BETAS, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT,
+        SystemPromptOptions, ToolRunOutput, TruncatedBy, TruncationResult,
+        UPDATE_SUMMARIZATION_PROMPT, WRITE_DESCRIPTION, anthropic, apply_edits,
+        build_system_prompt, builtin_tool_specs, default_context_window, default_max_output_tokens,
+        description, estimate_messages_tokens, expand_path, format_size, host_tools, local_tools,
+        native_sender, normalize_for_fuzzy_match, openai, parameters, prepare_edit_arguments,
+        prompt_guidelines, prompt_snippet, resolve_to_cwd, truncate_head,
+        truncate_string_to_bytes_from_end, truncate_tail,
     };
 
     #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -156,7 +157,9 @@ pub mod hand {
         let directory = directory.into();
         let pi_tools = crate::pi::local_tools(
             directory.clone(),
-            std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(std::sync::Arc::new(Vec::new()))),
+            std::sync::Arc::new(nanocode_process::ShellSessions::with_environment(
+                std::sync::Arc::new(Vec::new()),
+            )),
         )
         .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
         let base = crate::claude::hand_tools_with(directory.clone(), files)?
@@ -167,7 +170,9 @@ pub mod hand {
         use nanocode_tools::ToolCollection;
         let mut combined = base;
         for tool in pi_tools.registered_tools() {
-            combined = combined.add_shared_tool(std::sync::Arc::clone(tool)).map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
+            combined = combined
+                .add_shared_tool(std::sync::Arc::clone(tool))
+                .map_err(|error| crate::NanocodeError::InvalidRequest(error.to_string()))?;
         }
         Ok(combined)
     }
@@ -263,7 +268,10 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
 
     fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
         let mut extracts = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts();
-        extracts.extend(<pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts());
+        extracts.extend(
+            <pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts(
+            ),
+        );
         extracts
     }
 }
@@ -360,17 +368,17 @@ pub use nanocode_scope as scope;
 
 pub mod gates {
     pub use nanocode_agent::GateLog;
-    #[cfg(not(target_family = "wasm"))]
-    pub use nanocode_agent_host::{GateLogs, gate_sessions, home_gates};
     #[cfg(feature = "subagents")]
     pub use nanocode_agent::gate_children;
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_agent_host::{GateLogs, gate_sessions, home_gates};
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
-    #[cfg(not(nanocode_claude_only))]
-    pub use nanocode_backend_pi::PiExtract;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_codex::durability::CodexExtract;
+    #[cfg(not(nanocode_claude_only))]
+    pub use nanocode_backend_pi::PiExtract;
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
 }
@@ -379,10 +387,10 @@ pub mod session_host {
     pub use nanocode_agent::Guarded;
     pub use nanocode_agent::{
         Attach, Base, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError,
-        InboxHost, LogEntry, LogPage, LoggedEvent, Missing, MovedQueued, Next, PassEnd,
-        Recording, Replaced, ResumeError, SessionLog, Settled, Started, Submission, Submitted,
-        TurnInbox, TurnLog, TurnRecord, TurnRetry, TurnState, Unresumable, Verdict, Wake,
-        base_checkpoint, inbox_sim, settle_pending, submission_digest,
+        InboxHost, LogEntry, LogPage, LoggedEvent, Missing, MovedQueued, Next, PassEnd, Recording,
+        Replaced, ResumeError, SessionLog, Settled, Started, Submission, Submitted, TurnInbox,
+        TurnLog, TurnRecord, TurnRetry, TurnState, Unresumable, Verdict, Wake, base_checkpoint,
+        inbox_sim, settle_pending, submission_digest,
     };
 }
 
@@ -470,9 +478,9 @@ pub mod prelude {
     pub use crate::AgentEvents;
     #[cfg(not(nanocode_claude_only))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
+    pub use crate::durability::{MemoryStore, SessionStore};
     #[cfg(not(nanocode_claude_only))]
     pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
-    pub use crate::durability::{MemoryStore, SessionStore};
     #[cfg(not(nanocode_claude_only))]
     pub use crate::{CodexBuilder, OpenAi};
     #[cfg(all(not(target_family = "wasm"), feature = "cua"))]
@@ -509,4 +517,3 @@ pub mod backend {
     pub use nanocode_durability::{CheckpointFormat, DurableBackendRegistration};
     pub use nanocode_tools::{Tool, ToolCollection, ToolContext, ToolInput};
 }
-

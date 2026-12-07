@@ -28,7 +28,12 @@ use nanocode_process_contracts::{
 use nanocode_sync::Atom;
 use serde_json::{Value, json, value::RawValue};
 
-use crate::{executor::{Clock, Executor, Task}, host, rng::{FNV_OFFSET, Rng, fnv}, sqlstore::SimSql};
+use crate::{
+    executor::{Clock, Executor, Task},
+    host,
+    rng::{FNV_OFFSET, Rng, fnv},
+    sqlstore::SimSql,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum PiParityMutation {
@@ -250,7 +255,11 @@ impl Sender for ScriptedOpenAiSender {
             };
             self.turns.set(remaining);
             let stream = nanocode_sync::stream::iter(vec![Ok(sse.into_bytes())]);
-            Ok(Response::new(StatusCode::OK, HeaderMap::new(), Box::pin(stream)))
+            Ok(Response::new(
+                StatusCode::OK,
+                HeaderMap::new(),
+                Box::pin(stream),
+            ))
         })
     }
 }
@@ -262,7 +271,11 @@ fn run_checks(seed: u64, mutation: PiParityMutation) -> Result<(u64, PiParitySta
     host::entered(seed, &clock, || run_checks_inner(seed, &clock, mutation))
 }
 
-fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -> Result<(u64, PiParityStats), String> {
+fn run_checks_inner(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: PiParityMutation,
+) -> Result<(u64, PiParityStats), String> {
     let mut stats = PiParityStats::default();
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
@@ -440,14 +453,89 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         || sys_arr[0].get("text").and_then(Value::as_str)
             != Some("You are Claude Code, Anthropic's official CLI for Claude.")
         || sys_arr[1].get("text").and_then(Value::as_str) != Some(EXPECTED_PI_1_8_0_PROMPT)
-        || sys_arr[1].pointer("/cache_control/type").and_then(Value::as_str) != Some("ephemeral")
+        || sys_arr[1]
+            .pointer("/cache_control/type")
+            .and_then(Value::as_str)
+            != Some("ephemeral")
     {
-        return Err(format!("Anthropic subscription system parity failed: {sys_arr:?}"));
+        return Err(format!(
+            "Anthropic subscription system parity failed: {sys_arr:?}"
+        ));
     }
-    if anthropic_json.pointer("/thinking/type").and_then(Value::as_str) != Some("adaptive")
-        || anthropic_json.pointer("/output_config/effort").and_then(Value::as_str) != Some("high")
+    if anthropic_json
+        .pointer("/thinking/type")
+        .and_then(Value::as_str)
+        != Some("adaptive")
+        || anthropic_json
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            != Some("high")
+        || anthropic_json
+            .pointer("/context_management/edits/0/type")
+            .and_then(Value::as_str)
+            != Some("clear_thinking_20251015")
+        || anthropic_json
+            .pointer("/context_management/edits/0/keep")
+            .and_then(Value::as_str)
+            != Some("all")
     {
-        return Err(format!("Anthropic adaptive thinking parity failed: {anthropic_json}"));
+        return Err(format!(
+            "Anthropic adaptive thinking parity failed: {anthropic_json}"
+        ));
+    }
+    for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+        let cap = nanocode_backend_pi::types::default_max_output_tokens(model);
+        if cap != 128_000 {
+            return Err(format!(
+                "Pi default_max_output_tokens({model}) must be 128_000, got {cap}"
+            ));
+        }
+    }
+    for beta in [
+        "effort-2025-11-24",
+        "context-management-2025-06-27",
+        "thinking-token-count-2026-05-13",
+        "prompt-caching-scope-2026-01-05",
+    ] {
+        if !nanocode_backend_pi::DEFAULT_ANTHROPIC_BETAS.contains(beta)
+            || !nanocode_backend_pi::SUBSCRIPTION_ANTHROPIC_BETAS.contains(beta)
+        {
+            return Err(format!("Pi Anthropic betas missing {beta:?}"));
+        }
+    }
+    let headless_req = anthropic::build_request_with_options(
+        "claude-opus-5-5",
+        &prompt,
+        &msgs,
+        &specs,
+        Thinking::Max,
+        128_000,
+        true,
+        nanocode_backend_pi::AnthropicRequestOptions {
+            headless: true,
+            cache_one_hour: true,
+        },
+    );
+    if headless_req
+        .pointer("/thinking/display")
+        .and_then(Value::as_str)
+        != Some("omitted")
+        || headless_req
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            != Some("max")
+        || headless_req
+            .pointer("/system/1/cache_control/ttl")
+            .and_then(Value::as_str)
+            != Some("1h")
+        || headless_req
+            .pointer("/tools/3/cache_control/ttl")
+            .and_then(Value::as_str)
+            != Some("1h")
+    {
+        return Err(format!(
+            "Pi Anthropic headless/1h cache parity failed: {headless_req}"
+        ));
     }
     let tool_arr = anthropic_json
         .get("tools")
@@ -455,9 +543,14 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         .ok_or_else(|| "Anthropic tools missing".to_owned())?;
     if tool_arr.len() != 4
         || tool_arr[0].get("name").and_then(Value::as_str) != Some("Read")
-        || tool_arr[3].pointer("/cache_control/type").and_then(Value::as_str) != Some("ephemeral")
+        || tool_arr[3]
+            .pointer("/cache_control/type")
+            .and_then(Value::as_str)
+            != Some("ephemeral")
     {
-        return Err(format!("Anthropic OAuth tool remapping / cache_control failed: {tool_arr:?}"));
+        return Err(format!(
+            "Anthropic OAuth tool remapping / cache_control failed: {tool_arr:?}"
+        ));
     }
     if anthropic::from_claude_code_name("Read", &specs) != "read" {
         return Err("Anthropic reverse tool name mapping failed".to_owned());
@@ -492,15 +585,29 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         return Err("OpenAI Responses must keep system prompt in leading developer item, not top-level instructions".to_owned());
     }
     if openai_body.pointer("/input/0/role").and_then(Value::as_str) != Some("developer")
-        || openai_body.pointer("/input/0/content").and_then(Value::as_str) != Some(EXPECTED_PI_1_8_0_PROMPT)
+        || openai_body
+            .pointer("/input/0/content")
+            .and_then(Value::as_str)
+            != Some(EXPECTED_PI_1_8_0_PROMPT)
         || openai_body.get("store").and_then(Value::as_bool) != Some(false)
         || openai_body.get("stream").and_then(Value::as_bool) != Some(true)
-        || openai_body.get("parallel_tool_calls").and_then(Value::as_bool) != Some(true)
-        || openai_body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("xhigh")
-        || openai_body.pointer("/tools/0/strict").and_then(Value::as_bool) != Some(false)
+        || openai_body
+            .get("parallel_tool_calls")
+            .and_then(Value::as_bool)
+            != Some(true)
+        || openai_body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            != Some("xhigh")
+        || openai_body
+            .pointer("/tools/0/strict")
+            .and_then(Value::as_bool)
+            != Some(false)
         || openai_body.get("prompt_cache_key").and_then(Value::as_str) != Some("sess-pi-1")
     {
-        return Err(format!("OpenAI Responses wire parity failed: {openai_body}"));
+        return Err(format!(
+            "OpenAI Responses wire parity failed: {openai_body}"
+        ));
     }
     let openai_max_body = openai::build_request_body(
         &openai_endpoint,
@@ -514,7 +621,11 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         &msgs,
         &specs,
     );
-    if openai_max_body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("max") {
+    if openai_max_body
+        .pointer("/reasoning/effort")
+        .and_then(Value::as_str)
+        != Some("max")
+    {
         return Err(format!(
             "Pi OpenAI Thinking::Max clamped instead of 'max': {openai_max_body}"
         ));
@@ -527,7 +638,8 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     if cp_format.family() != HarnessFamily::new(FAMILY) {
         return Err("PiCheckpointFormat family mismatch".to_owned());
     }
-    let payload = PiCheckpointPayload::new("gpt-6.2-astra".to_owned(), Thinking::Xhigh, msgs.clone());
+    let payload =
+        PiCheckpointPayload::new("gpt-6.2-astra".to_owned(), Thinking::Xhigh, msgs.clone());
     let val = payload.to_value();
     if !cp_format.owns(&val) || val.get("format").and_then(Value::as_str) != Some(FORMAT) {
         return Err("PiCheckpointFormat owns() failed".to_owned());
@@ -549,8 +661,9 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         stop_reason: Some("tool_use".to_owned()),
         reported_model: Some("gpt-6.2-astra".to_owned()),
     };
-    let raw_resp = RawValue::from_string(serde_json::to_string(&model_resp).map_err(|e| e.to_string())?)
-        .map_err(|e| e.to_string())?;
+    let raw_resp =
+        RawValue::from_string(serde_json::to_string(&model_resp).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
     let extracted = extract.blocks(&raw_resp)?;
     let roundtrip = extract.response(&extracted.blocks)?;
     if roundtrip.get() != raw_resp.get() {
@@ -573,8 +686,8 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":120,\"input_tokens_details\":{\"cached_tokens\":80},\"output_tokens\":8,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
     ).to_owned();
     let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_turn_1, sse_turn_2]));
-    let tools = host_tools(PathBuf::from("/workspace"), files.clone(), shell)
-        .map_err(|e| e.to_string())?;
+    let tools =
+        host_tools(PathBuf::from("/workspace"), files.clone(), shell).map_err(|e| e.to_string())?;
     let harness = PiHarness::new()
         .openai(openai_endpoint)
         .sender(sender.clone())
@@ -587,46 +700,46 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_parity"));
     let task: Task<'_> = Box::pin(async {
         let res = async {
-        use nanocode::pi::PiBuilder;
-        let kv = SimSql::open(seed, clock);
-        let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
-        let runtime = nanocode::Nanocode::builder()
-            .runner_management(false)
-            .durability(store)
-            .pi(harness)
-            .for_backend::<nanocode::pi::Pi>()
-            .model("gpt-6.2-astra".to_owned())
-            .workspace("/workspace")
-            .build()
-            .map_err(|e| e.to_string())?;
-        let step = Arc::clone(&step_ref);
-        step.store(1, std::sync::atomic::Ordering::Relaxed);
-        let (agent, events) = runtime
-            .spawn()
-            .thinking(Thinking::High)
-            .build()
-            .await
-            .map_err(|e| e.to_string())?;
-        step.store(2, std::sync::atomic::Ordering::Relaxed);
-        drop(events);
-        let turn = agent
-            .prompt("Write hello.txt")
-            .await
-            .map_err(|e| e.to_string())?;
-        step.store(3, std::sync::atomic::Ordering::Relaxed);
-        let result = turn.result().await.map_err(|e| e.to_string())?;
-        step.store(4, std::sync::atomic::Ordering::Relaxed);
-        let read_back = nanocode_backend_pi_tools::read::run(
-            files.as_ref(),
-            Path::new("/workspace"),
-            &json!({ "path": "hello.txt" }),
-        )
-        .await?;
-        let text = match read_back {
-            ReadOutput::Text(t) => t,
-            ReadOutput::Image { text, .. } => text,
-        };
-        let _ = agent.shutdown().await;
+            use nanocode::pi::PiBuilder;
+            let kv = SimSql::open(seed, clock);
+            let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
+            let runtime = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store)
+                .pi(harness)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let step = Arc::clone(&step_ref);
+            step.store(1, std::sync::atomic::Ordering::Relaxed);
+            let (agent, events) = runtime
+                .spawn()
+                .thinking(Thinking::High)
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            step.store(2, std::sync::atomic::Ordering::Relaxed);
+            drop(events);
+            let turn = agent
+                .prompt("Write hello.txt")
+                .await
+                .map_err(|e| e.to_string())?;
+            step.store(3, std::sync::atomic::Ordering::Relaxed);
+            let result = turn.result().await.map_err(|e| e.to_string())?;
+            step.store(4, std::sync::atomic::Ordering::Relaxed);
+            let read_back = nanocode_backend_pi_tools::read::run(
+                files.as_ref(),
+                Path::new("/workspace"),
+                &json!({ "path": "hello.txt" }),
+            )
+            .await?;
+            let text = match read_back {
+                ReadOutput::Text(t) => t,
+                ReadOutput::Image { text, .. } => text,
+            };
+            let _ = agent.shutdown().await;
             Ok::<_, String>((result.final_message, text, sender.captured().len()))
         }
         .await;
@@ -634,9 +747,14 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     });
     let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
     while !host::spawned().is_empty() {}
-    let (final_msg, written_content, captured_len) = e2e_result
-        .into_inner()
-        .ok_or_else(|| format!("PiHarness E2E task did not complete (ended={ended:?}, step={}, captured={})", step_probe.load(std::sync::atomic::Ordering::Relaxed), sender.captured().len()))??;
+    let (final_msg, written_content, captured_len) =
+        e2e_result.into_inner().ok_or_else(|| {
+            format!(
+                "PiHarness E2E task did not complete (ended={ended:?}, step={}, captured={})",
+                step_probe.load(std::sync::atomic::Ordering::Relaxed),
+                sender.captured().len()
+            )
+        })??;
 
     if final_msg != "All done!" || written_content != "hi pi" || captured_len != 2 {
         return Err(format!(
@@ -650,7 +768,9 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
     // 10. PiExtract includes canonical HAND_TOOLS even when remote tools are uppercase-only,
     //     and PiFold replays ModelOut + EffectResult for mid-turn crash resume without duplicating User.
     {
-        use nanocode_backend_pi::{PiContent, PiDecision, PiExtract, PiFold, PiModelResponse, PiUsage};
+        use nanocode_backend_pi::{
+            PiContent, PiDecision, PiExtract, PiFold, PiModelResponse, PiUsage,
+        };
         use nanocode_durability::facts::{
             BlockRef, Decision, DurableFold, EffectResult, Fact, Folded, Intent, IntentTarget,
             ModelOut,
@@ -772,6 +892,120 @@ fn run_checks_inner(seed: u64, clock: &Arc<Clock>, mutation: PiParityMutation) -
         let _ = Folded::<PiFold>::default();
         stats.durability_checks += 2;
         digest = fnv(digest, b"pi_fold_mid_turn_resume_ok");
+    }
+
+    // 11. PiHarness Anthropic E2E: headless display=omitted, 128k max_tokens,
+    //     stop_reason=max_tokens continuation (no fatal abort), and deadline reminder injection.
+    {
+        let sse_max_tokens = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":120,\"cache_read_input_tokens\":80,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part 1 \"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":64000}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let sse_done = concat!(
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_2\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"usage\":{\"input_tokens\":160,\"cache_read_input_tokens\":120,\"output_tokens\":1}}}\n\n",
+            "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+            "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"part 2 done\"}}\n\n",
+            "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+            "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":10}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+        );
+        let anth_sender = Arc::new(ScriptedOpenAiSender::new(vec![
+            sse_max_tokens.to_owned(),
+            sse_done.to_owned(),
+        ]));
+        let now_ms = nanocode_platform::unix_millis();
+        // Deadline at 60% elapsed (40s remaining of 100s) triggers the 50% reminder immediately.
+        let deadline = nanocode_backend_pi::Deadline::new(
+            now_ms + 40_000,
+            std::time::Duration::from_secs(100),
+        );
+        let anth_harness = PiHarness::new()
+            .anthropic(nanocode_backend_pi::AnthropicEndpoint {
+                base_url: "https://sim.anthropic.local".to_owned(),
+                api_key: Some("sim-oat-key".to_owned()),
+                subscription: true,
+            })
+            .anthropic_sender(anth_sender.clone())
+            .headless(true)
+            .deadline(deadline)
+            .workspace("/workspace");
+
+        let anth_result = std::cell::RefCell::new(None);
+        let mut anth_exec = Executor::new(Arc::clone(clock), Rng::derive(seed, "pi_anth_e2e"));
+        let anth_task: Task<'_> = Box::pin(async {
+            let res = async {
+                use nanocode::pi::PiBuilder;
+                let kv = SimSql::open(seed.wrapping_add(17), clock);
+                let store = nanocode::session_store(kv.store()).map_err(|e| e.to_string())?;
+                let runtime = nanocode::Nanocode::builder()
+                    .runner_management(false)
+                    .durability(store)
+                    .pi(anth_harness)
+                    .for_backend::<nanocode::pi::Pi>()
+                    .model("claude-opus-5-5".to_owned())
+                    .workspace("/workspace")
+                    .build()
+                    .map_err(|e| e.to_string())?;
+                let (agent, events) = runtime
+                    .spawn()
+                    .thinking(Thinking::Max)
+                    .build()
+                    .await
+                    .map_err(|e| e.to_string())?;
+                drop(events);
+                let turn = agent
+                    .prompt("Solve task")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                let result = turn.result().await.map_err(|e| e.to_string())?;
+                let _ = agent.shutdown().await;
+                Ok::<_, String>(result.final_message)
+            }
+            .await;
+            anth_result.replace(Some(res));
+        });
+        let _ = anth_exec.run(vec![anth_task], Some(clock.now_ns() + 30_000_000_000));
+        while !host::spawned().is_empty() {}
+        let final_msg = anth_result
+            .into_inner()
+            .ok_or_else(|| "PiHarness Anthropic E2E task did not complete".to_owned())??;
+        let captured = anth_sender.captured();
+        if final_msg != "part 2 done" || captured.len() != 2 {
+            return Err(format!(
+                "PiHarness max_tokens continuation failed: final={final_msg:?} calls={}",
+                captured.len()
+            ));
+        }
+        let req0 = &captured[0];
+        let req1 = &captured[1];
+        if req0.get("max_tokens").and_then(Value::as_u64) != Some(128_000)
+            || req0.pointer("/thinking/display").and_then(Value::as_str) != Some("omitted")
+            || req0
+                .pointer("/output_config/effort")
+                .and_then(Value::as_str)
+                != Some("max")
+            || req0
+                .pointer("/context_management/edits/0/type")
+                .and_then(Value::as_str)
+                != Some("clear_thinking_20251015")
+        {
+            return Err(format!("PiHarness Anthropic wire parity failed: {req0}"));
+        }
+        let req0_str = req0.to_string();
+        let req1_str = req1.to_string();
+        if !req0_str.contains("Time limit:") || !req1_str.contains("Output token limit hit") {
+            return Err(format!(
+                "PiHarness deadline or max_tokens continuation prompt missing: req0_has_dl={} req1_has_cont={}",
+                req0_str.contains("Time limit:"),
+                req1_str.contains("Output token limit hit")
+            ));
+        }
+        stats.wire_checks += 3;
+        digest = fnv(digest, b"pi_anth_max_tokens_deadline_ok");
     }
 
     Ok((digest, stats))

@@ -45,11 +45,15 @@ const CLOSING: u8 = 1;
 const STOPPED: u8 = 2;
 
 const MAX_ROUNDS_PER_TURN: usize = 256;
+const MAX_OUTPUT_CONTINUATIONS: u32 = 3;
+const CACHE_LIFETIME_MS: u64 = 5 * 60 * 1000;
 const MAX_CONSECUTIVE_IDENTICAL_TOOL_ERRORS: usize = 8;
 const ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP: u64 = 190_000;
 const ANTHROPIC_LONG_CONTEXT_THRESHOLD: u64 = 200_000;
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
+const OUTPUT_CONTINUATION_PROMPT: &str =
+    "Output token limit hit. Resume directly — no apology, no recap of what you already wrote.";
 
 const fn usage_input_tokens(usage: &PiUsage) -> u64 {
     usage
@@ -111,6 +115,8 @@ pub struct DriverConfig {
     pub max_output_tokens: Option<u32>,
     pub context_window: Option<u64>,
     pub auto_compact_window: Option<u64>,
+    pub headless: bool,
+    pub deadline: Option<nanocode_tool_host::deadline::Deadline>,
     pub append_system_prompt: Option<String>,
     pub anthropic: Option<AnthropicEndpoint>,
     pub anthropic_sender: Option<Arc<dyn Sender>>,
@@ -149,6 +155,9 @@ pub struct Inner {
     turn_counter: AtomicU64,
     last_input_tokens: AtomicU64,
     last_est_tokens: AtomicU64,
+    last_request_unix_ms: AtomicU64,
+    cache_one_hour: AtomicBool,
+    deadline: Option<nanocode_tool_host::deadline::Reminders>,
 }
 
 #[derive(Clone)]
@@ -163,6 +172,9 @@ impl Driver {
         let auto_compact = config.auto_compact_window;
         let messages = config.initial_messages.clone();
         let folded = config.initial_fold.take();
+        let deadline = config
+            .deadline
+            .map(nanocode_tool_host::deadline::Reminders::new);
         Self {
             inner: Arc::new(Inner {
                 config,
@@ -177,6 +189,9 @@ impl Driver {
                 turn_counter: AtomicU64::new(0),
                 last_input_tokens: AtomicU64::new(0),
                 last_est_tokens: AtomicU64::new(0),
+                last_request_unix_ms: AtomicU64::new(0),
+                cache_one_hour: AtomicBool::new(false),
+                deadline,
             }),
         }
     }
@@ -242,7 +257,10 @@ fn pi_spec(name: &str) -> Option<PiToolSpec> {
 fn collect_tool_specs(
     runtime: &ToolRuntime,
     session_id: &str,
-) -> (Vec<PiToolSpec>, std::collections::HashMap<String, ToolRoute>) {
+) -> (
+    Vec<PiToolSpec>,
+    std::collections::HashMap<String, ToolRoute>,
+) {
     let mut raw = Vec::new();
     let mut names = std::collections::HashSet::new();
     for def in runtime.model_specs(session_id) {
@@ -325,8 +343,7 @@ async fn run_one_tool(
     call_ctx: ToolContext<'_>,
 ) -> std::result::Result<(Vec<PiContent>, bool), String> {
     let raw_args = serde_json::value::to_raw_value(args).unwrap_or_else(|_| {
-        serde_json::value::RawValue::from_string("{}".to_owned())
-            .unwrap_or_else(|_| unreachable!())
+        serde_json::value::RawValue::from_string("{}".to_owned()).unwrap_or_else(|_| unreachable!())
     });
     match runtime
         .execute_tool(target, ToolInput::Function(raw_args), call_ctx)
@@ -349,7 +366,6 @@ async fn execute_routed_tool(
     arguments: &Value,
     ctx: ToolContext<'_>,
 ) -> std::result::Result<(Vec<PiContent>, bool), String> {
-
     match route {
         ToolRoute::Direct => run_one_tool(runtime, name, arguments, ctx).await,
         ToolRoute::ClaudeBash => {
@@ -562,7 +578,12 @@ impl Inner {
                         "Pi backend requires an Anthropic endpoint for Claude models (set ANTHROPIC_API_KEY or configure providers.claude)".into(),
                     )
                 })?;
-                let request = anthropic::build_request(
+                let now_ms = nanocode_platform::unix_millis();
+                let prev_ms = self.last_request_unix_ms.load(Ordering::Acquire);
+                if prev_ms > 0 && now_ms.saturating_sub(prev_ms) > CACHE_LIFETIME_MS {
+                    self.cache_one_hour.store(true, Ordering::Release);
+                }
+                let request = anthropic::build_request_with_options(
                     model,
                     system_prompt,
                     messages,
@@ -570,8 +591,16 @@ impl Inner {
                     thinking,
                     max_tokens,
                     endpoint.subscription,
+                    anthropic::AnthropicRequestOptions {
+                        headless: self.config.headless,
+                        cache_one_hour: self.cache_one_hour.load(Ordering::Acquire),
+                    },
                 );
-                anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await
+                let res =
+                    anthropic::run_stream(sender.as_ref(), endpoint, &request, specs, events).await;
+                self.last_request_unix_ms
+                    .store(nanocode_platform::unix_millis(), Ordering::Release);
+                res
             }
             ProviderKind::OpenAi => {
                 let sender = self.config.sender.as_ref().ok_or_else(|| {
@@ -597,14 +626,7 @@ impl Inner {
                     messages,
                     specs,
                 );
-                openai::run_stream(
-                    sender.as_ref(),
-                    endpoint,
-                    wire_session_id,
-                    &body,
-                    events,
-                )
-                .await
+                openai::run_stream(sender.as_ref(), endpoint, wire_session_id, &body, events).await
             }
         }
     }
@@ -681,9 +703,8 @@ impl Inner {
             }
         }
 
-        let prompt = format!(
-            "<conversation>\n{transcript}\n</conversation>\n\n{SUMMARIZATION_PROMPT}"
-        );
+        let prompt =
+            format!("<conversation>\n{transcript}\n</conversation>\n\n{SUMMARIZATION_PROMPT}");
         let compact_session = format!("{}:compact", self.config.session_id);
         let summary_resp = self
             .call_model(
@@ -835,17 +856,16 @@ impl Inner {
             }
             self.messages.set(messages.clone());
             let _ = self
-                .commit_pi_fact(Fact::Decision(Decision::Backend(
-                    PiDecision::TurnStarted {
-                        request_id: request_id_str.clone(),
-                        prompt: prompt_content,
-                        steers: steer_contents,
-                    },
-                )))
+                .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
+                    request_id: request_id_str.clone(),
+                    prompt: prompt_content,
+                    steers: steer_contents,
+                })))
                 .await;
         }
 
-        let (specs, tool_routes) = collect_tool_specs(&self.config.runtime, &self.config.session_id);
+        let (specs, tool_routes) =
+            collect_tool_specs(&self.config.runtime, &self.config.session_id);
         let system_prompt = self.system_prompt(&specs);
         let context_window = effective_auto_compact_window(
             *self.auto_compact.get(),
@@ -864,12 +884,11 @@ impl Inner {
             "Pi turn reached maximum tool rounds ({MAX_ROUNDS_PER_TURN}) without completing"
         )));
         let mut empty_nudged = false;
+        let mut output_continuations: u32 = 0;
         let mut last_tool_error: Option<String> = None;
         let mut consecutive_tool_errors: usize = 0;
 
-        if resuming_turn
-            && let Some(text) = resumed_completed_text
-        {
+        if resuming_turn && let Some(text) = resumed_completed_text {
             final_message = text;
             let turn_usage = total_usage.to_turn_usage(None);
             outcome = Ok(TurnResult {
@@ -981,9 +1000,7 @@ impl Inner {
                             call_id: call.id.clone(),
                             output: output_raw,
                             duration_ns: Some(tool_duration_ns),
-                            status: Some(
-                                if is_error { "failed" } else { "completed" }.to_owned(),
-                            ),
+                            status: Some(if is_error { "failed" } else { "completed" }.to_owned()),
                             tool: Some(call.name.clone()),
                             structured_result: None,
                         }))
@@ -1026,9 +1043,33 @@ impl Inner {
                     content: content.clone(),
                 });
                 let _ = self
-                    .commit_pi_fact(Fact::Decision(Decision::Backend(
-                        PiDecision::UserMessage { content },
-                    )))
+                    .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
+                        content,
+                    })))
+                    .await;
+            }
+
+            if let Some(reminders) = &self.deadline
+                && let Some(notice) = reminders.notice()
+            {
+                let reminder = format!("<system-reminder>\n{notice}\n</system-reminder>");
+                emit_event(
+                    &events,
+                    AgentEventKind::ContextNotice,
+                    json!({
+                        "role": "user",
+                        "text": &reminder,
+                    }),
+                );
+                let content = vec![PiContent::Text { text: reminder }];
+                messages.push(PiMessage::User {
+                    content: content.clone(),
+                });
+                self.messages.set(messages.clone());
+                let _ = self
+                    .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::UserMessage {
+                        content,
+                    })))
                     .await;
             }
 
@@ -1047,25 +1088,17 @@ impl Inner {
                     self.last_est_tokens.store(0, Ordering::Release);
                     self.messages.set(messages.clone());
                     let _ = self
-                        .commit_pi_fact(Fact::Decision(Decision::Backend(
-                            PiDecision::Compacted {
-                                messages: messages.clone(),
-                            },
-                        )))
+                        .commit_pi_fact(Fact::Decision(Decision::Backend(PiDecision::Compacted {
+                            messages: messages.clone(),
+                        })))
                         .await;
                 }
             }
 
             let thinking = self.thinking();
             let model_started = nanocode_platform::now();
-            let model_fut = self.call_model(
-                &system_prompt,
-                &messages,
-                &specs,
-                thinking,
-                None,
-                &events,
-            );
+            let model_fut =
+                self.call_model(&system_prompt, &messages, &specs, thinking, None, &events);
             let cancel_fut = cancel.wait();
             let mut response = match select(Box::pin(model_fut), Box::pin(cancel_fut)).await {
                 Either::Left((res, _)) => match res {
@@ -1098,10 +1131,7 @@ impl Inner {
                     .store(last_est_tokens, Ordering::Release);
             }
 
-            let stop_lower = response
-                .stop_reason
-                .as_deref()
-                .map(str::to_ascii_lowercase);
+            let stop_lower = response.stop_reason.as_deref().map(str::to_ascii_lowercase);
             let tool_calls = response.tool_calls();
             let text = response.text();
             let has_visible_content = !text.trim().is_empty() || !tool_calls.is_empty();
@@ -1150,6 +1180,22 @@ impl Inner {
                     stop_lower.as_deref(),
                     Some("maxtokens" | "max_tokens" | "incomplete")
                 ) {
+                    if output_continuations < MAX_OUTPUT_CONTINUATIONS {
+                        output_continuations += 1;
+                        let nudge = vec![PiContent::Text {
+                            text: OUTPUT_CONTINUATION_PROMPT.to_owned(),
+                        }];
+                        messages.push(PiMessage::User {
+                            content: nudge.clone(),
+                        });
+                        self.messages.set(messages.clone());
+                        let _ = self
+                            .commit_pi_fact(Fact::Decision(Decision::Backend(
+                                PiDecision::UserMessage { content: nudge },
+                            )))
+                            .await;
+                        continue;
+                    }
                     outcome = Err(NanocodeError::InvalidRequest(format!(
                         "Pi model output truncated before completion (stop_reason={})",
                         response.stop_reason.as_deref().unwrap_or("unknown")
@@ -1207,6 +1253,8 @@ impl Inner {
                 });
                 break;
             }
+
+            output_continuations = 0;
 
             let mut cancelled_at: Option<usize> = None;
             let mut round_all_errors = true;
@@ -1290,10 +1338,9 @@ impl Inner {
                     let cancel_tool = cancel.wait();
                     match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
                         Either::Left((Ok(result), _)) => result,
-                        Either::Left((Err(error), _)) => (
-                            vec![PiContent::Text { text: error }],
-                            true,
-                        ),
+                        Either::Left((Err(error), _)) => {
+                            (vec![PiContent::Text { text: error }], true)
+                        }
                         Either::Right(((), _)) => {
                             outcome = Err(NanocodeError::TurnCancelled);
                             cancelled_at = Some(idx);
@@ -1346,9 +1393,7 @@ impl Inner {
                             call_id: call.id.clone(),
                             output: output_raw,
                             duration_ns: Some(tool_duration_ns),
-                            status: Some(
-                                if is_error { "failed" } else { "completed" }.to_owned(),
-                            ),
+                            status: Some(if is_error { "failed" } else { "completed" }.to_owned()),
                             tool: Some(call.name.clone()),
                             structured_result: None,
                         }))
@@ -1415,8 +1460,8 @@ impl Inner {
         self.active.set(None);
         self.busy.store(false, Ordering::Release);
 
-        let elapsed_ns = u64::try_from(nanocode_platform::elapsed(started).as_nanos())
-            .unwrap_or(u64::MAX);
+        let elapsed_ns =
+            u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         match &outcome {
             Ok(_) => {
                 emit_event(

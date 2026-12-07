@@ -12,10 +12,24 @@ use std::time::Duration;
 
 pub const DEFAULT_ANTHROPIC_BASE_URL: &str = "https://api.anthropic.com";
 pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
-const DEFAULT_ANTHROPIC_BETAS: &str =
-    "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
-const SUBSCRIPTION_ANTHROPIC_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14";
+pub const DEFAULT_ANTHROPIC_BETAS: &str = "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
+pub const SUBSCRIPTION_ANTHROPIC_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
+const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct AnthropicRequestOptions {
+    pub headless: bool,
+    pub cache_one_hour: bool,
+}
+
+fn cache_control_value(one_hour: bool) -> Value {
+    if one_hour {
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        json!({ "type": "ephemeral" })
+    }
+}
 const MAX_RETRIES: u32 = 4;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -127,6 +141,31 @@ pub fn build_request(
     max_tokens: u32,
     is_subscription: bool,
 ) -> Value {
+    build_request_with_options(
+        model,
+        system_prompt,
+        messages,
+        tools,
+        thinking,
+        max_tokens,
+        is_subscription,
+        AnthropicRequestOptions::default(),
+    )
+}
+
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn build_request_with_options(
+    model: &str,
+    system_prompt: &str,
+    messages: &[PiMessage],
+    tools: &[PiToolSpec],
+    thinking: Thinking,
+    max_tokens: u32,
+    is_subscription: bool,
+    options: AnthropicRequestOptions,
+) -> Value {
+    let cache_control = cache_control_value(options.cache_one_hour);
     let mut system_blocks: Vec<Value> = Vec::new();
     if is_subscription {
         system_blocks.push(json!({
@@ -141,7 +180,7 @@ pub fn build_request(
         }));
     }
     if let Some(Value::Object(last)) = system_blocks.last_mut() {
-        last.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+        last.insert("cache_control".to_owned(), cache_control.clone());
     }
 
     let mut api_tools: Vec<Value> = Vec::with_capacity(tools.len());
@@ -164,7 +203,7 @@ pub fn build_request(
         );
         entry.insert("input_schema".to_owned(), input_schema);
         if index + 1 == tools.len() {
-            entry.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+            entry.insert("cache_control".to_owned(), cache_control.clone());
         }
         api_tools.push(Value::Object(entry));
     }
@@ -239,7 +278,7 @@ pub fn build_request(
         && let Some(last_block) = blocks.last_mut()
         && let Some(obj) = last_block.as_object_mut()
     {
-        obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+        obj.insert("cache_control".to_owned(), cache_control);
     }
 
     let rendered_messages: Vec<Value> = wire_messages
@@ -268,11 +307,25 @@ pub fn build_request(
     }
     match map_effort(thinking) {
         Some(effort) => {
+            let display = if options.headless {
+                "omitted"
+            } else {
+                "summarized"
+            };
             body.insert(
                 "thinking".to_owned(),
-                json!({ "type": "adaptive", "display": "summarized" }),
+                json!({ "type": "adaptive", "display": display }),
             );
             body.insert("output_config".to_owned(), json!({ "effort": effort }));
+            body.insert(
+                "context_management".to_owned(),
+                json!({
+                    "edits": [{
+                        "type": "clear_thinking_20251015",
+                        "keep": "all",
+                    }],
+                }),
+            );
         }
         None => {
             body.insert("thinking".to_owned(), json!({ "type": "disabled" }));
@@ -785,6 +838,20 @@ pub async fn run_stream(
                 DEFAULT_ANTHROPIC_BETAS
             }),
         );
+        if endpoint.subscription {
+            headers.insert(
+                HeaderName::from_static("user-agent"),
+                HeaderValue::from_static(CLAUDE_CLI_USER_AGENT),
+            );
+            headers.insert(
+                HeaderName::from_static("x-app"),
+                HeaderValue::from_static("cli"),
+            );
+            headers.insert(
+                HeaderName::from_static("anthropic-dangerous-direct-browser-access"),
+                HeaderValue::from_static("true"),
+            );
+        }
         if let Some(api_key) = endpoint.api_key.as_deref().filter(|key| !key.is_empty()) {
             if endpoint.subscription || api_key.contains("sk-ant-oat") {
                 if let Ok(val) = HeaderValue::from_str(&format!("Bearer {api_key}")) {

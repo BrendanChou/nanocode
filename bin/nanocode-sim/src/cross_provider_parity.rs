@@ -226,7 +226,12 @@ impl HttpTransport for ScriptedClaudeTransport {
         let headers: Vec<(String, String)> = request
             .headers
             .iter()
-            .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or_default().to_owned()))
+            .map(|(k, v)| {
+                (
+                    k.as_str().to_owned(),
+                    v.to_str().unwrap_or_default().to_owned(),
+                )
+            })
             .collect();
         self.captured.update(|list| {
             list.push(CapturedCall {
@@ -246,9 +251,9 @@ impl HttpTransport for ScriptedClaudeTransport {
             Ok(HttpResponse::new(
                 StatusCode::OK,
                 event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(sse.into_bytes())
-                })),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
             ))
         })
     }
@@ -291,7 +296,12 @@ impl HttpLayerSender for ScriptedCodexSender {
             let headers: Vec<(String, String)> = request
                 .headers
                 .iter()
-                .map(|(k, v)| (k.as_str().to_owned(), v.to_str().unwrap_or_default().to_owned()))
+                .map(|(k, v)| {
+                    (
+                        k.as_str().to_owned(),
+                        v.to_str().unwrap_or_default().to_owned(),
+                    )
+                })
                 .collect();
             self.captured.update(|list| {
                 list.push(CapturedCall {
@@ -306,9 +316,9 @@ impl HttpLayerSender for ScriptedCodexSender {
             Ok(HttpLayerResponse::new(
                 StatusCode::OK,
                 event_stream(),
-                Box::pin(nanocode_sync::stream::once(async move {
-                    Ok(sse.into_bytes())
-                })),
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(sse.into_bytes()) },
+                )),
             ))
         })
     }
@@ -322,7 +332,11 @@ impl HostTransport for ScriptedCodexHostTransport {
         &'a self,
         _request: HostConnectRequest<'a>,
     ) -> CodexHostFuture<'a, Result<ConnectedHost, HostError>> {
-        Box::pin(async { Err(HostError::new("simulated Codex->Anthropic host serves HTTPS only")) })
+        Box::pin(async {
+            Err(HostError::new(
+                "simulated Codex->Anthropic host serves HTTPS only",
+            ))
+        })
     }
 
     fn http<'a>(
@@ -343,9 +357,11 @@ fn openai_sse(events: &[Value]) -> String {
     for event in events {
         out.push_str("data: ");
         out.push_str(&event.to_string());
-        out.push_str("
+        out.push_str(
+            "
 
-");
+",
+        );
     }
     out
 }
@@ -355,12 +371,16 @@ fn anthropic_sse(events: &[(&str, Value)]) -> String {
     for (name, payload) in events {
         out.push_str("event: ");
         out.push_str(name);
-        out.push_str("
-data: ");
+        out.push_str(
+            "
+data: ",
+        );
         out.push_str(&payload.to_string());
-        out.push_str("
+        out.push_str(
+            "
 
-");
+",
+        );
     }
     out
 }
@@ -611,11 +631,14 @@ fn check_claude_openai_wire(
     }
     stats.claude_openai_wire += 1;
 
-    let ep_api_default = openai_responses::endpoint_url("https://api.anthropic.com/v1/messages", false);
+    let ep_api_default =
+        openai_responses::endpoint_url("https://api.anthropic.com/v1/messages", false);
     let ep_api_empty = openai_responses::endpoint_url("", false);
-    let ep_sub_default = openai_responses::endpoint_url("https://api.anthropic.com/v1/messages?beta=true", true);
+    let ep_sub_default =
+        openai_responses::endpoint_url("https://api.anthropic.com/v1/messages?beta=true", true);
     let ep_sub_empty = openai_responses::endpoint_url("", true);
-    let ep_custom_msg = openai_responses::endpoint_url("https://proxy.sim/v1/messages?beta=true", false);
+    let ep_custom_msg =
+        openai_responses::endpoint_url("https://proxy.sim/v1/messages?beta=true", false);
     let ep_custom_base = openai_responses::endpoint_url("https://proxy.sim/v1", false);
     let ep_custom_resp = openai_responses::endpoint_url("https://proxy.sim/v1/responses", false);
     if ep_api_default != "https://api.openai.com/v1/responses"
@@ -635,7 +658,10 @@ fn check_claude_openai_wire(
     let mut raw_headers = HeaderMap::new();
     raw_headers.insert("x-api-key", HeaderValue::from_static("sk-wire-test"));
     raw_headers.insert("anthropic-version", HeaderValue::from_static("2023-06-01"));
-    raw_headers.insert("anthropic-beta", HeaderValue::from_static("prompt-caching-2024-07-31"));
+    raw_headers.insert(
+        "anthropic-beta",
+        HeaderValue::from_static("prompt-caching-2024-07-31"),
+    );
     raw_headers.insert(
         "anthropic-dangerous-direct-browser-access",
         HeaderValue::from_static("true"),
@@ -643,7 +669,10 @@ fn check_claude_openai_wire(
     let api_headers =
         openai_responses::wire_headers(raw_headers.clone(), "sess-api-1", false, false)
             .map_err(|error| format!("wire_headers api: {error}"))?;
-    if api_headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer sk-wire-test")
+    if api_headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        != Some("Bearer sk-wire-test")
         || api_headers.contains_key("x-api-key")
         || api_headers.contains_key("anthropic-version")
         || api_headers.contains_key("anthropic-beta")
@@ -652,19 +681,28 @@ fn check_claude_openai_wire(
         || api_headers.contains_key("session_id")
         || api_headers.get("accept").and_then(|v| v.to_str().ok()) != Some("text/event-stream")
     {
-        return Err(format!("Claude->OpenAI API key wire_headers mismatch: {api_headers:?}"));
+        return Err(format!(
+            "Claude->OpenAI API key wire_headers mismatch: {api_headers:?}"
+        ));
     }
 
-    let sub_headers =
-        openai_responses::wire_headers(raw_headers, "sess-sub-1", true, true)
-            .map_err(|error| format!("wire_headers sub: {error}"))?;
-    if sub_headers.get("authorization").and_then(|v| v.to_str().ok()) != Some("Bearer sk-wire-test")
+    let sub_headers = openai_responses::wire_headers(raw_headers, "sess-sub-1", true, true)
+        .map_err(|error| format!("wire_headers sub: {error}"))?;
+    if sub_headers
+        .get("authorization")
+        .and_then(|v| v.to_str().ok())
+        != Some("Bearer sk-wire-test")
         || sub_headers.contains_key("anthropic-version")
         || sub_headers.get("originator").and_then(|v| v.to_str().ok()) != Some("codex_cli_rs")
         || sub_headers.get("session_id").and_then(|v| v.to_str().ok()) != Some("sess-sub-1")
-        || sub_headers.get("x-nanocode-hedge").and_then(|v| v.to_str().ok()) != Some("1")
+        || sub_headers
+            .get("x-nanocode-hedge")
+            .and_then(|v| v.to_str().ok())
+            != Some("1")
     {
-        return Err(format!("Claude->OpenAI subscription wire_headers mismatch: {sub_headers:?}"));
+        return Err(format!(
+            "Claude->OpenAI subscription wire_headers mismatch: {sub_headers:?}"
+        ));
     }
     stats.claude_openai_wire += 1;
 
@@ -763,7 +801,11 @@ fn check_claude_openai_wire(
         if api_body.get("model").and_then(Value::as_str) != Some(model) {
             return Err(format!("api body model mismatch: {api_body}"));
         }
-        if api_body.pointer("/reasoning/effort").and_then(Value::as_str) != Some("max") {
+        if api_body
+            .pointer("/reasoning/effort")
+            .and_then(Value::as_str)
+            != Some("max")
+        {
             return Err(format!("reasoning.effort != max for {model}: {api_body}"));
         }
         let include = api_body
@@ -782,7 +824,9 @@ fn check_claude_openai_wire(
             return Err(format!("prompt_cache_key mismatch for {model}: {api_body}"));
         }
         if api_body.get("max_output_tokens").and_then(Value::as_u64) != Some(4096) {
-            return Err(format!("max_output_tokens missing on api key for {model}: {api_body}"));
+            return Err(format!(
+                "max_output_tokens missing on api key for {model}: {api_body}"
+            ));
         }
         let instructions = api_body
             .get("instructions")
@@ -791,7 +835,9 @@ fn check_claude_openai_wire(
         if !instructions.contains("You are a precise systems assistant.")
             || instructions.contains("x-anthropic-billing-header:")
         {
-            return Err(format!("instructions translation mismatch for {model}: {instructions:?}"));
+            return Err(format!(
+                "instructions translation mismatch for {model}: {instructions:?}"
+            ));
         }
         let tools = api_body
             .get("tools")
@@ -901,8 +947,9 @@ fn check_claude_openai_wire(
     });
     let sanitize_bytes = serde_json::to_vec(&sanitize_req)
         .map_err(|error| format!("encode sanitize_req: {error}"))?;
-    let sanitize_raw = openai_responses::build_request_body(&sanitize_bytes, "sess-sanitize", true, true)
-        .map_err(|error| format!("build_request_body(sanitize): {error}"))?;
+    let sanitize_raw =
+        openai_responses::build_request_body(&sanitize_bytes, "sess-sanitize", true, true)
+            .map_err(|error| format!("build_request_body(sanitize): {error}"))?;
     let mut sanitize_body: Value = serde_json::from_slice(&sanitize_raw)
         .map_err(|error| format!("parse sanitize_body: {error}"))?;
     if mutation == CrossProviderParityMutation::ClaudeOpenAiSanitizeDrift
@@ -921,7 +968,10 @@ fn check_claude_openai_wire(
     let mut first_reasoning_pos = None;
     for (pos, item) in sanitize_input.iter().enumerate() {
         let kind = item.get("type").and_then(Value::as_str).unwrap_or("");
-        if kind == "message" && item.get("role").and_then(Value::as_str) == Some("assistant") && first_assistant_text_pos.is_none() {
+        if kind == "message"
+            && item.get("role").and_then(Value::as_str) == Some("assistant")
+            && first_assistant_text_pos.is_none()
+        {
             first_assistant_text_pos = Some(pos);
         }
         if kind == "reasoning" {
@@ -932,16 +982,30 @@ fn check_claude_openai_wire(
                 return Err(format!("reasoning item leaked null content: {item}"));
             }
             if item.get("encrypted_content").is_some_and(Value::is_null) {
-                return Err(format!("reasoning item leaked null encrypted_content: {item}"));
+                return Err(format!(
+                    "reasoning item leaked null encrypted_content: {item}"
+                ));
             }
-            let has_enc = item.get("encrypted_content").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            let has_enc = item
+                .get("encrypted_content")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.is_empty());
             if !has_enc && item.get("id").is_some() {
-                return Err(format!("unbound reasoning item kept id under store=false: {item}"));
+                return Err(format!(
+                    "unbound reasoning item kept id under store=false: {item}"
+                ));
             }
-            if let Some(id) = item.get("id").and_then(Value::as_str) && !seen_reasoning_ids.insert(id.to_owned()) {
+            if let Some(id) = item.get("id").and_then(Value::as_str)
+                && !seen_reasoning_ids.insert(id.to_owned())
+            {
                 return Err(format!("duplicate reasoning item id in input: {id}"));
             }
-            if !has_enc && item.get("summary").and_then(Value::as_array).is_none_or(Vec::is_empty) {
+            if !has_enc
+                && item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .is_none_or(Vec::is_empty)
+            {
                 return Err(format!("empty unbound reasoning item not dropped: {item}"));
             }
         }
@@ -963,12 +1027,23 @@ fn check_claude_openai_wire(
             }
         }
     }
-    if first_assistant_text_pos.is_none() || first_reasoning_pos.is_none() || first_assistant_text_pos >= first_reasoning_pos {
-        return Err(format!("assistant text before reasoning was reordered: text={first_assistant_text_pos:?} reasoning={first_reasoning_pos:?}"));
+    if first_assistant_text_pos.is_none()
+        || first_reasoning_pos.is_none()
+        || first_assistant_text_pos >= first_reasoning_pos
+    {
+        return Err(format!(
+            "assistant text before reasoning was reordered: text={first_assistant_text_pos:?} reasoning={first_reasoning_pos:?}"
+        ));
     }
     let expected_calls = vec!["call_paired_1".to_owned(), "call_orphan_use".to_owned()];
-    if fc_ids != expected_calls || fco_ids.len() != 2 || !fco_ids.contains(&"call_paired_1".to_owned()) || !fco_ids.contains(&"call_orphan_use".to_owned()) {
-        return Err(format!("function_call / function_call_output reconciliation failed: fc={fc_ids:?} fco={fco_ids:?}"));
+    if fc_ids != expected_calls
+        || fco_ids.len() != 2
+        || !fco_ids.contains(&"call_paired_1".to_owned())
+        || !fco_ids.contains(&"call_orphan_use".to_owned())
+    {
+        return Err(format!(
+            "function_call / function_call_output reconciliation failed: fc={fc_ids:?} fco={fco_ids:?}"
+        ));
     }
     *digest = fnv(*digest, &sanitize_raw);
     stats.claude_openai_wire += 1;
@@ -980,13 +1055,12 @@ async fn collect_claude_stream(sse: String, model: &str) -> Result<Vec<StreamEve
     let response = HttpResponse::new(
         StatusCode::OK,
         event_stream(),
-        Box::pin(nanocode_sync::stream::once(async move {
-            Ok(sse.into_bytes())
-        })),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(sse.into_bytes()) },
+        )),
     );
-    let mut stream =
-        openai_responses::stream_response(response, Vec::new(), model.to_owned())
-            .map_err(|error| format!("stream_response init: {error}"))?;
+    let mut stream = openai_responses::stream_response(response, Vec::new(), model.to_owned())
+        .map_err(|error| format!("stream_response init: {error}"))?;
     let mut out = Vec::new();
     while let Some(item) = stream.next().await {
         out.push(item.map_err(|error| format!("stream_response item: {error}"))?);
@@ -1242,12 +1316,9 @@ async fn check_claude_openai_streams(
         empty_headers,
         Box::pin(nanocode_sync::stream::empty()),
     );
-    let mut empty_stream = openai_responses::stream_response(
-        empty_resp,
-        Vec::new(),
-        "gpt-6.2-astra".to_owned(),
-    )
-    .map_err(|error| format!("stream_response failed on empty body: {error}"))?;
+    let mut empty_stream =
+        openai_responses::stream_response(empty_resp, Vec::new(), "gpt-6.2-astra".to_owned())
+            .map_err(|error| format!("stream_response failed on empty body: {error}"))?;
     match empty_stream.next().await {
         Some(Err(error)) if !error.is_transient() => {}
         other => {
@@ -1274,7 +1345,8 @@ async fn run_claude_openai_e2e_one(
     let resume_reply = format!("{model}-cold-resumed-ok");
     let session_id = format!(
         "0190f5a2-7c1e-7000-8000-{:012x}",
-        seed.wrapping_mul(37).wrapping_add(if use_gatelog { 1 } else { 2 })
+        seed.wrapping_mul(37)
+            .wrapping_add(if use_gatelog { 1 } else { 2 })
     );
 
     let transport_1 = Arc::new(ScriptedClaudeTransport::new(vec![
@@ -1381,7 +1453,10 @@ async fn run_claude_openai_e2e_one(
 
     let calls1 = transport_1.captured();
     if calls1.len() != 2 {
-        return Err(format!("claude->{model} expected 2 calls in turn1, got {}", calls1.len()));
+        return Err(format!(
+            "claude->{model} expected 2 calls in turn1, got {}",
+            calls1.len()
+        ));
     }
     for (idx, call) in calls1.iter().enumerate() {
         if call.endpoint != "https://api.openai.com/v1/responses" {
@@ -1394,7 +1469,10 @@ async fn run_claude_openai_e2e_one(
             .headers
             .iter()
             .any(|(k, v)| k == "authorization" && v == "Bearer sk-sim-openai");
-        let has_anth = call.headers.iter().any(|(k, _)| k.starts_with("anthropic-"));
+        let has_anth = call
+            .headers
+            .iter()
+            .any(|(k, _)| k.starts_with("anthropic-"));
         if !has_bearer || has_anth {
             return Err(format!(
                 "claude->{model} call {idx} bad headers: {:?}",
@@ -1402,11 +1480,14 @@ async fn run_claude_openai_e2e_one(
             ));
         }
     }
-    let body2: Value =
-        serde_json::from_str(&calls1[1].body).map_err(|error| format!("parse call2 body: {error}"))?;
+    let body2: Value = serde_json::from_str(&calls1[1].body)
+        .map_err(|error| format!("parse call2 body: {error}"))?;
     if body2.get("model").and_then(Value::as_str) != Some(model)
         || body2.pointer("/reasoning/effort").and_then(Value::as_str) != Some("max")
-        || body2.get("prompt_cache_key").and_then(Value::as_str).is_none()
+        || body2
+            .get("prompt_cache_key")
+            .and_then(Value::as_str)
+            .is_none()
     {
         return Err(format!("claude->{model} call2 wire fields wrong: {body2}"));
     }
@@ -1467,8 +1548,8 @@ async fn run_claude_openai_e2e_one(
             calls2.len()
         ));
     }
-    let body3: Value =
-        serde_json::from_str(&calls2[0].body).map_err(|error| format!("parse call3 body: {error}"))?;
+    let body3: Value = serde_json::from_str(&calls2[0].body)
+        .map_err(|error| format!("parse call3 body: {error}"))?;
     let input3 = body3
         .get("input")
         .and_then(Value::as_array)
@@ -1478,7 +1559,10 @@ async fn run_claude_openai_e2e_one(
             && item.get("encrypted_content").and_then(Value::as_str) == Some(enc_sig.as_str())
     });
     let persisted_reply = calls2[0].body.contains(&first_reply);
-    if !persisted_enc || !persisted_reply || body3.get("model").and_then(Value::as_str) != Some(model) {
+    if !persisted_enc
+        || !persisted_reply
+        || body3.get("model").and_then(Value::as_str) != Some(model)
+    {
         return Err(format!(
             "claude->{model} cold resume lost persisted history/reasoning: enc={persisted_enc} reply={persisted_reply}"
         ));
@@ -1595,7 +1679,7 @@ fn check_codex_anthropic_wire(
                     "call_id": dirty_call_id,
                     "name": "apply_patch",
                     "input": "*** Begin Patch
-*** End Patch"
+        *** End Patch"
                 },
                 {
                     "type": "custom_tool_call_output",
@@ -1633,8 +1717,7 @@ fn check_codex_anthropic_wire(
                     }));
                 }
             }
-            if mutation == CrossProviderParityMutation::CodexAnthropicFreeformDrift
-                && !subscription
+            if mutation == CrossProviderParityMutation::CodexAnthropicFreeformDrift && !subscription
             {
                 freeform_names.clear();
             }
@@ -1643,10 +1726,22 @@ fn check_codex_anthropic_wire(
                 return Err(format!("translated model mismatch: {body}"));
             }
             if body.pointer("/thinking/type").and_then(Value::as_str) != Some("adaptive")
-                || body.pointer("/output_config/effort").and_then(Value::as_str) != Some("max")
+                || body
+                    .pointer("/output_config/effort")
+                    .and_then(Value::as_str)
+                    != Some("max")
+                || body.get("max_tokens").and_then(Value::as_u64) != Some(128_000)
+                || body
+                    .pointer("/context_management/edits/0/type")
+                    .and_then(Value::as_str)
+                    != Some("clear_thinking_20251015")
+                || body
+                    .pointer("/context_management/edits/0/keep")
+                    .and_then(Value::as_str)
+                    != Some("all")
             {
                 return Err(format!(
-                    "thinking/output_config mismatch for {model}: {body}"
+                    "thinking/output_config/max_tokens/context_management mismatch for {model}: {body}"
                 ));
             }
 
@@ -1655,8 +1750,10 @@ fn check_codex_anthropic_wire(
                 .get("system")
                 .and_then(Value::as_array)
                 .is_some_and(|arr| {
-                    arr.iter()
-                        .any(|b| b.pointer("/cache_control/type").and_then(Value::as_str) == Some("ephemeral"))
+                    arr.iter().any(|b| {
+                        b.pointer("/cache_control/type").and_then(Value::as_str)
+                            == Some("ephemeral")
+                    })
                 });
             let last_tool_cached = body
                 .get("tools")
@@ -1709,7 +1806,10 @@ fn check_codex_anthropic_wire(
                 .and_then(Value::as_array)
                 .ok_or_else(|| format!("missing messages for {model}"))?;
             if messages.len() < 3 {
-                return Err(format!("expected >= 3 messages for {model}, got {}", messages.len()));
+                return Err(format!(
+                    "expected >= 3 messages for {model}, got {}",
+                    messages.len()
+                ));
             }
             for pair in messages.windows(2) {
                 if pair[0].get("role") == pair[1].get("role") {
@@ -1738,13 +1838,42 @@ fn check_codex_anthropic_wire(
                 && sanitized_id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-');
-            let reverse_mapped = call_id_map
-                .get(sanitized_id)
-                .map(String::as_str)
-                == Some(dirty_call_id.as_str());
+            let reverse_mapped =
+                call_id_map.get(sanitized_id).map(String::as_str) == Some(dirty_call_id.as_str());
             if !replayed_thinking || !id_valid || !reverse_mapped {
                 return Err(format!(
                     "thinking replay or call_id sanitization failed for {model}: thinking={replayed_thinking} id={sanitized_id:?} valid={id_valid} mapped={reverse_mapped}"
+                ));
+            }
+
+            // Mid-conversation developer message must NOT mutate top-level system (which would bust cache).
+            let mut with_mid_dev = req_payload.clone();
+            if let Some(items) = with_mid_dev.get_mut("input").and_then(Value::as_array_mut) {
+                items.push(json!({
+                    "type": "message",
+                    "role": "developer",
+                    "content": [{ "type": "input_text", "text": "MID_CONVERSATION_DEVELOPER_NOTICE" }]
+                }));
+            }
+            let (mid_body_str, _, _) =
+                codex_anthropic::translate_request(&with_mid_dev.to_string(), subscription)
+                    .map_err(|e| format!("codex->anthropic mid-dev translate failed: {e}"))?;
+            let mid_body: Value = serde_json::from_str(&mid_body_str)
+                .map_err(|e| format!("mid-dev translated body invalid json: {e}"))?;
+            if mid_body.get("system") != body.get("system") {
+                return Err(format!(
+                    "mid-conversation developer message mutated system prompt and busted cache for {model} (sub={subscription})"
+                ));
+            }
+            let mid_msgs_str = mid_body
+                .get("messages")
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if !mid_msgs_str.contains("MID_CONVERSATION_DEVELOPER_NOTICE")
+                || count_cache_control(&mid_body) > 4
+            {
+                return Err(format!(
+                    "mid-conversation developer notice missing from messages or exceeded 4 cache breakpoints for {model}"
                 ));
             }
 
@@ -2118,14 +2247,18 @@ async fn run_codex_anthropic_e2e_one(
     model: &str,
     use_gatelog: bool,
 ) -> Result<u64, String> {
-    let sig = format!("sig_codex_e2e_{}_{seed}", if use_gatelog { "gate" } else { "sql" });
+    let sig = format!(
+        "sig_codex_e2e_{}_{seed}",
+        if use_gatelog { "gate" } else { "sql" }
+    );
     let call_id = format!("toolu_codex_{seed}");
     let tag = format!("codex_{seed}");
     let first_reply = format!("{model}-codex-turn1-ok");
     let resume_reply = format!("{model}-codex-cold-resumed-ok");
     let session_id = format!(
         "0190f5a2-7c1e-7000-8000-{:012x}",
-        seed.wrapping_mul(53).wrapping_add(if use_gatelog { 11 } else { 12 })
+        seed.wrapping_mul(53)
+            .wrapping_add(if use_gatelog { 11 } else { 12 })
     );
 
     let sender_1 = Arc::new(ScriptedCodexSender::new(vec![
@@ -2270,11 +2403,14 @@ async fn run_codex_anthropic_e2e_one(
         }
     }
 
-    let body2: Value =
-        serde_json::from_str(&calls1[1].body).map_err(|error| format!("parse codex call2: {error}"))?;
+    let body2: Value = serde_json::from_str(&calls1[1].body)
+        .map_err(|error| format!("parse codex call2: {error}"))?;
     if body2.get("model").and_then(Value::as_str) != Some(model)
         || body2.pointer("/thinking/type").and_then(Value::as_str) != Some("adaptive")
-        || body2.pointer("/output_config/effort").and_then(Value::as_str) != Some("max")
+        || body2
+            .pointer("/output_config/effort")
+            .and_then(Value::as_str)
+            != Some("max")
         || count_cache_control(&body2) > 4
     {
         return Err(format!("codex->{model} call2 wire fields wrong: {body2}"));
@@ -2351,9 +2487,9 @@ fn check_model_selection_matrix(
     for model in models {
         for backend in &backends {
             let selection = ModelSelection::new(backend.clone(), model);
-            selection
-                .validate()
-                .map_err(|error| format!("ModelSelection::validate({backend:?}, {model}): {error}"))?;
+            selection.validate().map_err(|error| {
+                format!("ModelSelection::validate({backend:?}, {model}): {error}")
+            })?;
             if !selection.supports_thinking(Thinking::Max) {
                 return Err(format!(
                     "ModelSelection({backend:?}, {model}) does not support Thinking::Max"
@@ -2409,7 +2545,8 @@ fn run_checks(
                 inner_digest = fnv(inner_digest, &d4.to_le_bytes());
 
                 let d5 = run_codex_anthropic_e2e_one(seed, &clock, "claude-opus-5-5", true).await?;
-                let d6 = run_codex_anthropic_e2e_one(seed, &clock, "claude-opus-5-5", false).await?;
+                let d6 =
+                    run_codex_anthropic_e2e_one(seed, &clock, "claude-opus-5-5", false).await?;
                 inner_digest = fnv(inner_digest, &d5.to_le_bytes());
                 inner_digest = fnv(inner_digest, &d6.to_le_bytes());
 
@@ -2423,13 +2560,14 @@ fn run_checks(
         });
         let ended = executor.run(vec![task], Some(clock.now_ns() + RUN_LIMIT_NS));
         while !host::spawned().is_empty() {}
-        let (async_digest, c_stream, c_e2e, x_stream, x_e2e) = async_result
-            .into_inner()
-            .ok_or_else(|| {
+        let (async_digest, c_stream, c_e2e, x_stream, x_e2e) =
+            async_result.into_inner().ok_or_else(|| {
                 format!("cross_provider_parity async task did not finish: ended={ended:?}")
             })??;
         if ended != Ended::Finished {
-            return Err(format!("cross_provider_parity executor ended with {ended:?}"));
+            return Err(format!(
+                "cross_provider_parity executor ended with {ended:?}"
+            ));
         }
 
         stats.claude_openai_stream += c_stream;
@@ -2509,7 +2647,10 @@ pub fn report(
     }
 }
 
-async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>) -> Result<u64, String> {
+async fn check_pi_pinned_hand_adapter_and_breaker(
+    seed: u64,
+    clock: &Arc<Clock>,
+) -> Result<u64, String> {
     use nanocode::pi::{OpenAiEndpoint, PiBuilder, PiHarness};
     use nanocode_http::{
         StatusCode,
@@ -2728,13 +2869,19 @@ async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>)
         .await
         .map_err(|e| format!("run pi adapter turn: {e}"))?;
     if turn.final_message != "done-via-adapter" {
-        return Err(format!("unexpected pi adapter final message: {}", turn.final_message));
+        return Err(format!(
+            "unexpected pi adapter final message: {}",
+            turn.final_message
+        ));
     }
     let advertised = seen_tools.get();
     let first_tools = advertised
         .first()
         .ok_or_else(|| "pi adapter sent no tool specs".to_owned())?;
-    if first_tools.iter().any(|name| name == "hands" || name == "Bash") {
+    if first_tools
+        .iter()
+        .any(|name| name == "hands" || name == "Bash")
+    {
         return Err(format!("pi adapter leaked hands/Bash: {first_tools:?}"));
     }
     for expected in ["read", "bash", "edit", "write"] {
@@ -2747,7 +2894,9 @@ async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>)
         .iter()
         .any(|c| c.starts_with("Bash:") && c.contains("echo hi") && c.contains("5000"))
     {
-        return Err(format!("pi bash call did not translate to Bash(timeout=5000): {calls:?}"));
+        return Err(format!(
+            "pi bash call did not translate to Bash(timeout=5000): {calls:?}"
+        ));
     }
 
     let empty_tools = nanocode::Tools::builder()
@@ -2798,7 +2947,9 @@ async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>)
     }
     let rounds = breaker_sender.turn.load(Ordering::Relaxed);
     if rounds != 8 {
-        return Err(format!("pi circuit breaker must stop at 8 rounds, ran {rounds}"));
+        return Err(format!(
+            "pi circuit breaker must stop at 8 rounds, ran {rounds}"
+        ));
     }
     if breaker_seen
         .get()
@@ -2808,5 +2959,8 @@ async fn check_pi_pinned_hand_adapter_and_breaker(seed: u64, clock: &Arc<Clock>)
         return Err("pi with empty ToolRuntime must not advertise fake builtin tools".to_owned());
     }
 
-    Ok(fnv(seed ^ 0x5069_6164, b"pi_pinned_hand_adapter_and_breaker_ok"))
+    Ok(fnv(
+        seed ^ 0x5069_6164,
+        b"pi_pinned_hand_adapter_and_breaker_ok",
+    ))
 }

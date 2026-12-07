@@ -265,9 +265,13 @@ pub fn default_max_output_tokens(model: &str) -> u32 {
     let lower = model.to_ascii_lowercase();
     if lower.contains("claude-opus-5")
         || lower.contains("claude-sonnet-5")
+        || lower.contains("claude-fable-5")
         || lower.contains("fable-5")
+        || lower.contains("claude-mythos-5")
+        || lower.contains("claude-opus-4-6")
+        || lower.contains("claude-sonnet-4-6")
     {
-        64_000
+        128_000
     } else {
         32_000
     }
@@ -319,9 +323,7 @@ pub fn canonicalize_json(value: Value) -> Value {
             }
             Value::Object(sorted)
         }
-        Value::Array(items) => {
-            Value::Array(items.into_iter().map(canonicalize_json).collect())
-        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
         other => other,
     }
 }

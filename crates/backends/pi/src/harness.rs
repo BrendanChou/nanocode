@@ -1,6 +1,6 @@
+use crate::anthropic::AnthropicEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
-use crate::anthropic::AnthropicEndpoint;
 use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
 use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
 use crate::extract::PiExtract;
@@ -21,6 +21,7 @@ use nanocode_agent_core::{
 use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
+use nanocode_tool_host::deadline::Deadline;
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_tool_host::{ToolExposure, Tools};
 use std::path::PathBuf;
@@ -49,11 +50,7 @@ impl AgentFactory for UnsupportedFactory {
         _parent: AgentHandle,
         _request: ForkRequest,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "fork",
-            })
-        })
+        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
     }
 }
 
@@ -167,6 +164,7 @@ pub struct PiHarness {
     context_window_tokens: Option<u64>,
     auto_compact_window_tokens: Option<u64>,
     headless: bool,
+    deadline: Option<Deadline>,
 }
 
 impl PiHarness {
@@ -246,6 +244,12 @@ impl PiHarness {
     #[must_use]
     pub const fn headless(mut self, headless: bool) -> Self {
         self.headless = headless;
+        self
+    }
+
+    #[must_use]
+    pub const fn deadline(mut self, deadline: Deadline) -> Self {
+        self.deadline = Some(deadline);
         self
     }
 }
@@ -336,13 +340,11 @@ impl RuntimeBackend for PiHarness {
                         let store = state.shared_store();
                         let facts = state.facts();
                         let initial_fold = match &facts {
-                            Some(log) => {
-                                Some(
-                                    fold_facts::<PiFold>(log.as_ref())
-                                        .await
-                                        .map_err(|error| agent_error(error.into()))?,
-                                )
-                            }
+                            Some(log) => Some(
+                                fold_facts::<PiFold>(log.as_ref())
+                                    .await
+                                    .map_err(|error| agent_error(error.into()))?,
+                            ),
                             None => None,
                         };
                         if state.facts_only() && facts.is_some() {
@@ -429,11 +431,7 @@ impl RuntimeBackend for PiHarness {
             };
 
             let selected_tools = services
-                .prepare_tools(
-                    &handle,
-                    selected_tools,
-                    durable_store,
-                )
+                .prepare_tools(&handle, selected_tools, durable_store)
                 .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
 
             let selected_tools = selected_tools
@@ -447,7 +445,10 @@ impl RuntimeBackend for PiHarness {
             let tool_runtime =
                 ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
 
-            let anthropic = harness.anthropic.clone().or_else(default_anthropic_endpoint);
+            let anthropic = harness
+                .anthropic
+                .clone()
+                .or_else(default_anthropic_endpoint);
             let openai = harness.openai.clone().or_else(default_openai_endpoint);
             let sender = match harness.sender.clone() {
                 Some(sender) => Some(sender),
@@ -469,6 +470,8 @@ impl RuntimeBackend for PiHarness {
                 max_output_tokens: harness.max_output_tokens,
                 context_window: harness.context_window_tokens,
                 auto_compact_window: harness.auto_compact_window_tokens,
+                headless: harness.headless,
+                deadline: harness.deadline,
                 append_system_prompt,
                 anthropic,
                 anthropic_sender,

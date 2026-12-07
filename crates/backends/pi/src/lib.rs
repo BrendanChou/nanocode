@@ -9,7 +9,10 @@ pub mod prompts;
 pub mod tools;
 pub mod types;
 
-pub use anthropic::{AnthropicEndpoint, DEFAULT_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_VERSION};
+pub use anthropic::{
+    AnthropicEndpoint, AnthropicRequestOptions, DEFAULT_ANTHROPIC_BASE_URL,
+    DEFAULT_ANTHROPIC_BETAS, DEFAULT_ANTHROPIC_VERSION, SUBSCRIPTION_ANTHROPIC_BETAS,
+};
 pub use durability::{FAMILY, FORMAT, PiCheckpointFormat, PiCheckpointPayload};
 pub use extract::PiExtract;
 pub use fold::{PiDecision, PiFold};
@@ -17,11 +20,15 @@ pub use harness::{DEFAULT_MODEL, PiHarness, native_sender};
 pub use nanocode_backend_pi_tools::{
     BASH_DESCRIPTION, DEFAULT_MAX_BYTES, DEFAULT_MAX_LINES, EDIT_DESCRIPTION, EditItem, LocalFiles,
     NAMES, READ_DESCRIPTION, ReadOutput, ToolRunOutput, TruncatedBy, TruncationResult,
-    WRITE_DESCRIPTION, apply_edits, description, expand_path, format_size, normalize_for_fuzzy_match,
-    parameters, prepare_edit_arguments, prompt_guidelines, prompt_snippet, resolve_to_cwd,
-    truncate_head, truncate_string_to_bytes_from_end, truncate_tail,
+    WRITE_DESCRIPTION, apply_edits, description, expand_path, format_size,
+    normalize_for_fuzzy_match, parameters, prepare_edit_arguments, prompt_guidelines,
+    prompt_snippet, resolve_to_cwd, truncate_head, truncate_string_to_bytes_from_end,
+    truncate_tail,
 };
-pub use openai::{DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_BASE_URL, OpenAiEndpoint, OpenAiRequestOptions};
+pub use nanocode_tool_host::deadline::Deadline;
+pub use openai::{
+    DEFAULT_CODEX_BASE_URL, DEFAULT_OPENAI_BASE_URL, OpenAiEndpoint, OpenAiRequestOptions,
+};
 pub use prompts::{
     ADDITIONAL_TOOLS_NOTE, ContextFile, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_RESERVE_TOKENS,
     ExtraToolPrompt, PREAMBLE, SUMMARIZATION_PROMPT, SUMMARIZATION_SYSTEM_PROMPT,

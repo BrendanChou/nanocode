@@ -1457,6 +1457,49 @@ fn check_extended_parity(
             "Claude effort_updates beta drifted from upstream per-turn-control-2026-07-01 (got {effort_beta:?})"
         ));
     }
+
+    let mut req_api_thinking = req_release.clone();
+    req_api_thinking.thinking = Some(json!({ "type": "adaptive", "display": "omitted" }));
+    req_api_thinking.context_management = Some(json!({
+        "edits": [{ "type": "clear_thinking_20251015", "keep": "all" }]
+    }));
+    let wire_api_thinking = profile_api
+        .view()
+        .prepare_cached_wire_stamped(
+            &req_api_thinking,
+            &[Message::text(
+                Role::User,
+                format!("api thinking seed {seed}"),
+            )],
+            true,
+            None,
+            None,
+        )
+        .map_err(|e| format!("prepare wire_api_thinking: {e}"))?;
+    let api_thinking_headers = messages_headers(
+        HeaderMap::new(),
+        &wire_api_thinking,
+        None,
+        "sk-ant-api03-test",
+        false,
+    )
+    .map_err(|e| format!("api_thinking messages_headers: {e}"))?;
+    let api_thinking_beta = api_thinking_headers
+        .get("anthropic-beta")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    for required in [
+        "interleaved-thinking-2025-05-14",
+        "thinking-token-count-2026-05-13",
+        "effort-2025-11-24",
+        "context-management-2025-06-27",
+    ] {
+        if !api_thinking_beta.contains(required) {
+            return Err(format!(
+                "API-key thinking request missing required beta {required:?} (got {api_thinking_beta:?})"
+            ));
+        }
+    }
     if nanocode::claude::upstream::VERSION != "2.1.337"
         || nanocode::claude::subscription_wire::CLAUDE_CODE_VERSION != "2.1.337"
         || nanocode::claude::subscription_wire::CLAUDE_CODE_SDK_VERSION != "0.128.0"

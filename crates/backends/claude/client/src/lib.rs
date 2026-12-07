@@ -3904,6 +3904,17 @@ pub fn messages_headers(
             }
         }
     }
+    if wire.thinking {
+        for beta in [
+            "interleaved-thinking-2025-05-14",
+            "thinking-token-count-2026-05-13",
+            "effort-2025-11-24",
+        ] {
+            if !betas.contains(&beta) {
+                betas.push(beta);
+            }
+        }
+    }
     if wire.context_management && !betas.contains(&"context-management-2025-06-27") {
         betas.push("context-management-2025-06-27");
     }
@@ -4367,17 +4378,20 @@ fn spawn_joined_pipeline(
                             && ext0.spilled_blob().is_none()
                             && let Some((section, _)) = ext0.section_frame()
                         {
-                            let same_prev = last_section.as_ref().is_some_and(|prev| match (prev, &section) {
-                                (
-                                    nanocode_sync::SectionBytes::Paged(a),
-                                    nanocode_sync::SectionBytes::Paged(b),
-                                ) => Arc::ptr_eq(a, b),
-                                (
-                                    nanocode_sync::SectionBytes::Whole(a),
-                                    nanocode_sync::SectionBytes::Whole(b),
-                                ) => Arc::ptr_eq(a, b),
-                                _ => false,
-                            });
+                            let same_prev =
+                                last_section
+                                    .as_ref()
+                                    .is_some_and(|prev| match (prev, &section) {
+                                        (
+                                            nanocode_sync::SectionBytes::Paged(a),
+                                            nanocode_sync::SectionBytes::Paged(b),
+                                        ) => Arc::ptr_eq(a, b),
+                                        (
+                                            nanocode_sync::SectionBytes::Whole(a),
+                                            nanocode_sync::SectionBytes::Whole(b),
+                                        ) => Arc::ptr_eq(a, b),
+                                        _ => false,
+                                    });
                             if !same_prev {
                                 carry = None;
                                 last_section = Some(section.clone());
@@ -4595,9 +4609,9 @@ fn spawn_joined_pipeline(
                 if !sealed.is_empty() && !send(nanocode_bytes::Bytes::from_static(b",")) {
                     return;
                 }
-                if !send(nanocode_bytes::Bytes::from_owner(JoinedChunk::MessagesTail(
-                    Arc::clone(&joined.messages_tail),
-                ))) {
+                if !send(nanocode_bytes::Bytes::from_owner(
+                    JoinedChunk::MessagesTail(Arc::clone(&joined.messages_tail)),
+                )) {
                     return;
                 }
             }
@@ -4627,7 +4641,9 @@ impl transport::layer::BodySource for JoinedSource {
                     context: &mut std::task::Context<'_>,
                 ) -> std::task::Poll<Option<Self::Item>> {
                     match self.get_mut().0.poll_recv(context) {
-                        std::task::Poll::Ready(Some(bytes)) => std::task::Poll::Ready(Some(Ok(bytes))),
+                        std::task::Poll::Ready(Some(bytes)) => {
+                            std::task::Poll::Ready(Some(Ok(bytes)))
+                        }
                         std::task::Poll::Ready(None) => std::task::Poll::Ready(None),
                         std::task::Poll::Pending => std::task::Poll::Pending,
                     }
@@ -4940,7 +4956,6 @@ impl PreparedWire {
             "messages_v1"
         }
     }
-
 }
 
 struct WireBody {
