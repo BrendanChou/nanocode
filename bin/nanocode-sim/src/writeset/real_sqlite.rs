@@ -224,6 +224,7 @@ struct Root {
 struct GateRow {
     body: Arc<[u8]>,
     chunks: Option<Arc<[u8]>>,
+    root: Option<i64>,
 }
 
 #[derive(Clone, Default)]
@@ -233,6 +234,7 @@ struct Tables {
     gates: BTreeMap<i64, GateRow>,
     spill: BTreeMap<(i64, i64), Arc<[u8]>>,
     spill_table: bool,
+    root_column: bool,
     templates: BTreeMap<Vec<u8>, Arc<[u8]>>,
 }
 
@@ -355,6 +357,8 @@ enum Statement {
     Create,
     CreateSpill,
     SpillPresent,
+    RootPresent,
+    AddRoot,
     ReadFormat,
     FormatAbsent,
     WriteFormat,
@@ -403,6 +407,10 @@ impl Statement {
             Self::CreateSpill
         } else if sql.starts_with("CREATE TABLE") {
             Self::Create
+        } else if sql.contains("FROM sqlite_master") && sql.contains("'mws_gate'") {
+            Self::RootPresent
+        } else if sql.starts_with("ALTER TABLE mws_gate ADD COLUMN root") {
+            Self::AddRoot
         } else if sql.contains("FROM sqlite_master") {
             Self::SpillPresent
         } else if sql.starts_with("SELECT CAST(version AS TEXT) FROM nanocode_formats") {
@@ -419,15 +427,15 @@ impl Statement {
             Self::MoveRootSole
         } else if sql.starts_with("UPDATE mws_root SET root = CAST(?3") {
             Self::MoveRoot
-        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks) SELECT") {
+        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks, root) SELECT") {
             Self::Gate
-        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks) VALUES") {
+        } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks, root) VALUES") {
             Self::SoleGate
         } else if sql.starts_with("INSERT INTO mws_spill (gate, piece, body) SELECT") {
             Self::Spill
         } else if sql.starts_with("INSERT INTO mws_spill (gate, piece, body) VALUES") {
             Self::SoleSpill
-        } else if sql.starts_with("SELECT CAST((CASE WHEN m.root") {
+        } else if sql.starts_with("SELECT CAST(coalesce(g.root, m.root)") {
             Self::Head
         } else if sql.contains("json_each") && sql.contains("mws_spill") {
             Self::Spilled
@@ -436,7 +444,7 @@ impl Statement {
         } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.ends_with("DESC LIMIT 1") {
             Self::LiveTip
         } else if sql.starts_with("SELECT CAST(g.id - m.slot")
-            && sql.contains("END), CAST(?3")
+            && sql.contains("m.root), CAST(?3")
         {
             if sql.contains("?4") {
                 Self::LiveRange
@@ -517,15 +525,12 @@ fn list(text: &str) -> Vec<i64> {
 
 impl Tables {
     fn root_of(&self, root: &Root) -> i64 {
-        if root.root == 0 {
-            return 0;
-        }
         let base = root.slot * SPAN;
         self.gates
-            .range(base + root.root..base + SPAN)
-            .rev()
-            .find(|(_, gate)| compaction_row(&gate.body))
-            .map_or(root.root, |(id, _)| id - base)
+            .range(base..base + SPAN)
+            .next_back()
+            .and_then(|(_, gate)| gate.root)
+            .unwrap_or(root.root)
     }
 
     fn last(&self, slot: i64) -> i64 {
@@ -540,7 +545,13 @@ impl Tables {
         (self.last(root.slot) == root.slot * SPAN + at - 1).then_some(root.slot)
     }
 
-    fn insert_gate(&mut self, id: i64, body: Vec<u8>, inline: Vec<u8>) -> Result<(), StoreError> {
+    fn insert_gate(
+        &mut self,
+        id: i64,
+        body: Vec<u8>,
+        inline: Vec<u8>,
+        root: i64,
+    ) -> Result<(), StoreError> {
         if self.gates.contains_key(&id) {
             return Err(StoreError::Backend(UNIQUE_GATE.to_owned()));
         }
@@ -550,6 +561,7 @@ impl Tables {
             GateRow {
                 body: Arc::from(body),
                 chunks,
+                root: Some(root),
             },
         );
         Ok(())
@@ -607,6 +619,16 @@ impl Tables {
             Statement::SpillPresent => Ok(vec![vec![Cell::Text(
                 u8::from(self.spill_table).to_string(),
             )]]),
+            Statement::RootPresent => Ok(vec![vec![Cell::Text(
+                u8::from(self.root_column).to_string(),
+            )]]),
+            Statement::AddRoot if self.root_column => Err(StoreError::Backend(
+                "duplicate column name: root".to_owned(),
+            )),
+            Statement::AddRoot => {
+                self.root_column = true;
+                Ok(Vec::new())
+            }
             Statement::Spill
             | Statement::SoleSpill
             | Statement::Spilled
@@ -728,7 +750,7 @@ impl Tables {
                     return Ok(Vec::new());
                 };
                 let id = slot * SPAN + at;
-                self.insert_gate(id, params.blob(3), params.blob(4))?;
+                self.insert_gate(id, params.blob(3), params.blob(4), params.int(5))?;
                 Ok(vec![vec![Cell::Text(id.to_string())]])
             }
             Statement::SoleGate => {
@@ -740,7 +762,7 @@ impl Tables {
                         "NOT NULL constraint failed: mws_gate.body".to_owned(),
                     ));
                 }
-                let answer = self.insert_gate(id, params.blob(1), params.blob(2));
+                let answer = self.insert_gate(id, params.blob(1), params.blob(2), params.int(3));
                 if answer.is_err() {
                     points.insert("sqlite_duplicate_id");
                 }
@@ -1430,6 +1452,7 @@ impl Sim<'_> {
                         GateRow {
                             body,
                             chunks: gate.chunks.clone(),
+                            root: gate.root,
                         },
                     )
                 })
@@ -2564,8 +2587,4 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     }
 
     Ok(())
-}
-
-fn compaction_row(body: &[u8]) -> bool {
-    !matches!(body.first(), Some(0x44 | 0x45)) && body.get(1).is_some_and(|flags| flags & 3 == 2)
 }

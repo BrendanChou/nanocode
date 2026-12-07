@@ -55,6 +55,7 @@ async fn dump_from_host(
 ) -> Result<DumpStats, StoreError> {
     let sessions = select_sessions(host, session_filter).await?;
     let gates = SqlGates::reader(Arc::clone(host))?;
+    gates.carry_roots().await?;
     let mut stats = DumpStats::default();
     for session_id in sessions {
         let count = dump_session(&gates, &session_id, out).await?;

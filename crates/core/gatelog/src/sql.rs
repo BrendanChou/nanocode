@@ -331,6 +331,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             return Err(invalid("a sole writer's gate layout runs only on SQLite"));
         }
         migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
+        crate::sqlite::carry_roots(host.as_ref()).await?;
         let rows = if host.binary_rows() {
             Rows::Binary
         } else {
@@ -483,6 +484,10 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if let Some(local) = &self.row_reader {
             retire_one(local);
         }
+    }
+
+    pub async fn carry_roots(&self) -> Result<(), StoreError> {
+        crate::sqlite::carry_roots(self.host.as_ref()).await
     }
 
     pub async fn forget(&self, session: &Session) -> Result<bool, StoreError> {
