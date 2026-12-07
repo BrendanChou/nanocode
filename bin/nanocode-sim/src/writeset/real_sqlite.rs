@@ -427,16 +427,16 @@ impl Statement {
             Self::Spill
         } else if sql.starts_with("INSERT INTO mws_spill (gate, piece, body) VALUES") {
             Self::SoleSpill
-        } else if sql.starts_with("SELECT CAST(m.root AS TEXT)") {
+        } else if sql.starts_with("SELECT CAST((CASE WHEN m.root") {
             Self::Head
         } else if sql.contains("json_each") && sql.contains("mws_spill") {
             Self::Spilled
         } else if sql.contains("json_each") && sql.contains("g.chunks") {
             Self::Chunked
-        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.contains("DESC LIMIT 1") {
+        } else if sql.starts_with("SELECT CAST(g.id - m.slot") && sql.ends_with("DESC LIMIT 1") {
             Self::LiveTip
         } else if sql.starts_with("SELECT CAST(g.id - m.slot")
-            && sql.contains("max(m.root, CAST(?3")
+            && sql.contains("END), CAST(?3")
         {
             if sql.contains("?4") {
                 Self::LiveRange
@@ -516,6 +516,18 @@ fn list(text: &str) -> Vec<i64> {
 }
 
 impl Tables {
+    fn root_of(&self, root: &Root) -> i64 {
+        if root.root == 0 {
+            return 0;
+        }
+        let base = root.slot * SPAN;
+        self.gates
+            .range(base + root.root..base + SPAN)
+            .rev()
+            .find(|(_, gate)| compaction_row(&gate.body))
+            .map_or(root.root, |(id, _)| id - base)
+    }
+
     fn last(&self, slot: i64) -> i64 {
         self.gates
             .range(slot * SPAN..(slot + 1) * SPAN)
@@ -765,7 +777,7 @@ impl Tables {
                     Cell::Blob(Arc::from(&gate.body[tail..]))
                 });
                 Ok(vec![vec![
-                    Cell::Int(root.root),
+                    Cell::Int(self.root_of(root)),
                     Cell::Int(last - root.slot * SPAN),
                     check,
                     Cell::Text(root.id.clone()),
@@ -788,7 +800,7 @@ impl Tables {
                     return Ok(Vec::new());
                 };
                 let base = root.slot * SPAN;
-                let floor = root.root.max(1);
+                let floor = self.root_of(root).max(1);
                 let (from, until) = match kind {
                     Statement::LiveAfter => (floor.max(params.int(2) + 1), SPAN - 1),
                     Statement::LiveRange | Statement::GatesAfter => {
@@ -2552,4 +2564,8 @@ async fn check_at_risk_and_busy_dst(run: &mut Run) -> Result<(), String> {
     }
 
     Ok(())
+}
+
+fn compaction_row(body: &[u8]) -> bool {
+    !matches!(body.first(), Some(0x44 | 0x45)) && body.get(1).is_some_and(|flags| flags & 3 == 2)
 }
