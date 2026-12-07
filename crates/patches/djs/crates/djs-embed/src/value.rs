@@ -393,6 +393,17 @@ impl<'a> ValueRef<'a> {
         Ok(b.finish())
     }
 
+    /// Walks plain JS values directly into a JsonSink with exact JSON.stringify semantics,
+    /// without intermediate JSON text formatting. Returns Ok(false) if the value is omitted
+    /// (e.g. undefined or Symbol), or Err(StringifyError::Slow) if JS execution is
+    /// required (toJSON, getters, Proxy, Date, etc.).
+    pub fn visit_json<S: djs_core::json::JsonSink>(
+        &self,
+        sink: &mut S,
+    ) -> Result<bool, djs_core::json::StringifyError> {
+        djs_core::json::visit_plain(self.heap, self.raw, sink)
+    }
+
     /// The JS type: `"undefined"`, `"object"`, `"function"`, ... as `typeof` says.
     pub fn type_name(&self) -> &'static str {
         use djs_core::value::Kind;

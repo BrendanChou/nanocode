@@ -307,29 +307,34 @@ fn scan_string<const E: u8>(
     if E == UTF16 {
         return scan_rest::<E>(b, p, quote, p, 0, false);
     }
-    let n = units_len::<E>(b);
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let n = b.len();
     let start = p;
-    let mut len: u64 = 0;
-    let mut two_byte = false;
+    while p + 8 <= n {
+        let w = u64::from_le_bytes(b[p..p + 8].try_into().unwrap());
+        let m = super::escape_mask8(w) | if E == UTF8 { w & HIGH } else { 0 };
+        if m == 0 {
+            p += 8;
+            continue;
+        }
+        p += (m.trailing_zeros() >> 3) as usize;
+        break;
+    }
     loop {
         if p >= n {
             return fail(Msg::EndOfInput, quote);
         }
-        let c = peek::<E>(b, p);
+        let c = b[p];
         p += 1;
         match c {
-            0x22 => break,
+            b'"' => break,
             0x00..=0x1F => return fail(Msg::BadControl, p - 1),
-            // The first escape or (UTF-8) multi-byte sequence: the rest of the string
-            // out of line (0129), so that this loop stays as short strings want it.
-            0x5C => return scan_one(b, p - 1, quote, start, E == UTF8, dec),
-            _ if E == UTF8 && c >= 0x80 => return scan_one(b, p - 1, quote, start, true, dec),
-            _ => {
-                two_byte |= c > 0xFF;
-                len += 1;
-            }
+            b'\\' => return scan_one(b, p - 1, quote, start, E == UTF8, dec),
+            0x80..=0xFF if E == UTF8 => return scan_one(b, p - 1, quote, start, true, dec),
+            _ => {}
         }
     }
+    let len = (p - 1 - start) as u64;
     if len > MAX_LEN as u64 {
         return Err(Fail::Heap(HeapError::StringTooLong));
     }
@@ -337,7 +342,7 @@ fn scan_string<const E: u8>(
         start,
         end: p - 1,
         len: len as u32,
-        two_byte,
+        two_byte: false,
         escaped: false,
     };
     Ok((tok, p))
@@ -664,7 +669,12 @@ fn write_string<const E: u8>(b: &[u8], s: &StrTok, dst: &mut [u8], two_byte: boo
     debug_assert_eq!(k, dst.len());
 }
 
+const POW10: [f64; 16] = [
+    1e0, 1e1, 1e2, 1e3, 1e4, 1e5, 1e6, 1e7, 1e8, 1e9, 1e10, 1e11, 1e12, 1e13, 1e14, 1e15,
+];
+
 /// Lexes a number at `start` (a `-` or a digit), as QuickJS' `json_parse_number`.
+#[inline]
 fn lex_number<const E: u8>(b: &[u8], start: usize) -> Result<(f64, usize), Fail> {
     let mut p = start;
     let neg = peek::<E>(b, p) == 0x2D;
@@ -685,23 +695,35 @@ fn lex_number<const E: u8>(b: &[u8], start: usize) -> Result<(f64, usize), Fail>
     }
     let int_start = p;
     let mut int: u64 = 0;
-    while is_digit(peek::<E>(b, p)) {
-        int = int
-            .wrapping_mul(10)
-            .wrapping_add((peek::<E>(b, p) - 0x30) as u64);
+    loop {
+        let c = peek::<E>(b, p);
+        if !is_digit(c) {
+            break;
+        }
+        int = int.wrapping_mul(10).wrapping_add((c - 0x30) as u64);
         p += 1;
     }
     let int_digits = p - int_start;
-    let mut simple = int_digits <= 15;
+    let mut frac_digits = 0usize;
+    let mut has_exp = false;
     if peek::<E>(b, p) == 0x2E {
         p += 1;
-        if !is_digit(peek::<E>(b, p)) {
+        let frac_start = p;
+        let d = peek::<E>(b, p);
+        if !is_digit(d) {
             return fail(Msg::UnterminatedFraction, p);
         }
-        while is_digit(peek::<E>(b, p)) {
+        int = int.wrapping_mul(10).wrapping_add((d - 0x30) as u64);
+        p += 1;
+        loop {
+            let c = peek::<E>(b, p);
+            if !is_digit(c) {
+                break;
+            }
+            int = int.wrapping_mul(10).wrapping_add((c - 0x30) as u64);
             p += 1;
         }
-        simple = false;
+        frac_digits = p - frac_start;
     }
     if matches!(peek::<E>(b, p), 0x65 | 0x45) {
         p += 1;
@@ -714,11 +736,14 @@ fn lex_number<const E: u8>(b: &[u8], start: usize) -> Result<(f64, usize), Fail>
         while is_digit(peek::<E>(b, p)) {
             p += 1;
         }
-        simple = false;
+        has_exp = true;
     }
-    if simple {
-        // Exact: fewer than 2^53.
-        let v = int as f64;
+    if !has_exp && int_digits + frac_digits <= 15 {
+        let v = if frac_digits == 0 {
+            int as f64
+        } else {
+            (int as f64) / POW10[frac_digits]
+        };
         return Ok((if neg { -v } else { v }, p));
     }
     // The token is ASCII; hand it to the shared decimal parser (correctly rounded, D1041).
@@ -847,17 +872,31 @@ fn src_bytes<'s>(heap: &'s Heap, src: &Src<'s>) -> &'s [u8] {
 struct Frame {
     is_obj: bool,
     keys: usize,
+    raw_keys: usize,
     values: usize,
+    spec_shape: u32,
+    spec_idx: u32,
+    spec_ok: bool,
+}
+
+#[derive(Default)]
+struct ShapeHint {
+    shape: u32,
+    raw_keys: Vec<(u32, u32)>,
+    atoms: Vec<Atom>,
 }
 
 const KEY_CACHE: usize = 64;
+const STR_CACHE: usize = 128;
+const STR_INTERN_MAX_LEN: u32 = 32;
 
 #[derive(Default)]
 pub struct Scratch {
     dec: Vec<u8>,
     key_buf: Vec<u16>,
     keys: Vec<Atom>,
-    shapes: Vec<u32>,
+    raw_keys: Vec<(u32, u32)>,
+    shapes: Vec<ShapeHint>,
     stack: Vec<Frame>,
     values: Vec<Value>,
 }
@@ -870,21 +909,17 @@ struct Parser<'a, 'o> {
     dec: Vec<u8>,
     stack: Vec<Frame>,
     keys: Vec<Atom>,
+    raw_keys: Vec<(u32, u32)>,
     values: Vec<Value>,
     key_buf: Vec<u16>,
-    /// Direct-mapped cache from the raw bytes of an escape-free key to its atom. Arrays of
-    /// similar objects repeat keys constantly; a hit skips decoding, hashing and the atom
-    /// table lookup. Entries are byte ranges of the source, which does not move while
-    /// the parse runs (0116: a copy of each key was an allocation per distinct key per
-    /// parse).
     key_cache: [(u32, u32, Atom); KEY_CACHE],
-    /// The parent and offset string values may be slices of (a long one-byte input).
+    str_cache: [(u32, u32, Str); STR_CACHE],
     slices: Option<(u32, u32)>,
-    shapes: Vec<u32>,
+    shapes: Vec<ShapeHint>,
 }
 
 #[inline]
-fn cache_slot(raw: &[u8]) -> usize {
+fn cache_hash(raw: &[u8]) -> usize {
     let n = raw.len();
     let h = match n {
         0 => 0,
@@ -894,14 +929,29 @@ fn cache_slot(raw: &[u8]) -> usize {
             .wrapping_add(raw[n - 1] as u32 * 131)
             .wrapping_add(raw[n / 2] as u32 * 1031),
     };
-    (h as usize ^ (h as usize >> 6)) % KEY_CACHE
+    h as usize ^ (h as usize >> 6)
+}
+
+#[inline]
+fn cache_slot(raw: &[u8]) -> usize {
+    cache_hash(raw) & (KEY_CACHE - 1)
+}
+
+#[inline]
+fn str_cache_slot(raw: &[u8]) -> usize {
+    cache_hash(raw) & (STR_CACHE - 1)
 }
 
 impl<'a, 'o> Parser<'a, 'o> {
     fn new(heap: &'a mut Heap, src: Src<'a>, opts: &'o ParseOptions) -> Self {
         let mut s = core::mem::take(&mut heap.json_scratch);
         s.keys.clear();
-        s.shapes.clear();
+        s.raw_keys.clear();
+        for h in &mut s.shapes {
+            h.shape = 0;
+            h.raw_keys.clear();
+            h.atoms.clear();
+        }
         s.stack.clear();
         s.values.clear();
         Parser {
@@ -912,9 +962,11 @@ impl<'a, 'o> Parser<'a, 'o> {
             dec: s.dec,
             stack: s.stack,
             keys: s.keys,
+            raw_keys: s.raw_keys,
             values: s.values,
             key_buf: s.key_buf,
             key_cache: [(0, 0, Atom::NULL); KEY_CACHE],
+            str_cache: [(0, 0, Str(0)); STR_CACHE],
             slices: None,
             shapes: s.shapes,
         }
@@ -925,6 +977,7 @@ impl<'a, 'o> Parser<'a, 'o> {
             dec: self.dec,
             key_buf: self.key_buf,
             keys: self.keys,
+            raw_keys: self.raw_keys,
             shapes: self.shapes,
             stack: self.stack,
             values: self.values,
@@ -954,31 +1007,140 @@ impl<'a, 'o> Parser<'a, 'o> {
         }
     }
 
+    #[inline(always)]
+    fn spec_key_colon<const E: u8>(&mut self, depth: usize) -> Result<Token, Fail> {
+        let idx = self.stack[depth].spec_idx as usize;
+        let matched = {
+            let hint = &self.shapes[depth];
+            if idx < hint.raw_keys.len() {
+                let (ks, ke) = hint.raw_keys[idx];
+                let klen = (ke - ks) as usize;
+                let b = src_bytes(self.heap, &self.src);
+                let n = b.len();
+                let mut p = self.pos;
+                while p < n && matches!(b[p], 0x20 | 0x09 | 0x0A | 0x0D) {
+                    p += 1;
+                }
+                if p + klen + 2 <= n
+                    && b[p] == b'"'
+                    && b[p + 1 + klen] == b'"'
+                    && b[p + 1..p + 1 + klen] == b[ks as usize..ke as usize]
+                {
+                    p += klen + 2;
+                    while p < n && matches!(b[p], 0x20 | 0x09 | 0x0A | 0x0D) {
+                        p += 1;
+                    }
+                    if p < n && b[p] == b':' {
+                        self.pos = p + 1;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        };
+        if matched {
+            self.stack[depth].spec_idx = (idx + 1) as u32;
+            return self.next::<E>();
+        }
+        self.stack[depth].spec_ok = false;
+        let hint = &self.shapes[depth];
+        self.keys.extend_from_slice(&hint.atoms[..idx]);
+        self.raw_keys.extend_from_slice(&hint.raw_keys[..idx]);
+        let tok = self.next::<E>()?;
+        self.key_colon::<E>(tok)
+    }
+
     fn parse<const E: u8>(&mut self) -> Result<Value, Fail> {
         let mut tok = self.next::<E>()?;
         'value: loop {
             let mut v = match tok.tok {
-                Tok::LBrace | Tok::LBrack => {
-                    let is_obj = matches!(tok.tok, Tok::LBrace);
+                Tok::LBrace => {
+                    let depth = self.stack.len();
+                    if depth as u32 >= self.opts.max_depth {
+                        return fail(Msg::StackOverflow, tok.start);
+                    }
+                    if E != UTF16
+                        && let Some(hint) = self.shapes.get(depth)
+                        && hint.shape != 0
+                        && !hint.raw_keys.is_empty()
+                    {
+                        let empty = {
+                            let b = src_bytes(self.heap, &self.src);
+                            let n = b.len();
+                            let mut p = self.pos;
+                            while p < n && matches!(b[p], 0x20 | 0x09 | 0x0A | 0x0D) {
+                                p += 1;
+                            }
+                            if p < n && b[p] == b'}' {
+                                self.pos = p + 1;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        if empty {
+                            tok = self.next::<E>()?;
+                            let o = self.heap.new_object(self.opts.object_proto)?;
+                            Value::object(o)
+                        } else {
+                            let spec_shape = self.shapes[depth].shape;
+                            self.stack.push(Frame {
+                                is_obj: true,
+                                keys: self.keys.len(),
+                                raw_keys: self.raw_keys.len(),
+                                values: self.values.len(),
+                                spec_shape,
+                                spec_idx: 0,
+                                spec_ok: true,
+                            });
+                            tok = self.spec_key_colon::<E>(depth)?;
+                            continue 'value;
+                        }
+                    } else {
+                        tok = self.next::<E>()?;
+                        if matches!(tok.tok, Tok::RBrace) {
+                            tok = self.next::<E>()?;
+                            let o = self.heap.new_object(self.opts.object_proto)?;
+                            Value::object(o)
+                        } else {
+                            self.stack.push(Frame {
+                                is_obj: true,
+                                keys: self.keys.len(),
+                                raw_keys: self.raw_keys.len(),
+                                values: self.values.len(),
+                                spec_shape: 0,
+                                spec_idx: 0,
+                                spec_ok: false,
+                            });
+                            tok = self.key_colon::<E>(tok)?;
+                            continue 'value;
+                        }
+                    }
+                }
+                Tok::LBrack => {
                     if self.stack.len() as u32 >= self.opts.max_depth {
                         return fail(Msg::StackOverflow, tok.start);
                     }
                     tok = self.next::<E>()?;
-                    if matches!(
-                        (is_obj, tok.tok),
-                        (true, Tok::RBrace) | (false, Tok::RBrack)
-                    ) {
+                    if matches!(tok.tok, Tok::RBrack) {
                         tok = self.next::<E>()?;
-                        self.build(is_obj, self.keys.len(), self.values.len())?
+                        let o = self.heap.new_array(self.opts.array_proto, 0)?;
+                        Value::object(o)
                     } else {
                         self.stack.push(Frame {
-                            is_obj,
+                            is_obj: false,
                             keys: self.keys.len(),
+                            raw_keys: self.raw_keys.len(),
                             values: self.values.len(),
+                            spec_shape: 0,
+                            spec_idx: 0,
+                            spec_ok: false,
                         });
-                        if is_obj {
-                            tok = self.key_colon::<E>(tok)?;
-                        }
                         continue 'value;
                     }
                 }
@@ -1011,19 +1173,59 @@ impl<'a, 'o> Parser<'a, 'o> {
                     }
                     return Ok(v);
                 };
-                let (is_obj, ks, vs) = (frame.is_obj, frame.keys, frame.values);
+                let depth = self.stack.len() - 1;
+                let (is_obj, ks, rks, vs, spec_ok, spec_shape, spec_idx) = (
+                    frame.is_obj,
+                    frame.keys,
+                    frame.raw_keys,
+                    frame.values,
+                    frame.spec_ok,
+                    frame.spec_shape,
+                    frame.spec_idx,
+                );
                 self.values.push(v);
                 match (is_obj, tok.tok) {
-                    (_, Tok::Comma) => {
-                        tok = self.next::<E>()?;
-                        if is_obj {
+                    (true, Tok::Comma) => {
+                        if spec_ok {
+                            tok = self.spec_key_colon::<E>(depth)?;
+                        } else {
+                            tok = self.next::<E>()?;
                             tok = self.key_colon::<E>(tok)?;
                         }
                         continue 'value;
                     }
-                    (true, Tok::RBrace) | (false, Tok::RBrack) => {
+                    (false, Tok::Comma) => {
+                        tok = self.next::<E>()?;
+                        continue 'value;
+                    }
+                    (true, Tok::RBrace) => {
                         self.stack.pop();
-                        v = self.build(is_obj, ks, vs)?;
+                        if spec_ok && spec_idx as usize == self.shapes[depth].atoms.len() {
+                            let o = self.heap.new_object_with_shape(
+                                self.opts.object_proto,
+                                spec_shape,
+                                &self.values[vs..],
+                            )?;
+                            self.values.truncate(vs);
+                            v = Value::object(o);
+                        } else {
+                            if spec_ok {
+                                let hint = &self.shapes[depth];
+                                self.keys.extend_from_slice(&hint.atoms[..spec_idx as usize]);
+                                self.raw_keys
+                                    .extend_from_slice(&hint.raw_keys[..spec_idx as usize]);
+                            }
+                            v = self.build_obj::<E>(depth, ks, rks, vs)?;
+                        }
+                        tok = self.next::<E>()?;
+                    }
+                    (false, Tok::RBrack) => {
+                        self.stack.pop();
+                        let o = self
+                            .heap
+                            .new_array_from_values(self.opts.array_proto, &self.values[vs..])?;
+                        self.values.truncate(vs);
+                        v = Value::object(o);
                         tok = self.next::<E>()?;
                     }
                     (true, _) => return fail(Msg::Expecting(b'}'), tok.start),
@@ -1033,24 +1235,43 @@ impl<'a, 'o> Parser<'a, 'o> {
         }
     }
 
-    /// Creates the object or array from the pending keys and values from `ks`/`vs` on.
-    fn build(&mut self, is_obj: bool, ks: usize, vs: usize) -> Result<Value, Fail> {
-        let o = if is_obj {
-            let depth = self.stack.len();
-            if self.shapes.len() <= depth {
-                self.shapes.resize(depth + 1, 0);
+    fn build_obj<const E: u8>(
+        &mut self,
+        depth: usize,
+        ks: usize,
+        rks: usize,
+        vs: usize,
+    ) -> Result<Value, Fail> {
+        if self.shapes.len() <= depth {
+            self.shapes.resize_with(depth + 1, ShapeHint::default);
+        }
+        let mut last = self.shapes[depth].shape;
+        let o = self.heap.new_object_from_entries_like(
+            self.opts.object_proto,
+            &self.keys[ks..],
+            &self.values[vs..],
+            &mut last,
+        )?;
+        let hint = &mut self.shapes[depth];
+        if last != hint.shape {
+            hint.shape = last;
+            hint.raw_keys.clear();
+            hint.atoms.clear();
+            if E != UTF16
+                && last != 0
+                && self.raw_keys[rks..].iter().all(|&(_, e)| e != u32::MAX)
+                && self.heap.shape_is(
+                    last,
+                    &self.keys[ks..],
+                    crate::heap::PropFlags::ALL.bits() as u32,
+                )
+            {
+                hint.raw_keys.extend_from_slice(&self.raw_keys[rks..]);
+                hint.atoms.extend_from_slice(&self.keys[ks..]);
             }
-            self.heap.new_object_from_entries_like(
-                self.opts.object_proto,
-                &self.keys[ks..],
-                &self.values[vs..],
-                &mut self.shapes[depth],
-            )?
-        } else {
-            self.heap
-                .new_array_from_values(self.opts.array_proto, &self.values[vs..])?
-        };
+        }
         self.keys.truncate(ks);
+        self.raw_keys.truncate(rks);
         self.values.truncate(vs);
         Ok(Value::object(o))
     }
@@ -1063,6 +1284,11 @@ impl<'a, 'o> Parser<'a, 'o> {
         };
         let key = self.key_atom::<E>(&s)?;
         self.keys.push(key);
+        if E != UTF16 && !s.escaped {
+            self.raw_keys.push((s.start as u32, s.end as u32));
+        } else {
+            self.raw_keys.push((0, u32::MAX));
+        }
         let t = self.next::<E>()?;
         if !matches!(t.tok, Tok::Colon) {
             return fail(Msg::Expecting(b':'), t.start);
@@ -1124,6 +1350,19 @@ impl<'a, 'o> Parser<'a, 'o> {
         if s.len == 0 {
             return Ok(Value::string(self.heap.atom_string(atoms::EMPTY)?));
         }
+        let intern_slot = if E != UTF16 && !s.escaped && !s.two_byte && s.len <= STR_INTERN_MAX_LEN
+        {
+            let b = src_bytes(self.heap, &self.src);
+            let raw = &b[s.start..s.end];
+            let slot = str_cache_slot(raw);
+            let (a, e, cached) = self.str_cache[slot];
+            if cached.0 != 0 && b[a as usize..e as usize] == *raw {
+                return Ok(Value::string(cached));
+            }
+            Some(slot)
+        } else {
+            None
+        };
         if E == LATIN1
             && let Some((parent, base)) = self.slices
             && !s.escaped
@@ -1149,6 +1388,9 @@ impl<'a, 'o> Parser<'a, 'o> {
             newer[at..at + nbytes].copy_from_slice(&self.dec[..nbytes]);
         } else {
             write_string::<E>(b, s, &mut newer[at..at + nbytes], s.two_byte);
+        }
+        if let Some(slot) = intern_slot {
+            self.str_cache[slot] = (s.start as u32, s.end as u32, dst);
         }
         Ok(Value::string(dst))
     }

@@ -82,7 +82,6 @@ pub(crate) fn node(builder: Builder) -> Builder {
 }
 
 pub(crate) const BOOTSTRAP_MODULE: &str = "nanocode:bootstrap";
-pub(crate) const PREPARE_CELL: &str = "prepareCell";
 pub(crate) const RUN_CELL: &str = "runCell";
 
 pub(crate) const TOOL: u32 = 1;
@@ -181,10 +180,9 @@ pub(crate) fn bootstrap(definitions: &Definitions<'_>) -> Result<Source, String>
         WEB.trim_end()
     );
     let exports = match definitions {
-        Definitions::AtSetup(_) => format!("export const {RUN_CELL} = {prepare};\n"),
-        Definitions::PerCell => format!(
-            "const prepareCellWith = {prepare};\nexport let {RUN_CELL};\nexport const {PREPARE_CELL} = (definitions) => {{ {RUN_CELL} = prepareCellWith(definitions); }};\n"
-        ),
+        Definitions::AtSetup(_) | Definitions::PerCell => {
+            format!("export const {RUN_CELL} = {prepare};\n")
+        }
     };
     Ok(Source::module(
         BOOTSTRAP_MODULE,

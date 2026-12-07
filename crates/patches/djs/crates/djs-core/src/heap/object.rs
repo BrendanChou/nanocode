@@ -712,6 +712,36 @@ impl Heap {
         Ok(true)
     }
 
+    /// Allocates an ordinary object with a known plain shape `s` and writes `values`
+    /// directly without write barriers (both cells are newly allocated).
+    pub(crate) fn new_object_with_shape(
+        &mut self,
+        proto: Option<Obj>,
+        s: u32,
+        values: &[Value],
+    ) -> Result<Obj, HeapError> {
+        let count = self.shape_count(s);
+        debug_assert_eq!(count as usize, values.len());
+        let o_size = Object::SLOTS.cell_size(0).ok_or(HeapError::OutOfMemory)?;
+        let v_size = PropValues::VALUES
+            .cell_size(count)
+            .ok_or(HeapError::OutOfMemory)?;
+        let (o, v) = self.alloc_cell_pair((CellKind::Object, o_size), (CellKind::PropValues, v_size))?;
+        let a = self.arena_mut();
+        a.set_untracked(o, Object::CLASS, ObjectClass::Ordinary as u32);
+        a.set_untracked(o, Object::PROTO, Ref(proto.map_or(0, |p| p.0)));
+        a.set_untracked(o, crate::heap::Header::FLAGS, OBJ_EXTENSIBLE);
+        a.set_untracked(o, Object::PROPS, Ref(v));
+        let base = PropValues::VALUES.at(v, 0);
+        let dst = a.slice_mut(base, count * 8);
+        for (d, val) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+            *d = val.to_bits().to_le_bytes();
+        }
+        a.set_untracked(v, PropValues::LEN, count);
+        a.set_untracked(v, PropValues::SHAPE, Ref(s));
+        Ok(Obj(o))
+    }
+
     pub(crate) fn new_object_from_entries_like(
         &mut self,
         proto: Option<Obj>,
@@ -721,9 +751,7 @@ impl Heap {
     ) -> Result<Obj, HeapError> {
         let s = *last;
         if s != 0 && self.shape_is(s, keys, PropFlags::ALL.bits() as u32) {
-            let o = self.new_object(proto)?;
-            self.adopt_shape(o, s, values)?;
-            return Ok(o);
+            return self.new_object_with_shape(proto, s, values);
         }
         let o = self.new_object_from_entries(proto, keys, values)?;
         *last = if keys.is_empty() {
@@ -864,19 +892,31 @@ impl Heap {
             .ok()
             .filter(|&n| n <= atom_int_max())
             .ok_or(HeapError::OutOfMemory)?;
-        let o = self.new_array(proto, n)?;
-        if n > 0 {
-            let el = self.elements(o);
-            let a = self.arena_mut();
-            let base = ValueArray::VALUES.at(el, 0);
-            let dst = a.slice_mut(base, n * 8);
-            for (d, v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values) {
-                *d = v.to_bits().to_le_bytes();
-            }
-            a.set(el, ValueArray::LEN, n);
-            self.set_array_length_raw(o, n);
+        if n == 0 {
+            return self.new_array(proto, 0);
         }
-        Ok(o)
+        let slots = ObjectClass::Array.slots();
+        let o_size = Object::SLOTS
+            .cell_size(slots)
+            .ok_or(HeapError::OutOfMemory)?;
+        let e_size = ValueArray::VALUES
+            .cell_size(n)
+            .ok_or(HeapError::OutOfMemory)?;
+        let (o, el) =
+            self.alloc_cell_pair((CellKind::Object, o_size), (CellKind::ValueArray, e_size))?;
+        let a = self.arena_mut();
+        a.set_untracked(o, Object::CLASS, ObjectClass::Array as u32);
+        a.set_untracked(o, Object::PROTO, Ref(proto.map_or(0, |p| p.0)));
+        a.set_untracked(o, crate::heap::Header::FLAGS, OBJ_EXTENSIBLE);
+        a.set_untracked(o, Object::ELEMENTS, Ref(el));
+        a.write_untracked(Object::SLOTS.at(o, 0), Value::int(n as i32));
+        let base = ValueArray::VALUES.at(el, 0);
+        let dst = a.slice_mut(base, n * 8);
+        for (d, v) in dst.as_chunks_mut::<8>().0.iter_mut().zip(values) {
+            *d = v.to_bits().to_le_bytes();
+        }
+        a.set_untracked(el, ValueArray::LEN, n);
+        Ok(Obj(o))
     }
 
     /// A new array of `src[from .. to)`, copied in one step from `src`'s dense store

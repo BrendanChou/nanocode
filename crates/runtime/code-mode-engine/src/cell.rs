@@ -9,11 +9,12 @@ use std::{
 };
 
 use djs_embed::{
-    Builder, CallId, HostCall, Instance, Limits, Snapshot, Source, Throw, Value as JsValue,
+    Builder, CallId, HostCall, Instance, JsonSink, Limits, Snapshot, Source, StringifyError, Throw,
+    ValueRef,
 };
 use nanocode_platform::Instant;
 use nanocode_sync::{Atom, Slot};
-use serde::{Deserialize, Serialize, Serializer};
+use serde::{Serialize, Serializer};
 use serde_json::{Value, value::RawValue};
 
 use nanocode_tool_contracts::ToolOutputContent;
@@ -21,7 +22,7 @@ use nanocode_tool_contracts::ToolOutputContent;
 use crate::journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
 use crate::setup::{
-    CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, PREPARE_CELL, SET_TIMEOUT,
+    CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT,
     SETTLE, SETTLED, STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
 };
 
@@ -111,32 +112,11 @@ fn build(
     runs: PreludeRuns,
 ) -> Result<Snapshot, Unprepared> {
     let Some(source) = prelude else {
-        let shared = per_cell_snapshot()?;
-        let limits = Limits {
-            memory: CELL_MEMORY.load(Ordering::Relaxed),
-            fuel: u64::MAX,
-            ..Limits::default()
-        };
-        return shared
-            .derive(tools.definitions.as_bytes(), limits, |instance| {
-                instance
-                    .call_export(
-                        BOOTSTRAP_MODULE,
-                        PREPARE_CELL,
-                        &[JsValue::Str(&tools.definitions)],
-                        |call| {
-                            Err(djs_embed::Error::Usage(format!(
-                                "host function {} was called while the tool definitions were set up",
-                                call.fn_id()
-                            )))
-                        },
-                    )
-                    .map(drop)
-            })
-            .map_err(|error| bootstrap_error(error.to_string()));
+        return per_cell_snapshot();
     };
+    let defs = tools.definitions().map_err(bootstrap_error)?;
     stored(|| {
-        let definitions = Definitions::AtSetup(&tools.definitions);
+        let definitions = Definitions::AtSetup(defs);
         let builder = crate::setup::builder(&definitions, runs == PreludeRuns::AtSetup)
             .source(Source::script(
                 PRELUDE_SCRIPT,
@@ -337,13 +317,34 @@ pub(crate) fn prepared(
     tools: &Arc<CellTools>,
     prelude: Option<&Arc<str>>,
 ) -> Result<Arc<Prepared>, Unprepared> {
+    if prelude.is_none() {
+        static SHARED_PREPARED: OnceLock<Arc<Prepared>> = OnceLock::new();
+        if let Some(prepared) = SHARED_PREPARED.get() {
+            return Ok(Arc::clone(prepared));
+        }
+        let snapshot = per_cell_snapshot()?;
+        let spares = if snapshot.is_stored() {
+            0
+        } else {
+            std::thread::available_parallelism().map_or(1, std::num::NonZero::get)
+        };
+        let prepared = Arc::new(Prepared {
+            tools: Weak::new(),
+            definitions: Box::from(""),
+            prelude: None,
+            snapshot,
+            spares: (0..spares).map(|_| Slot::default()).collect(),
+        });
+        return Ok(Arc::clone(SHARED_PREPARED.get_or_init(|| prepared)));
+    }
     type Snapshots = Vec<Arc<Prepared>>;
     static SNAPSHOTS: OnceLock<Atom<Snapshots>> = OnceLock::new();
     let snapshots = SNAPSHOTS.get_or_init(Atom::default);
+    let defs = tools.definitions().map_err(bootstrap_error)?;
     let find = |list: &Snapshots| {
         list.iter().position(|prepared| {
             (std::ptr::eq(prepared.tools.as_ptr(), Arc::as_ptr(tools))
-                || *prepared.definitions == *tools.definitions)
+                || &*prepared.definitions == defs)
                 && prepared.prelude.as_deref() == prelude.map(|prelude| &**prelude)
         })
     };
@@ -373,7 +374,7 @@ pub(crate) fn prepared(
     };
     let prepared = Arc::new(Prepared {
         tools: Arc::downgrade(tools),
-        definitions: tools.definitions.clone().into_boxed_str(),
+        definitions: defs.to_owned().into_boxed_str(),
         prelude: prelude.cloned(),
         snapshot,
         spares: (0..spares).map(|_| Slot::default()).collect(),
@@ -426,8 +427,8 @@ pub(crate) struct ExecutionState {
     pending_text: Option<String>,
     journal: Option<JournalWriter>,
     replay: Option<Replay>,
-    settling: bool,
-    exited: Option<String>,
+    settling: Option<Option<String>>,
+    exited: Option<Option<String>>,
     started: Instant,
     monotonic_base: f64,
     monotonic_floor: f64,
@@ -470,7 +471,7 @@ impl ExecutionState {
             pending_text: None,
             journal: None,
             replay: None,
-            settling: false,
+            settling: None,
             exited: None,
             started: nanocode_platform::now(),
             monotonic_base: 0.0,
@@ -503,16 +504,24 @@ impl ExecutionState {
                     monotonic_base,
                 )
             });
-        *self = Self {
-            execution_id,
-            events: std::mem::take(&mut self.events),
-            stored,
-            tools: Some(tools),
-            journal,
-            replay,
-            monotonic_base,
-            ..Self::new()
-        };
+        self.execution_id = execution_id;
+        self.stored = stored;
+        self.written.clear();
+        self.tools = Some(tools);
+        self.pending_tools.clear();
+        self.settles.clear();
+        self.pending_timeouts.clear();
+        self.timeout_order.clear();
+        self.next_tool_id = 1;
+        self.next_timeout_id = 1;
+        self.pending_text = None;
+        self.journal = journal;
+        self.replay = replay;
+        self.settling = None;
+        self.exited = None;
+        self.started = nanocode_platform::now();
+        self.monotonic_base = monotonic_base;
+        self.monotonic_floor = 0.0;
     }
 
     pub(crate) fn clear(&mut self) {
@@ -525,7 +534,7 @@ impl ExecutionState {
         self.replay = None;
     }
 
-    const fn journaling(&self) -> bool {
+    pub(crate) const fn journaling(&self) -> bool {
         self.journal.is_some() || self.replay.is_some()
     }
 
@@ -671,27 +680,39 @@ impl ExecutionState {
         }
     }
 
-    pub(crate) fn settling(&mut self) -> bool {
-        std::mem::take(&mut self.settling)
+    pub(crate) fn settling(&mut self) -> Option<Option<String>> {
+        self.settling.take()
     }
 
-    pub(crate) const fn exited(&mut self) -> Option<String> {
+    pub(crate) const fn exited(&mut self) -> Option<Option<String>> {
         self.exited.take()
     }
 
     pub(crate) fn host_call(&mut self, call: &HostCall<'_>) -> Result<Reply<'_>, Throw> {
         match call.fn_id() {
             TOOL => {
-                let name = text(call, 0)?;
-                let input_json = text(call, 1)?;
+                let name = call.arg(0).as_str().ok_or_else(|| {
+                    Throw::type_error("argument 0 must be a string".to_owned())
+                })?;
                 let host = call.arg(2).as_bool().unwrap_or(false);
-                self.tool(name, &input_json, host).map(Reply::Promise)
+                let preencoded = call.arg(3).as_bool().unwrap_or(false);
+                let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
+                    return Ok(Reply::Nothing);
+                };
+                self.tool(&name, input, weight_hint, host)
+                    .map(Reply::Promise)
             }
             SYNC_TOOL => {
-                let name = text(call, 0)?;
-                let input_json = text(call, 1)?;
+                let name = call.arg(0).as_str().ok_or_else(|| {
+                    Throw::type_error("argument 0 must be a string".to_owned())
+                })?;
                 let host = call.arg(2).as_bool().unwrap_or(false);
-                self.tool(name, &input_json, host).map(Reply::Block)
+                let preencoded = call.arg(3).as_bool().unwrap_or(false);
+                let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
+                    return Ok(Reply::Nothing);
+                };
+                self.tool(&name, input, weight_hint, host)
+                    .map(Reply::Block)
             }
             CONTENT => self.content(&text(call, 0)?).map(|()| Reply::Nothing),
             TEXT => {
@@ -760,11 +781,23 @@ impl ExecutionState {
                 Ok(Reply::Number(self.value(kind, live)))
             }
             SETTLED => {
-                self.settling = true;
+                let arg = call.arg(0);
+                let error = if arg.is_undefined() || arg.is_null() {
+                    None
+                } else {
+                    Some(text(call, 0)?)
+                };
+                self.settling = Some(error);
                 Ok(Reply::Nothing)
             }
             EXIT => {
-                self.exited = Some(text(call, 0)?);
+                let arg = call.arg(0);
+                let error = if arg.is_undefined() || arg.is_null() {
+                    None
+                } else {
+                    Some(text(call, 0)?)
+                };
+                self.exited = Some(error);
                 Ok(Reply::Nothing)
             }
             SETTLE => {
@@ -780,11 +813,15 @@ impl ExecutionState {
                     }))
             }
             CATALOG => {
-                let schemas = call.arg(0).as_number().is_some_and(|kind| kind != 0.0);
+                let kind = call.arg(0).as_number().unwrap_or(0.0) as u8;
                 let Some(tools) = self.tools.as_ref() else {
                     return Ok(Reply::Nothing);
                 };
-                let encoded = if schemas {
+                if kind == 2 {
+                    let defs = tools.definitions().map_err(Throw::type_error)?;
+                    return Ok(Reply::Text(Cow::Borrowed(defs)));
+                }
+                let encoded = if kind == 1 {
                     tools.schemas()
                 } else {
                     tools.descriptions()
@@ -795,9 +832,38 @@ impl ExecutionState {
         }
     }
 
-    fn tool(&mut self, name: String, input_json: &str, host: bool) -> Result<u64, Throw> {
-        let input = serde_json::from_str(input_json)
-            .map_err(|error| Throw::type_error(format!("invalid tool input: {error}")))?;
+    fn tool(
+        &mut self,
+        name: &str,
+        decoded: Option<Value>,
+        weight_hint: usize,
+        host: bool,
+    ) -> Result<u64, Throw> {
+        let (name, input) = if !host && let Some(tools) = self.tools.as_ref() {
+            if let Some(meta) = tools.by_name.get(name) {
+                let input = match decoded {
+                    Some(v) => v,
+                    None if meta.is_function => Value::Object(serde_json::Map::new()),
+                    None => Value::Null,
+                };
+                (meta.tool_name.clone(), input)
+            } else if let Some((prefix, method)) = split_mcp_deferred(name)
+                && let Some(caller) = tools.mcp_callers.get(prefix)
+            {
+                let args = match decoded {
+                    Some(v) if !v.is_null() => v,
+                    _ => Value::Object(serde_json::Map::new()),
+                };
+                let mut map = serde_json::Map::with_capacity(2);
+                map.insert("name".to_owned(), Value::String(method.to_owned()));
+                map.insert("arguments".to_owned(), args);
+                (caller.clone(), Value::Object(map))
+            } else {
+                (name.to_owned(), decoded.unwrap_or(Value::Null))
+            }
+        } else {
+            (name.to_owned(), decoded.unwrap_or(Value::Null))
+        };
         let id = self.next_tool_id;
         self.next_tool_id = self.next_tool_id.saturating_add(1);
         self.pending_tools.insert(
@@ -819,7 +885,7 @@ impl ExecutionState {
             });
             return Ok(id);
         }
-        let weight = name.len().saturating_add(input_json.len());
+        let weight = name.len().saturating_add(weight_hint);
         match self.expect(
             JournalEntry::Call {
                 id,
@@ -986,23 +1052,16 @@ impl ExecutionState {
             .map(|(_, id)| *id)
     }
 
-    pub(crate) fn send_terminal(&mut self, encoded: &str) -> Result<(), String> {
-        let terminal: ExecutionTerminal = serde_json::from_str(encoded)
-            .map_err(|error| format!("embedded Code Mode returned an invalid result: {error}"))?;
+    pub(crate) fn send_terminal(&mut self, error: Option<String>) -> Result<(), String> {
         let cell_id = self.execution_id;
         let stored = self.take_written();
-        let event = match (terminal.kind, terminal.message) {
-            (TerminalKind::Done, _) => RuntimeEvent::Done { cell_id, stored },
-            (TerminalKind::Error, Some(message)) => RuntimeEvent::Error {
+        let event = match error {
+            None => RuntimeEvent::Done { cell_id, stored },
+            Some(message) => RuntimeEvent::Error {
                 cell_id,
                 message,
                 stored,
             },
-            (TerminalKind::Error, None) => {
-                return Err(
-                    "embedded Code Mode returned an error result without a message".to_owned(),
-                );
-            }
         };
         self.send(event);
         Ok(())
@@ -1138,23 +1197,27 @@ fn divergence(position: usize, found: Option<&JournalEntry>, wanted: &JournalEnt
     }
 }
 
-#[derive(Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum TerminalKind {
-    Done,
-    Error,
+
+struct ToolMeta {
+    tool_name: String,
+    is_function: bool,
 }
 
-#[derive(Deserialize)]
-struct ExecutionTerminal {
-    #[serde(rename = "type")]
-    kind: TerminalKind,
-    message: Option<String>,
+fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
+    let rest = name.strip_prefix("mcp__")?;
+    let sep = rest.find("__")?;
+    if sep == 0 {
+        return None;
+    }
+    let split = 5 + sep + 2;
+    (split < name.len()).then_some((&name[..split], &name[split..]))
 }
 
 pub struct CellTools {
-    definitions: String,
+    definitions: OnceLock<String>,
     tools: Arc<[Arc<Value>]>,
+    by_name: HashMap<String, ToolMeta>,
+    mcp_callers: HashMap<String, String>,
 }
 
 const DESCRIPTION_FIELD: &str = "description";
@@ -1166,6 +1229,45 @@ impl CellTools {
     }
 
     pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
+        let mut by_name = HashMap::with_capacity(tools.len());
+        let mut mcp_callers = HashMap::new();
+        for tool in tools.iter() {
+            let Some(name) = tool.get("name").and_then(Value::as_str) else {
+                continue;
+            };
+            let tool_name = tool
+                .get("tool_name")
+                .and_then(Value::as_str)
+                .unwrap_or(name)
+                .to_owned();
+            let is_function = tool.get("kind").and_then(Value::as_str) == Some("function");
+            if let Some(prefix) = name.strip_suffix("call_tool")
+                && prefix.starts_with("mcp__")
+                && prefix.ends_with("__")
+                && prefix.len() > 7
+            {
+                mcp_callers.insert(prefix.to_owned(), tool_name.clone());
+            }
+            by_name.insert(
+                name.to_owned(),
+                ToolMeta {
+                    tool_name,
+                    is_function,
+                },
+            );
+        }
+        Ok(Self {
+            definitions: OnceLock::new(),
+            tools,
+            by_name,
+            mcp_callers,
+        })
+    }
+
+    fn definitions(&self) -> Result<&str, String> {
+        if let Some(defs) = self.definitions.get() {
+            return Ok(defs.as_str());
+        }
         struct Definition<'a>(&'a Value);
 
         impl Serialize for Definition<'_> {
@@ -1182,13 +1284,14 @@ impl CellTools {
         }
 
         let definitions = serde_json::to_string(
-            &tools
+            &self
+                .tools
                 .iter()
                 .map(|tool| Definition(tool))
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| format!("failed to encode Code Mode tool metadata: {error}"))?;
-        Ok(Self { definitions, tools })
+        Ok(self.definitions.get_or_init(|| definitions).as_str())
     }
 
     fn descriptions(&self) -> Result<String, String> {
@@ -1219,5 +1322,183 @@ fn normalize_delay_ms(value: f64) -> u64 {
         0
     } else {
         value.trunc() as u64
+    }
+}
+
+enum SinkFrame {
+    Array(Vec<Value>),
+    Object(serde_json::Map<String, Value>, Option<String>),
+}
+
+struct ValueSink {
+    stack: Vec<SinkFrame>,
+    root: Option<Value>,
+    weight: usize,
+}
+
+impl ValueSink {
+    fn new() -> Self {
+        Self {
+            stack: Vec::with_capacity(8),
+            root: None,
+            weight: 0,
+        }
+    }
+
+    #[inline]
+    fn push_val(&mut self, v: Value) {
+        match self.stack.last_mut() {
+            Some(SinkFrame::Array(arr)) => arr.push(v),
+            Some(SinkFrame::Object(map, key)) => {
+                if let Some(k) = key.take() {
+                    map.insert(k, v);
+                }
+            }
+            None => self.root = Some(v),
+        }
+    }
+
+    #[inline]
+    fn decode_latin1(bytes: &[u8]) -> String {
+        if let Ok(s) = std::str::from_utf8(bytes) && bytes.is_ascii() {
+            s.to_owned()
+        } else {
+            let mut s = String::with_capacity(bytes.len() * 2);
+            for &b in bytes {
+                s.push(b as char);
+            }
+            s
+        }
+    }
+
+    fn decode_utf16(bytes: &[u8]) -> String {
+        let units = bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]));
+        char::decode_utf16(units)
+            .map(|r| r.unwrap_or('�'))
+            .collect()
+    }
+}
+
+impl JsonSink for ValueSink {
+    #[inline]
+    fn null(&mut self) {
+        self.weight += 4;
+        self.push_val(Value::Null);
+    }
+
+    #[inline]
+    fn bool(&mut self, v: bool) {
+        self.weight += if v { 4 } else { 5 };
+        self.push_val(Value::Bool(v));
+    }
+
+    #[inline]
+    fn int(&mut self, v: i32) {
+        self.weight += 6;
+        self.push_val(Value::Number(v.into()));
+    }
+
+    #[inline]
+    fn float(&mut self, v: f64) {
+        self.weight += 12;
+        let val = serde_json::Number::from_f64(v).map_or(Value::Null, Value::Number);
+        self.push_val(val);
+    }
+
+    #[inline]
+    fn str_latin1(&mut self, bytes: &[u8]) {
+        self.weight += bytes.len() + 2;
+        self.push_val(Value::String(Self::decode_latin1(bytes)));
+    }
+
+    #[inline]
+    fn str_utf8(&mut self, s: &str) {
+        self.weight += s.len() + 2;
+        self.push_val(Value::String(s.to_owned()));
+    }
+
+    #[inline]
+    fn str_utf16(&mut self, bytes: &[u8]) {
+        self.weight += bytes.len() + 2;
+        self.push_val(Value::String(Self::decode_utf16(bytes)));
+    }
+
+    #[inline]
+    fn start_array(&mut self, len_hint: usize) {
+        self.weight += 2;
+        self.stack.push(SinkFrame::Array(Vec::with_capacity(len_hint)));
+    }
+
+    #[inline]
+    fn end_array(&mut self) {
+        if let Some(SinkFrame::Array(arr)) = self.stack.pop() {
+            self.push_val(Value::Array(arr));
+        }
+    }
+
+    #[inline]
+    fn start_object(&mut self, len_hint: usize) {
+        self.weight += 2;
+        self.stack
+            .push(SinkFrame::Object(serde_json::Map::with_capacity(len_hint), None));
+    }
+
+    #[inline]
+    fn key_latin1(&mut self, bytes: &[u8]) {
+        self.weight += bytes.len() + 3;
+        if let Some(SinkFrame::Object(_, key)) = self.stack.last_mut() {
+            *key = Some(Self::decode_latin1(bytes));
+        }
+    }
+
+    #[inline]
+    fn key_utf16(&mut self, bytes: &[u8]) {
+        self.weight += bytes.len() + 3;
+        if let Some(SinkFrame::Object(_, key)) = self.stack.last_mut() {
+            *key = Some(Self::decode_utf16(bytes));
+        }
+    }
+
+    #[inline]
+    fn end_object(&mut self) {
+        if let Some(SinkFrame::Object(map, _)) = self.stack.pop() {
+            self.push_val(Value::Object(map));
+        }
+    }
+}
+
+/// Returns Ok(None) when the caller should fall back to JS JSON.stringify (slow path).
+fn decode_tool_arg(
+    arg: ValueRef<'_>,
+    preencoded: bool,
+) -> Result<Option<(Option<Value>, usize)>, Throw> {
+    if arg.is_undefined() {
+        return Ok(Some((None, 4)));
+    }
+    if preencoded {
+        let json = arg
+            .as_str()
+            .ok_or_else(|| Throw::type_error("argument 1 must be a string".to_owned()))?;
+        let val: Value = serde_json::from_str(&json)
+            .map_err(|error| Throw::type_error(format!("invalid tool input: {error}")))?;
+        return Ok(Some((Some(val), json.len())));
+    }
+    let mut sink = ValueSink::new();
+    match arg.visit_json(&mut sink) {
+        Ok(true) => Ok(Some((Some(sink.root.unwrap_or(Value::Null)), sink.weight))),
+        Ok(false) => Err(Throw::type_error("argument 1 must be a string".to_owned())),
+        Err(StringifyError::BigInt) => Err(Throw::type_error(
+            "Do not know how to serialize a BigInt".to_owned(),
+        )),
+        Err(StringifyError::Circular) => Err(Throw::type_error(
+            "Converting circular structure to JSON".to_owned(),
+        )),
+        Err(StringifyError::Slow) => Ok(None),
+        Err(StringifyError::StackOverflow) => Err(Throw::range_error(
+            "Maximum call stack size exceeded".to_owned(),
+        )),
+        Err(StringifyError::Heap(_)) => Err(Throw::error("out of memory".to_owned())),
     }
 }

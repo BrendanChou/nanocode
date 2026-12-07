@@ -267,6 +267,8 @@ pub use instance::{CallId, HostCall, Instance, Interrupt, Limits, Step};
 pub use module::{Loader, ModuleMap, ModuleSource, SyntheticModule};
 pub use park::Parked;
 pub use snapshot::{Builder, HostFn, Snapshot, Source, SourceKind, StoreLoad};
+pub use djs_core::heap::HeapError;
+pub use djs_core::json::{HeapBuilder, JsonSink, StringifyError};
 pub use value::{Value, ValueRef};
 
 const _: () = {

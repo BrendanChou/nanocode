@@ -313,6 +313,7 @@ impl Snapshot {
                 fuel_used,
                 entry,
                 result,
+                unhandled: None,
                 over: state == 2,
             }),
             _ => return Err(bad()),

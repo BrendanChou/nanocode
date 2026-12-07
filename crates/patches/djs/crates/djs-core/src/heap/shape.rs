@@ -110,7 +110,7 @@ impl Heap {
         (Atom::from_id(a.read(at)), a.read(at + 4))
     }
 
-    pub(super) fn shape_is(&self, s: u32, keys: &[Atom], flags: u32) -> bool {
+    pub(crate) fn shape_is(&self, s: u32, keys: &[Atom], flags: u32) -> bool {
         let n = self.shape_count(s);
         if n as usize != keys.len() {
             return false;

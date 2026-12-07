@@ -405,8 +405,17 @@
     });
   }
 
+  let pumped = false;
+  const ensurePump = () => {
+    if (!pumped) {
+      pumped = true;
+      pump();
+    }
+  };
+
   function setTimeout(callback, delay, ...args) {
     if (typeof callback !== "function") throw "setTimeout expects a function callback";
+    ensurePump();
     const id = nativeSetTimeout(Number(delay));
     timers.set(id, () => {
       try {
@@ -458,19 +467,47 @@
     }
   }
 
+  const ignore = () => {};
   const prepareCell = function (definitionsJson) {
-    const definitions = jsonParse(definitionsJson);
+    let parsedDefinitions;
+    let declaredSet;
     let descriptions;
     let schemas;
+    let readerResolved = false;
+    let reader;
+    const getDefinitions = () => {
+      if (parsedDefinitions === undefined) {
+        const raw = definitionsJson !== undefined ? definitionsJson : nativeCatalog(2);
+        parsedDefinitions = raw ? jsonParse(raw) : [];
+      }
+      return parsedDefinitions;
+    };
+    const isDeclared = (name) => {
+      if (declaredSet === undefined) {
+        declaredSet = new Set();
+        const defs = getDefinitions();
+        for (let i = 0; i < defs.length; i++) declaredSet.add(defs[i].name);
+      }
+      return declaredSet.has(name);
+    };
+    const getReader = () => {
+      if (!readerResolved) {
+        readerResolved = true;
+        reader = getDefinitions().find((definition) => typeof definition.image_reader === "string");
+      }
+      return reader;
+    };
     const stored = new Map();
-    const declaredTools = Object.create(null);
     let ended = false;
     let threw = false;
     let thrown;
     const end = () => {
-      if (ended) return;
+      if (ended) {
+        if (failure !== undefined) nativeSettled(failure);
+        return;
+      }
       ended = true;
-      nativeSettled();
+      nativeSettled(failure);
     };
     const finish = (promise) => new Promise((resolve) => {
       settle = resolve;
@@ -483,40 +520,87 @@
         resolve();
       });
     });
-    const done = jsonStringify({ type: "done" });
-    const terminal = () => failure === undefined
-      ? done
-      : jsonStringify({ type: "error", message: failure });
     const invokeTool = (name, input, host) => {
-      const encodedInput = input === undefined ? "null" : jsonStringify(input);
-      return nativeTool(name, encodedInput, host);
+      ensurePump();
+      if (input === undefined) return nativeTool(name, undefined, host);
+      const p = nativeTool(name, input, host);
+      if (p !== undefined) return p;
+      const encodedInput = jsonStringify(input);
+      if (typeof encodedInput !== "string") throw new TypeError("argument 1 must be a string");
+      return nativeTool(name, encodedInput, host, true);
     };
     const invokeToolSync = (name, input, host) => {
-      const reply = nativeSyncTool(name, input === undefined ? "null" : jsonStringify(input), host);
+      ensurePump();
+      let reply = input === undefined
+        ? nativeSyncTool(name, undefined, host)
+        : nativeSyncTool(name, input, host);
+      if (reply === undefined) {
+        const encodedInput = jsonStringify(input);
+        if (typeof encodedInput !== "string") throw new TypeError("argument 1 must be a string");
+        reply = nativeSyncTool(name, encodedInput, host, true);
+      }
       const value = jsonParse(reply.value);
       if (!reply.ok) throw toolFailure(name, value);
       return value;
     };
     const callHost = (name, input) => invokeTool(name, input, true);
     const callHostSync = (name, input) => invokeToolSync(name, input, true);
-    for (const definition of definitions) {
-      declaredTools[definition.name] = (input) => invokeTool(
-        definition.tool_name,
-        input === undefined && definition.kind === "function" ? {} : input,
-        false,
+    const unavailable = async (name) => {
+      const error = new Error(
+        'TOOL_NOT_AVAILABLE: Tool "' + name + '" is not available in this Code Mode execution. Check ALL_TOOLS for callable names. A tool exposed directly by the host may need to be called through its direct tool entry instead.'
       );
-    }
-    const reader = definitions.find((definition) => typeof definition.image_reader === "string");
-    const tools = createCodeTools(
-      Object.keys(declaredTools),
-      (name, input) => declaredTools[name] ? declaredTools[name](input) : invokeTool(name, input, false),
-    );
+      error.code = "TOOL_NOT_AVAILABLE";
+      error.tool = name;
+      throw error;
+    };
+    const fnCache = Object.create(null);
+    const getToolFn = (name) => {
+      let fn = fnCache[name];
+      if (fn !== undefined) return fn;
+      if ((name in Object.prototype || name === "toJSON") && !isDeclared(name)) {
+        fn = () => {
+          const p = unavailable(name);
+          p.catch(ignore);
+          return p;
+        };
+      } else {
+        fn = (input) => {
+          try {
+            ensurePump();
+            if (input === undefined) return nativeTool(name, undefined, false);
+            const p = nativeTool(name, input, false);
+            if (p !== undefined) return p;
+            const encodedInput = jsonStringify(input);
+            if (typeof encodedInput !== "string") throw new TypeError("argument 1 must be a string");
+            return nativeTool(name, encodedInput, false, true);
+          } catch (error) {
+            const p = Promise.reject(error);
+            p.catch(ignore);
+            return p;
+          }
+        };
+      }
+      fnCache[name] = fn;
+      return fn;
+    };
+    const missingTools = new Proxy(Object.create(null), {
+      get(_, name) {
+        if (typeof name !== "string" || name === "then") return undefined;
+        const fn = getToolFn(name);
+        Object.defineProperty(tools, name, {
+          value: fn,
+          enumerable: false,
+          configurable: true,
+          writable: false,
+        });
+        return fn;
+      },
+    });
+    const tools = Object.create(missingTools);
 
     function text(value) {
       nativeText(stringify(value));
     }
-
-    const console = createConsole(text);
 
     function notify(value) {
       const notification = stringify(value);
@@ -525,15 +609,16 @@
     }
 
     function image(value, detail) {
-      if (reader && typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
-        const readerArgs = { [reader.image_reader]: value };
-        if (reader.tool_name === "view_image" && typeof detail === "string") {
+      const imgReader = getReader();
+      if (imgReader && typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
+        const readerArgs = { [imgReader.image_reader]: value };
+        if (imgReader.tool_name === "view_image" && typeof detail === "string") {
           const normalized = detail.toLowerCase();
           if (normalized === "high" || normalized === "original") {
             readerArgs.detail = normalized;
           }
         }
-        value = invokeToolSync(reader.tool_name, readerArgs, false);
+        value = invokeToolSync(imgReader.tool_name, readerArgs, false);
       }
       if (Array.isArray(value?.content)) value = value.content;
       if (!Array.isArray(value)) return nativeContent(jsonStringify(normalizeImage(value, detail)));
@@ -569,20 +654,27 @@
       nativeYield();
     }
 
-    function exit() { nativeExit(terminal()); }
+    function exit() { nativeExit(failure); }
 
     const describe = (index) => (descriptions ??= jsonParse(nativeCatalog(0)))[index];
-    const allTools = Object.freeze(definitions.map((tool, index) => {
-      return Object.freeze(Object.defineProperty({ name: tool.name }, "description", {
-        enumerable: true,
-        get: () => describe(index),
-      }));
-    }));
+    let allTools;
+    const getAllTools = () => {
+      if (allTools === undefined) {
+        allTools = Object.freeze(getDefinitions().map((tool, index) => {
+          return Object.freeze(Object.defineProperty({ name: tool.name }, "description", {
+            enumerable: true,
+            get: () => describe(index),
+          }));
+        }));
+      }
+      return allTools;
+    };
     function toolSchema(name) {
       if (typeof name !== "string" || !name) {
         throw "toolSchema expects a non-empty tool name";
       }
-      const index = definitions.findIndex((tool) =>
+      const defs = getDefinitions();
+      const index = defs.findIndex((tool) =>
         tool.name === name || tool.tool_name === name
       );
       if (index < 0) return undefined;
@@ -595,7 +687,6 @@
     }
     const cellGlobals = {
       tools,
-      ALL_TOOLS: allTools,
       toolSchema,
       text,
       image,
@@ -608,7 +699,6 @@
       exit,
       setTimeout,
       clearTimeout,
-      console,
     };
     const defineGlobals = (globals) => {
       for (const name of Object.keys(globals)) {
@@ -621,29 +711,65 @@
       }
     };
     defineGlobals(cellGlobals);
+    Object.defineProperty(globalThis, "ALL_TOOLS", {
+      configurable: true,
+      enumerable: false,
+      get: getAllTools,
+      set(value) {
+        Object.defineProperty(globalThis, "ALL_TOOLS", {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      },
+    });
+    let consoleObj;
+    Object.defineProperty(globalThis, "console", {
+      configurable: true,
+      enumerable: false,
+      get() {
+        return consoleObj ??= createConsole(text);
+      },
+      set(value) {
+        Object.defineProperty(globalThis, "console", {
+          value,
+          writable: true,
+          configurable: true,
+          enumerable: false,
+        });
+      },
+    });
     if (preludeSource && preludeAtSetup) {
       defineGlobals(preludeSource(tools, callHost, callHostSync) ?? {});
       if (!nativeQuiet()) throw new Error("the prelude left work queued");
     }
     return async function runCell(source) {
-      pump();
+      stopCell = end;
       try {
         if (preludeSource && !preludeAtSetup) {
           defineGlobals(preludeSource(tools, callHost, callHostSync) ?? {});
         }
-        // Strict, as an ES module is (cells run like one: top-level await works), so
-        // top-level `this` is undefined. On the source's first line, so line numbers hold.
-        const script = new AsyncFunction('"use strict";' + source);
-        await finish(script());
+        let script;
+        if (typeof source === "function") {
+          script = source;
+        } else if (typeof source === "string") {
+          script = new AsyncFunction('"use strict";' + source);
+        } else {
+          throw source;
+        }
+        const p = script();
+        if (pumped) {
+          await finish(p);
+        } else {
+          await p;
+        }
         if (threw) throw thrown;
-        return terminal();
+        return failure;
       } catch (error) {
-        return jsonStringify({
-          type: "error",
-          message: failure ?? thrownText(error),
-        });
+        return failure ?? thrownText(error);
       }
     };
   };
-  return definitionsJson === undefined ? prepareCell : prepareCell(definitionsJson);
+  return prepareCell(definitionsJson);
 })

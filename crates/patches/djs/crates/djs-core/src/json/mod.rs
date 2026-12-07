@@ -15,6 +15,7 @@
 //! Messages match QuickJS (`SyntaxError` for parse errors, `TypeError: circular reference`,
 //! `RangeError: Maximum call stack size exceeded` for nesting, D013).
 
+mod builder;
 mod parse;
 mod stringify;
 
@@ -22,9 +23,11 @@ mod stringify;
 use alloc::string::String;
 use core::fmt;
 
+pub use builder::HeapBuilder;
 pub use parse::{ParseOptions, Scratch, parse, parse_utf8};
 pub use stringify::{
-    Scratch as StringifyScratch, StringifyError, quote, stringify_fast, stringify_fast_at,
+    JsonSink, Scratch as StringifyScratch, StringifyError, quote, stringify_fast,
+    stringify_fast_at, visit_plain,
 };
 
 use crate::heap::HeapError;

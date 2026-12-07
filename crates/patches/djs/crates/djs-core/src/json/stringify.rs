@@ -952,3 +952,377 @@ impl Ser<'_, '_> {
         Ok(true)
     }
 }
+
+/// Receiver for direct JS heap -> JSON conversion without intermediate text formatting.
+pub trait JsonSink {
+    fn null(&mut self);
+    fn bool(&mut self, v: bool);
+    fn int(&mut self, v: i32);
+    fn float(&mut self, v: f64);
+    fn str_latin1(&mut self, bytes: &[u8]);
+    fn str_utf8(&mut self, s: &str);
+    fn str_utf16(&mut self, bytes: &[u8]);
+    fn start_array(&mut self, len_hint: usize);
+    fn end_array(&mut self);
+    fn start_object(&mut self, len_hint: usize);
+    fn key_latin1(&mut self, bytes: &[u8]);
+    fn key_utf16(&mut self, bytes: &[u8]);
+    fn end_object(&mut self);
+}
+
+/// Walks a plain JS value directly into a JsonSink with exact JSON.stringify semantics.
+/// Returns Ok(true) if a JSON value was emitted, Ok(false) if the root value is omitted
+/// (undefined or Symbol, where JSON.stringify returns undefined), or Err(StringifyError::Slow)
+/// if anything requires full JS execution (toJSON, getters, Proxy, Date, wrappers, etc.)
+/// without mutating the heap.
+pub fn visit_plain<S: JsonSink>(
+    heap: &Heap,
+    value: Value,
+    sink: &mut S,
+) -> Result<bool, StringifyError> {
+    let mut v = Visitor {
+        heap,
+        sink,
+        stack: Vec::with_capacity(16),
+        keys: Vec::with_capacity(16),
+        deep: Vec::new(),
+        clean_protos: Vec::with_capacity(CLEAN_PROTOS),
+    };
+    v.run(value)
+}
+
+struct Visitor<'h, S> {
+    heap: &'h Heap,
+    sink: &'h mut S,
+    stack: Vec<Frame>,
+    keys: Vec<Atom>,
+    deep: Vec<u32>,
+    clean_protos: Vec<Obj>,
+}
+
+impl<S: JsonSink> Visitor<'_, S> {
+    fn check_to_json(&mut self, o: Obj) -> Result<(), StringifyError> {
+        let own = self.heap.get_own_property(o, atoms::TO_JSON);
+        if own.is_some() {
+            return if to_json_blocks(own) {
+                Err(StringifyError::Slow)
+            } else {
+                Ok(())
+            };
+        }
+        let Some(p) = self.heap.get_prototype_of(o) else {
+            return Ok(());
+        };
+        if self.clean_protos.contains(&p) {
+            return Ok(());
+        }
+        let found = match self.heap.lookup_property(p, atoms::TO_JSON) {
+            Lookup::Found(_, p) => Some(p),
+            Lookup::Absent => None,
+            Lookup::Proxy(_) => return Err(StringifyError::Slow),
+        };
+        if to_json_blocks(found) {
+            return Err(StringifyError::Slow);
+        }
+        if self.clean_protos.len() < CLEAN_PROTOS {
+            self.clean_protos.push(p);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    fn classify(&mut self, v: Value) -> Result<Class, StringifyError> {
+        Ok(match v.kind() {
+            Kind::Undefined | Kind::Symbol => Class::Skip,
+            Kind::Null | Kind::Bool | Kind::Number | Kind::String => Class::Primitive,
+            Kind::Object => {
+                let o = v.as_object().unwrap();
+                let is_array = match self.heap.object_class(o) {
+                    ObjectClass::Ordinary => false,
+                    ObjectClass::Array => true,
+                    #[allow(unreachable_patterns)]
+                    _ => return Err(StringifyError::Slow),
+                };
+                self.check_to_json(o)?;
+                Class::Object(o, is_array)
+            }
+            Kind::BigInt => {
+                if self.heap.realm().is_undefined() {
+                    return Err(StringifyError::BigInt);
+                }
+                let proto = crate::interp::realm::primitive_proto(self.heap, v).unwrap();
+                let found = self
+                    .heap
+                    .find_property(proto, atoms::TO_JSON)
+                    .map(|(_, p)| p);
+                return Err(if found.is_some() {
+                    StringifyError::Slow
+                } else {
+                    StringifyError::BigInt
+                });
+            }
+            Kind::HostRef | Kind::Hole | Kind::Uninitialized | Kind::Internal => {
+                return Err(StringifyError::Slow);
+            }
+        })
+    }
+
+    #[inline]
+    fn primitive(&mut self, v: Value) {
+        if let Some(i) = v.as_int() {
+            self.sink.int(i);
+        } else if let Some(n) = v.as_number() {
+            if n == 0.0 {
+                self.sink.int(0);
+            } else if n.is_finite() {
+                self.sink.float(n);
+            } else {
+                self.sink.null();
+            }
+        } else if let Some(b) = v.as_bool() {
+            self.sink.bool(b);
+        } else if v.is_null() {
+            self.sink.null();
+        } else if let Some(s) = v.as_string() {
+            match self.heap.str_view(s) {
+                Some(StrView::Latin1(b)) => self.sink.str_latin1(b),
+                Some(StrView::Utf16(b)) => self.sink.str_utf16(b),
+                None => {
+                    let owned = self.heap.str_to_string(s);
+                    self.sink.str_utf8(&owned);
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn emit_key(&mut self, k: Atom) {
+        if let Some(i) = k.as_int() {
+            let mut buf = [0u8; 12];
+            let mut pos = buf.len();
+            let mut m = i as u32;
+            loop {
+                pos -= 1;
+                buf[pos] = b'0' + (m % 10) as u8;
+                m /= 10;
+                if m == 0 {
+                    break;
+                }
+            }
+            self.sink.key_latin1(&buf[pos..]);
+            return;
+        }
+        let s = self
+            .heap
+            .atom_str_value(k)
+            .expect("string atom");
+        match self.heap.str_view(s).expect("atom strings are flat") {
+            StrView::Latin1(b) => self.sink.key_latin1(b),
+            StrView::Utf16(b) => self.sink.key_utf16(b),
+        }
+    }
+
+    fn emit(&mut self, v: Value, c: Class) -> Result<(), StringifyError> {
+        let (o, is_array) = match c {
+            Class::Skip => unreachable!(),
+            Class::Primitive => {
+                self.primitive(v);
+                return Ok(());
+            }
+            Class::Date(_) => return Err(StringifyError::Slow),
+            Class::Object(o, a) => (o, a),
+        };
+        let n = self.stack.len();
+        if self.stack[..n.min(LINEAR_CYCLE_CHECK)]
+            .iter()
+            .any(|f| f.obj() == o)
+            || self.deep.binary_search(&o.offset()).is_ok()
+        {
+            return Err(StringifyError::Circular);
+        }
+        if n >= DEFAULT_MAX_DEPTH as usize {
+            return Err(StringifyError::StackOverflow);
+        }
+        if n >= LINEAR_CYCLE_CHECK
+            && let Err(i) = self.deep.binary_search(&o.offset())
+        {
+            self.deep.insert(i, o.offset());
+        }
+        if is_array {
+            let len = self.heap.array_length(o);
+            self.sink.start_array(len as usize);
+            self.stack.push(Frame::Arr { o, next: 0, len });
+        } else if let Some(count) = self.heap.plain_entry_slots(o) {
+            self.sink.start_object(count as usize);
+            self.stack.push(Frame::Plain {
+                o,
+                next: 0,
+                count,
+                any: false,
+            });
+        } else {
+            let start = self.keys.len();
+            for k in self.heap.own_keys(o) {
+                if !k.is_symbol() {
+                    self.keys.push(k);
+                }
+            }
+            let end = self.keys.len();
+            self.sink.start_object(end - start);
+            self.stack.push(Frame::Obj {
+                o,
+                start,
+                next: start,
+                end,
+                any: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn pop(&mut self) {
+        let f = self.stack.pop().unwrap();
+        if self.stack.len() >= LINEAR_CYCLE_CHECK
+            && let Ok(i) = self.deep.binary_search(&f.obj().offset())
+        {
+            self.deep.remove(i);
+        }
+        if let Frame::Obj { start, end, .. } = f {
+            debug_assert_eq!(self.keys.len(), end);
+            self.keys.truncate(start);
+        }
+    }
+
+    fn element(&self, o: Obj, i: u32) -> Result<Value, StringifyError> {
+        if let Some(v) = self.heap.get_element_fast(o, i) {
+            return Ok(v);
+        }
+        let Some(key) = Atom::int(i) else {
+            return Err(StringifyError::Slow);
+        };
+        match self.heap.lookup_property(o, key) {
+            Lookup::Absent => Ok(Value::UNDEFINED),
+            Lookup::Found(_, Property::Data { value, .. }) => Ok(value),
+            Lookup::Found(_, Property::Accessor { .. }) | Lookup::Proxy(_) => {
+                Err(StringifyError::Slow)
+            }
+        }
+    }
+
+    #[inline]
+    fn member_value(&mut self, p: Property) -> Result<Option<(Value, Class)>, StringifyError> {
+        let value = match p {
+            Property::Data { value, flags } if flags.enumerable() => value,
+            Property::Accessor { flags, .. } if flags.enumerable() => {
+                return Err(StringifyError::Slow);
+            }
+            _ => return Ok(None),
+        };
+        Ok(match self.classify(value)? {
+            Class::Skip => None,
+            c => Some((value, c)),
+        })
+    }
+
+    fn run(&mut self, root: Value) -> Result<bool, StringifyError> {
+        let c = self.classify(root)?;
+        if matches!(c, Class::Skip) {
+            return Ok(false);
+        }
+        self.emit(root, c)?;
+        while let Some(top) = self.stack.last_mut() {
+            match *top {
+                Frame::Arr { o, next, len } => {
+                    if next == len {
+                        self.pop();
+                        self.sink.end_array();
+                        continue;
+                    }
+                    *top = Frame::Arr {
+                        o,
+                        next: next + 1,
+                        len,
+                    };
+                    let v = self.element(o, next)?;
+                    match self.classify(v)? {
+                        Class::Skip => self.sink.null(),
+                        c => self.emit(v, c)?,
+                    }
+                }
+                Frame::Plain {
+                    o,
+                    next,
+                    count,
+                    any,
+                } => {
+                    let mut i = next;
+                    let found = loop {
+                        if i == count {
+                            break None;
+                        }
+                        let Some((k, p)) = self.heap.plain_entry(o, i) else {
+                            i += 1;
+                            continue;
+                        };
+                        i += 1;
+                        if let Some(m) = self.member_value(p)? {
+                            break Some((k, m));
+                        }
+                    };
+                    if let Some((k, (val, c))) = found {
+                        *self.stack.last_mut().unwrap() = Frame::Plain {
+                            o,
+                            next: i,
+                            count,
+                            any: true,
+                        };
+                        let _ = any;
+                        self.emit_key(k);
+                        self.emit(val, c)?;
+                    } else {
+                        self.pop();
+                        self.sink.end_object();
+                    }
+                }
+                Frame::Obj {
+                    o,
+                    start,
+                    next,
+                    end,
+                    any,
+                } => {
+                    let mut i = next;
+                    let found = loop {
+                        if i == end {
+                            break None;
+                        }
+                        let k = self.keys[i];
+                        i += 1;
+                        let Some(p) = self.heap.get_own_property(o, k) else {
+                            continue;
+                        };
+                        if let Some(m) = self.member_value(p)? {
+                            break Some((k, m));
+                        }
+                    };
+                    if let Some((k, (val, c))) = found {
+                        *self.stack.last_mut().unwrap() = Frame::Obj {
+                            o,
+                            start,
+                            next: i,
+                            end,
+                            any: true,
+                        };
+                        let _ = any;
+                        self.emit_key(k);
+                        self.emit(val, c)?;
+                    } else {
+                        self.pop();
+                        self.sink.end_object();
+                    }
+                }
+            }
+        }
+        Ok(true)
+    }
+}
