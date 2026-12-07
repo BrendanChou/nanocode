@@ -20,7 +20,6 @@ pub fn system_blocks() -> Vec<Value> {
 #[derive(serde::Deserialize)]
 pub(crate) struct BashFirst {
     pub(crate) bypass: String,
-    pub(crate) dedicated_tools: String,
     pub(crate) models: Vec<BashFirstModel>,
 }
 

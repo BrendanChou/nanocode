@@ -133,28 +133,6 @@ pub struct ModelConfig {
     pub additional_instructions: Option<Arc<str>>,
 }
 
-const SKILLS_SECTION_HEADING: &str = "# Using skills";
-const SKILL_CATALOG_HEADING: &str = "### Available skills";
-const UNSERVED_SECTION_HEADINGS: [&str; 1] = ["# Plugins and Apps"];
-const HEADLESS_SECTION_HEADINGS: [&str; 6] = [
-    "# When to ask the user for permission",
-    "# Personality",
-    "## Intermediate commentary",
-    "## Final answer",
-    "# Frontend Design Guidance",
-    "# Working with the user",
-];
-const HEADLESS_DROPPED_RULES: [&str; 3] = [
-    "- For multiline PR descriptions",
-    "- Keep implementation details out of product",
-    "Skip new tests unless requested",
-];
-const COMPACTION_CONTINUATION_GUIDANCE: &str = concat!(
-    "Compaction does not end the task. Continue naturally from the summarized state, ",
-    "make reasonable assumptions about anything missing from the summary, and treat work ",
-    "spanning compactions as one logical chain of events. Do not restart from scratch, ",
-    "redo completed work, or repeat commentary updates already delivered."
-);
 const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
     "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
@@ -223,30 +201,6 @@ const VERIFICATION_REQUEST: &str = concat!(
     "</verification_request>"
 );
 
-fn heading_level(line: &str) -> Option<usize> {
-    let level = line.bytes().take_while(|byte| *byte == b'#').count();
-    (level > 0 && line.as_bytes().get(level) == Some(&b' ')).then_some(level)
-}
-
-fn without_sections(prompt: &str, headings: &[&str]) -> String {
-    let mut kept = String::with_capacity(prompt.len());
-    let mut skipping: Option<usize> = None;
-    for line in prompt.split_inclusive('\n') {
-        let text = line.trim_end_matches(['\n', '\r']);
-        if let Some(level) = heading_level(text)
-            && skipping.is_none_or(|skipped| level <= skipped)
-        {
-            skipping = headings.contains(&text).then_some(level);
-        }
-        if skipping.is_none() {
-            kept.push_str(line);
-        }
-    }
-    let trimmed = kept.trim_end().len();
-    kept.truncate(trimmed);
-    kept
-}
-
 impl ModelConfig {
     pub(crate) fn wire_model_id(&self, model: Model) -> Cow<'static, str> {
         prefixed_model_id(self.model_id_prefix.as_deref(), model)
@@ -314,68 +268,13 @@ impl ModelConfig {
             Model::Luna => LUNA_SYSTEM_PROMPT,
             _ => ASTRA_SYSTEM_PROMPT,
         });
-        let base =
-            if self.system_prompt.is_none() && matches!(self.model, Model::Kimi | Model::Mimo) {
-                Cow::Owned(base.replacen(
-                    "powered by Z.ai GLM-5.3",
-                    &format!("powered by {}", self.model.as_str()),
-                    1,
-                ))
-            } else {
-                Cow::Borrowed(base)
-            };
-        if self.system_prompt.is_some() || !self.codesign {
-            return base;
-        }
-        let mut dropped: Vec<&str> =
-            if crate::sim::mutated(crate::sim::Mutation::UnservedSectionsKept) {
-                Vec::new()
-            } else {
-                UNSERVED_SECTION_HEADINGS.to_vec()
-            };
-        if !self
-            .additional_instructions
-            .as_deref()
-            .is_some_and(|instructions| instructions.contains(SKILL_CATALOG_HEADING))
+        if self.system_prompt.is_none()
+            && self.codesign
+            && crate::sim::mutated(crate::sim::Mutation::UpstreamPromptMutated)
         {
-            dropped.push(SKILLS_SECTION_HEADING);
+            return Cow::Owned(base.replacen("# Plugins and Apps", "", 1));
         }
-        if self.headless_tuning() {
-            dropped.extend(HEADLESS_SECTION_HEADINGS);
-        }
-        let base = if base
-            .lines()
-            .any(|line| dropped.contains(&line.trim_end_matches('\r')))
-        {
-            let preserve_compaction =
-                self.headless_tuning() && base.contains("Compaction does not end the task.");
-            let mut stripped = without_sections(&base, &dropped);
-            if preserve_compaction && !stripped.contains("Compaction does not end the task.") {
-                if !stripped.ends_with("\n\n") {
-                    if !stripped.ends_with('\n') {
-                        stripped.push('\n');
-                    }
-                    stripped.push('\n');
-                }
-                stripped.push_str(COMPACTION_CONTINUATION_GUIDANCE);
-                stripped.push('\n');
-            }
-            Cow::Owned(stripped)
-        } else {
-            base
-        };
-        if !self.headless_tuning() {
-            return base;
-        }
-        Cow::Owned(
-            base.split_inclusive('\n')
-                .filter(|line| {
-                    !HEADLESS_DROPPED_RULES
-                        .iter()
-                        .any(|rule| line.contains(rule))
-                })
-                .collect(),
-        )
+        Cow::Borrowed(base)
     }
 
     #[must_use]
@@ -390,6 +289,12 @@ impl ModelConfig {
     #[doc(hidden)]
     pub fn host_instructions(&self) -> String {
         let mut instructions = self.standing_instructions();
+        if self.system_prompt.is_none() && matches!(self.model, Model::Kimi | Model::Mimo) {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str(&format!("Model identity: you are powered by {}.", self.model.as_str()));
+        }
         if self.headless_tuning() {
             if !instructions.is_empty() {
                 instructions.push_str("\n\n");
@@ -524,42 +429,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn headless_tuning_strips_toxic_sections_and_skip_tests_rule_for_sol62_and_astra62() {
+    fn headless_tuning_preserves_upstream_base_prompt_verbatim() {
         for model in [Model::Astra62, Model::Sol62] {
             let mut config = ModelConfig::for_sim(model);
             assert!(!config.headless_tuning());
-            let interactive = config.base_system_prompt();
-            assert!(interactive.contains("# Working with the user"));
-            assert!(interactive.contains("# Frontend Design Guidance"));
-            assert!(interactive.contains("Skip new tests unless requested"));
-
+            let interactive = config.base_system_prompt().into_owned();
             config.headless = true;
             assert!(config.headless_tuning());
-            let prompt = config.base_system_prompt();
-            for heading in HEADLESS_SECTION_HEADINGS {
-                assert!(
-                    !prompt.contains(heading),
-                    "expected headless prompt for {model:?} to strip {heading}"
-                );
-            }
-            assert!(!prompt.contains("Skip new tests unless requested"));
-            assert!(
-                prompt.len() < 10_500,
-                "expected headless prompt for {model:?} < 10_500 bytes, got {}",
-                prompt.len()
-            );
-            for preserved in [
-                "# Rules for getting work done",
-                "# Autonomy and persistence",
-                "# Coding Style",
-                "# Other instructions:",
-                "Compaction does not end the task.",
-            ] {
-                assert!(
-                    prompt.contains(preserved),
-                    "expected headless prompt for {model:?} to preserve {preserved}"
-                );
-            }
+            let headless = config.base_system_prompt();
+            assert_eq!(headless.as_ref(), interactive.as_str());
+            assert!(config.system_prompt().starts_with(interactive.as_str()));
+            assert!(config.host_instructions().contains("<headless_task>"));
         }
     }
 

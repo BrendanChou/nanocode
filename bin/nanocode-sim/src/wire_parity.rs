@@ -1337,6 +1337,12 @@ fn check_extended_parity(
                 .to_owned(),
         );
     }
+    if !probe.upstream_prompts_preserved {
+        return Err(
+            "Claude upstream system prompt blocks or Bash tool description were modified in place"
+                .to_owned(),
+        );
+    }
     let mut head_keepalive = head_plain.clone();
     head_keepalive.max_tokens = 0;
     let wire_keepalive = profile_api
@@ -1627,16 +1633,16 @@ fn check_codex_harness_parity(
             ));
         }
     }
+    let mut upstream_cfg = ModelConfig::for_sim(Model::Astra62);
+    upstream_cfg.codesign = false;
+    let upstream_base = upstream_cfg.base_system_prompt();
     let mut headless_cfg = ModelConfig::for_sim(Model::Astra62);
     headless_cfg.headless = true;
     headless_cfg.codesign = true;
     let headless_prompt = headless_cfg.system_prompt();
-    if headless_prompt.contains("# Frontend Design Guidance")
-        || headless_prompt.contains("### Formatting rules")
-        || headless_prompt.contains("### Visualizations")
-    {
+    if !headless_prompt.starts_with(upstream_base.as_ref()) {
         return Err(
-            "headless_tuning failed to strip UI/formatting/visualization sections".to_owned(),
+            "headless_tuning mutated upstream Codex prompt in place instead of appending".to_owned(),
         );
     }
     if !headless_prompt.contains("isolated working directory")

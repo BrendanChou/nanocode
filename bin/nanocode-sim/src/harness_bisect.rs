@@ -612,42 +612,31 @@ fn check_codex_refusal_surface(
         return Err("Codex responses-lite missing x-codex-beta-features header".to_owned());
     }
 
-    // Wave 4B lock: live formal-crypto bisection proved 6 consumer-chat sections of sol-6.2.md
-    // cause GPT-6.2 Astra/Sol refusals. Verify headless_tuning strips all 6 + skip-tests rule.
     for model in [Model::Astra62, Model::Sol62] {
+        let mut upstream_cfg = ModelConfig::for_sim(model);
+        upstream_cfg.codesign = false;
+        let upstream_base = upstream_cfg.base_system_prompt();
         let mut hcfg = ModelConfig::for_sim(model);
         hcfg.codesign = true;
         hcfg.headless = mutation != HarnessBisectMutation::RefusalSurfaceDrift;
-        let prompt = hcfg.base_system_prompt();
-        for toxic in [
-            "# Personality",
-            "# When to ask the user for permission",
-            "# Frontend Design Guidance",
-            "# Working with the user",
-            "# Using skills",
-            "# Plugins and Apps",
-            "Skip new tests unless requested",
-        ] {
-            if prompt.contains(toxic) {
-                return Err(format!(
-                    "Codex headless prompt for {model:?} still contains toxic/refusal clause {toxic:?}"
-                ));
-            }
-        }
-        if prompt.len() >= 10_500 {
+        let base = hcfg.base_system_prompt();
+        if base.as_ref() != upstream_base.as_ref() {
             return Err(format!(
-                "Codex headless prompt for {model:?} bloated to {} bytes (must stay < 10500)",
-                prompt.len()
+                "Codex headless base prompt for {model:?} mutated upstream prompt in place"
             ));
         }
-        for required in ["# Rules for getting work done", "# Autonomy and persistence"] {
-            if !prompt.contains(required) {
-                return Err(format!(
-                    "Codex headless prompt for {model:?} missing operational section {required:?}"
-                ));
-            }
+        let full = hcfg.system_prompt();
+        if !full.starts_with(upstream_base.as_ref()) {
+            return Err(format!(
+                "Codex headless prompt for {model:?} did not preserve upstream prompt prefix verbatim"
+            ));
         }
-        *digest = fnv(*digest, prompt.as_bytes());
+        if !full.contains("explicitly authorized") {
+            return Err(format!(
+                "Codex headless prompt for {model:?} missing appended authorized-sandbox guidance"
+            ));
+        }
+        *digest = fnv(*digest, full.as_bytes());
     }
 
     stats.refusal_surface_checks += 1;
@@ -684,12 +673,12 @@ fn check_early_stop_guard(
         ));
     }
 
-    // Wave 4B lock: Claude 1M models cap default auto-compaction below the 200k 2x pricing cliff.
     let parity = nanocode::claude::check_claude_parity(120_000.0)?;
-    if parity.compaction_threshold_1m > 190_000 {
+    let expected_1m = 1_000_000 - (128_000 + 13_000);
+    if parity.compaction_threshold_1m != expected_1m {
         return Err(format!(
-            "Claude 1M default compaction threshold {} exceeds 190k cost-cliff cap",
-            parity.compaction_threshold_1m
+            "Claude 1M default compaction threshold {} drifted from upstream Claude Code {}",
+            parity.compaction_threshold_1m, expected_1m
         ));
     }
 

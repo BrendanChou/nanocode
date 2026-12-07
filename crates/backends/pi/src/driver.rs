@@ -106,8 +106,6 @@ fn has_preservable_reasoning(content: &[PiContent], provider: ProviderKind) -> b
         _ => false,
     })
 }
-const ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP: u64 = 190_000;
-const ANTHROPIC_LONG_CONTEXT_THRESHOLD: u64 = 200_000;
 const EMPTY_TURN_RECOVERY_PROMPT: &str = "Your previous response contained no output or tool calls. Continue working on the task or provide your final verified summary.";
 const INCOMPLETE_TURN_NUDGE_PROMPT: &str = "You indicated work is still unfinished or unverified. Diagnose the blocker and complete and verify the remaining work before finishing.";
 const OUTPUT_CONTINUATION_PROMPT: &str =
@@ -132,19 +130,14 @@ const fn effective_auto_compact_window(
     auto_compact_window: Option<u64>,
     configured_context_window: Option<u64>,
     default_window: u64,
-    provider: ProviderKind,
+    _provider: ProviderKind,
 ) -> u64 {
     if let Some(explicit) = auto_compact_window {
         return explicit;
     }
-    let window = match configured_context_window {
+    match configured_context_window {
         Some(configured) => configured,
         None => default_window,
-    };
-    if matches!(provider, ProviderKind::Anthropic) && window > ANTHROPIC_LONG_CONTEXT_THRESHOLD {
-        ANTHROPIC_DEFAULT_AUTO_COMPACT_CAP
-    } else {
-        window
     }
 }
 
@@ -1905,14 +1898,14 @@ mod tests {
     }
 
     #[test]
-    fn effective_auto_compact_window_caps_anthropic_long_context_unless_explicit() {
+    fn effective_auto_compact_window_matches_upstream_window() {
         assert_eq!(
             effective_auto_compact_window(None, None, 1_000_000, ProviderKind::Anthropic),
-            190_000
+            1_000_000
         );
         assert_eq!(
             effective_auto_compact_window(None, Some(500_000), 1_000_000, ProviderKind::Anthropic),
-            190_000
+            500_000
         );
         assert_eq!(
             effective_auto_compact_window(None, Some(200_000), 1_000_000, ProviderKind::Anthropic),

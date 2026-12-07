@@ -31,13 +31,6 @@ const PINNED_MODELS: [Model; 5] = [
     Model::Astra,
     Model::Astra62,
 ];
-const UNSERVED_TEXT: [&str; 4] = [
-    "# Plugins and Apps",
-    "plugin://",
-    "app://",
-    "list_mcp_resources",
-];
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NestedMetaMutation {
     None,
@@ -45,7 +38,7 @@ pub enum NestedMetaMutation {
     WrittenOnFailure,
     CatalogKeepsEscalation,
     CallKeepsEscalation,
-    UnservedSectionsKept,
+    UpstreamPromptMutated,
 }
 
 impl NestedMetaMutation {
@@ -55,7 +48,7 @@ impl NestedMetaMutation {
         Self::WrittenOnFailure,
         Self::CatalogKeepsEscalation,
         Self::CallKeepsEscalation,
-        Self::UnservedSectionsKept,
+        Self::UpstreamPromptMutated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -71,7 +64,7 @@ impl NestedMetaMutation {
             Self::WrittenOnFailure => "written_on_failure",
             Self::CatalogKeepsEscalation => "catalog_keeps_escalation",
             Self::CallKeepsEscalation => "call_keeps_escalation",
-            Self::UnservedSectionsKept => "unserved_sections_kept",
+            Self::UpstreamPromptMutated => "upstream_prompt_mutated",
         }
     }
 
@@ -90,13 +83,13 @@ impl NestedMetaMutation {
             Self::WrittenOnFailure => Rule::WrittenOnFailure,
             Self::CatalogKeepsEscalation => Rule::CatalogKeepsEscalation,
             Self::CallKeepsEscalation => Rule::CallKeepsEscalation,
-            Self::UnservedSectionsKept => Rule::None,
+            Self::UpstreamPromptMutated => Rule::None,
         }
     }
 
     const fn prompt_rule(self) -> prompt_sim::Mutation {
         match self {
-            Self::UnservedSectionsKept => prompt_sim::Mutation::UnservedSectionsKept,
+            Self::UpstreamPromptMutated => prompt_sim::Mutation::UpstreamPromptMutated,
             _ => prompt_sim::Mutation::None,
         }
     }
@@ -266,35 +259,35 @@ fn written(output: &ToolOutput) -> Option<Value> {
         .cloned()
 }
 
-fn unserved_sections() -> Option<String> {
-    let mut named = [false; UNSERVED_TEXT.len()];
+fn upstream_prompts_verbatim() -> Option<String> {
     for model in PINNED_MODELS {
         let upstream = ModelConfig {
             model: model.clone(),
             codesign: false,
             ..ModelConfig::default()
         };
-        let served = ModelConfig {
-            model: model.clone(),
-            ..ModelConfig::default()
-        };
-        let (upstream, served) = (upstream.base_system_prompt(), served.base_system_prompt());
-        for (text, named) in UNSERVED_TEXT.into_iter().zip(&mut named) {
-            *named |= upstream.contains(text);
-            if served.contains(text) {
+        let upstream_text = upstream.base_system_prompt();
+        for headless in [false, true] {
+            let served = ModelConfig {
+                model: model.clone(),
+                headless,
+                ..ModelConfig::default()
+            };
+            let served_base = served.base_system_prompt();
+            if served_base.as_ref() != upstream_text.as_ref() {
                 return Some(format!(
-                    "unserved_section: the {model:?} prompt still carries {text:?} though the SDK serves no plugins or apps"
+                    "upstream_prompt_mutated: the {model:?} prompt (headless={headless}) was modified in place"
+                ));
+            }
+            let full = served.system_prompt();
+            if !full.starts_with(upstream_text.as_ref()) {
+                return Some(format!(
+                    "upstream_prompt_mutated: the {model:?} full prompt (headless={headless}) does not preserve the upstream prefix"
                 ));
             }
         }
     }
-    UNSERVED_TEXT.into_iter().zip(named).find_map(|(text, named)| {
-        (!named).then(|| {
-            format!(
-                "unserved_stale: no pinned prompt contains {text:?} any more, so stripping the unserved sections matches nothing"
-            )
-        })
-    })
+    None
 }
 
 fn run_seed(seed: u64, mutation: NestedMetaMutation) -> Outcome {
@@ -354,7 +347,7 @@ fn run_seed(seed: u64, mutation: NestedMetaMutation) -> Outcome {
             format!("{surface}:{properties:?}:{required:?}").as_bytes(),
         );
     }
-    wrong = wrong.or_else(unserved_sections);
+    wrong = wrong.or_else(upstream_prompts_verbatim);
     for index in 0..calls {
         if wrong.is_some() {
             break;

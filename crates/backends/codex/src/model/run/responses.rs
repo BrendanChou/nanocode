@@ -850,14 +850,7 @@ fn transformed_prefix<'a>(
     } else {
         tool_specs
     };
-    let system_prompt = if tool_specs.iter().any(|spec| spec.name() == "exec") {
-        Cow::Borrowed(system_prompt)
-    } else {
-        Cow::Owned(without_lines(system_prompt, |line| {
-            line.contains("functions.exec")
-        }))
-    };
-    (tool_specs, system_prompt)
+    (tool_specs, Cow::Borrowed(system_prompt))
 }
 
 pub(super) fn request_profile(

@@ -929,7 +929,6 @@ pub enum RefusalFallbackScope {
 }
 
 const STANDARD_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
-const DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS: u64 = 190_000;
 
 fn request_images(model: &str, context_window_tokens: u64) -> ImageWindow {
     if model.starts_with("@cf/") {
@@ -8507,6 +8506,7 @@ pub struct ClaudeParityProbe {
     pub code_mode_docs_read_image: bool,
     pub folded_effort_restored: bool,
     pub headless_idle_keepalive_stopped: bool,
+    pub upstream_prompts_preserved: bool,
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -8789,6 +8789,33 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
     interactive_state.requested.set(Some(now));
     let headless_idle_keepalive_stopped = headless_state.refresh_due(&keep_req).is_none()
         && interactive_state.refresh_due(&keep_req).is_some();
+    let upstream_blocks = crate::upstream::system_blocks();
+    let system_preserved = [false, true].into_iter().all(|code_only| {
+        [false, true].into_iter().all(|codesign| {
+            [false, true].into_iter().all(|headless| {
+                [
+                    "claude-opus-5-5",
+                    "claude-fable-5-2",
+                    "claude-sonnet-5-5",
+                    "claude-haiku-5-5",
+                ]
+                .into_iter()
+                .all(|model| {
+                    let rendered = crate::instructions::default_system_blocks(
+                        code_only, model, codesign, false, headless,
+                    );
+                    rendered.len() >= upstream_blocks.len()
+                        && rendered[..upstream_blocks.len()] == upstream_blocks[..]
+                })
+            })
+        })
+    });
+    let bash_preserved = crate::upstream::tool_definition("Bash").is_some_and(|orig| {
+        let mut checked = orig.clone();
+        crate::instructions::upstream_tool("claude-opus-5-5", true, true, &mut checked);
+        checked.description == orig.description
+    });
+    let upstream_prompts_preserved = system_preserved && bash_preserved;
     Ok(ClaudeParityProbe {
         headless_display,
         interactive_display,
@@ -8815,6 +8842,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         code_mode_docs_read_image,
         folded_effort_restored,
         headless_idle_keepalive_stopped,
+        upstream_prompts_preserved,
     })
 }
 
@@ -8895,28 +8923,23 @@ mod durable_prompt_tests {
 
     #[cfg(not(target_family = "wasm"))]
     #[test]
-    fn compaction_threshold_caps_default_1m_window_and_respects_overrides() {
-        // Default 1M models cap at 190k - 33k = 157k (safely under Anthropic's 200k 2x cliff)
+    fn compaction_threshold_matches_upstream_window_and_respects_overrides() {
         assert_eq!(
             compute_compaction_threshold(1_000_000, None, None, 128_000),
-            157_000
+            1_000_000 - (128_000 + 13_000)
         );
-        // Explicit auto_compact_window_tokens still overrides the 190k cap
         assert_eq!(
             compute_compaction_threshold(1_000_000, None, Some(500_000), 128_000),
             500_000 - (128_000 + 13_000)
         );
-        // Explicit auto_compact_token_limit still overrides
         assert_eq!(
             compute_compaction_threshold(1_000_000, Some(400_000), None, 128_000),
             400_000
         );
-        // Standard 200k models preserve 200k - 33k = 167k
         assert_eq!(
             compute_compaction_threshold(STANDARD_CONTEXT_WINDOW_TOKENS, None, None, 64_000),
             STANDARD_CONTEXT_WINDOW_TOKENS - DEFAULT_COMPACTION_RESERVED_TOKENS
         );
-        // OpenAI 500k GPT-6.2 models must NOT be capped at Anthropic 190k cliff (157k).
         assert_eq!(
             compute_compaction_threshold_for_model("gpt-6.2-sol", 500_000, None, None, 128_000),
             500_000 - (128_000 + 13_000)
@@ -8925,10 +8948,9 @@ mod durable_prompt_tests {
             compute_compaction_threshold_for_model("gpt-6.2-astra", 500_000, None, None, 128_000),
             500_000 - (128_000 + 13_000)
         );
-        // Anthropic 1M models stay safely capped under Anthropic 200k 2x pricing cliff.
         assert_eq!(
             compute_compaction_threshold_for_model("claude-opus-5-5", 1_000_000, None, None, 128_000),
-            157_000
+            1_000_000 - (128_000 + 13_000)
         );
     }
 
@@ -9066,14 +9088,9 @@ pub(crate) fn compute_compaction_threshold_for_model(
     if let Some(limit) = auto_compact_token_limit {
         return limit.min(context_window_tokens);
     }
-    let is_openai = crate::openai_responses::is_openai_model(model);
-    let default_window = if !is_openai && context_window_tokens > STANDARD_CONTEXT_WINDOW_TOKENS {
-        DEFAULT_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS
-    } else {
-        context_window_tokens
-    };
+    let _ = model;
     let window = auto_compact_window_tokens
-        .unwrap_or(default_window)
+        .unwrap_or(context_window_tokens)
         .min(context_window_tokens);
     let reserve = if window > STANDARD_CONTEXT_WINDOW_TOKENS {
         DEFAULT_COMPACTION_RESERVED_TOKENS.max(output_reserve.saturating_add(13_000))

@@ -106,19 +106,9 @@ pub const fn context_window_compact_token_limit(context_window_tokens: u64) -> u
     context_window_tokens.saturating_mul(9) / 10
 }
 
-const ANTHROPIC_STANDARD_CONTEXT_WINDOW_TOKENS: u64 = 200_000;
-const ANTHROPIC_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS: u64 = 190_000;
-
 #[must_use]
-pub fn default_auto_compact_token_limit(model: &str, context_window_tokens: u64) -> u64 {
-    let effective_window = if crate::client::transport::anthropic::is_anthropic_model(model)
-        && context_window_tokens > ANTHROPIC_STANDARD_CONTEXT_WINDOW_TOKENS
-    {
-        ANTHROPIC_LONG_CONTEXT_AUTO_COMPACT_WINDOW_TOKENS
-    } else {
-        context_window_tokens
-    };
-    context_window_compact_token_limit(effective_window)
+pub fn default_auto_compact_token_limit(_model: &str, context_window_tokens: u64) -> u64 {
+    context_window_compact_token_limit(context_window_tokens)
 }
 
 #[must_use]
@@ -819,12 +809,12 @@ mod tests {
     }
 
     #[test]
-    fn default_auto_compact_token_limit_caps_anthropic_1m_below_200k_cliff() {
+    fn default_auto_compact_token_limit_matches_upstream_window() {
         for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
             assert_eq!(
                 default_auto_compact_token_limit(model, 1_000_000),
-                171_000,
-                "{model} default 1M window should auto-compact at 190k * 0.9 = 171k"
+                900_000,
+                "{model} default 1M window should auto-compact at 1M * 0.9 = 900k"
             );
             assert_eq!(
                 default_auto_compact_token_limit(model, 200_000),
