@@ -14,6 +14,7 @@ mod shard;
 mod spill;
 mod sql;
 mod sqlite;
+pub use sqlite::RETIRED_GATE_BYTES;
 mod store;
 pub use spill::install_native_external_store;
 mod wire;

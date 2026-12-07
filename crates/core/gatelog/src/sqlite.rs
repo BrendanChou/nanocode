@@ -43,38 +43,44 @@ const MOVE_ROOT_SOLE: &str =
 
 const MOVE_ROOT: &str = "UPDATE mws_root SET root = CAST(?3 AS INTEGER) WHERE session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= mws_root.slot * CAST(?2 AS INTEGER) AND g.id < (mws_root.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), mws_root.slot * CAST(?2 AS INTEGER)) = mws_root.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1";
 
-const RETIRE_GATES: &str = "DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?2 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND id < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER))";
+pub const RETIRED_GATE_BYTES: i64 = 4096;
 
-const RETIRE_SPILL: &str = "DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?2 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND gate < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER))";
+const RETIRE_SPILLED: &str = "DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_root m CROSS JOIN mws_spill s JOIN mws_gate g ON g.id = s.gate WHERE m.session = CAST(?1 AS INTEGER) AND s.gate >= m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) AND s.gate < m.slot * CAST(?2 AS INTEGER) + m.root GROUP BY s.gate HAVING max(length(g.body) + coalesce(length(g.chunks), 0)) + sum(length(s.body)) >= CAST(?4 AS INTEGER) * (count(*) + 1))";
 
-const RETIRE_GATES_BELOW: &str =
-    "DELETE FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER)";
+const RETIRE_SPILL: &str = "DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND gate < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM mws_gate g WHERE g.id = mws_spill.gate)";
 
-const RETIRE_SPILL_BELOW: &str =
-    "DELETE FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER)";
+const RETIRE_GATES: &str = "DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND id < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND length(body) + coalesce(length(chunks), 0) >= CAST(?4 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_spill s WHERE s.gate = mws_gate.id)";
 
-fn retired<'a>(
-    key: i64,
-    spills: bool,
-    root: Option<i64>,
-) -> impl Iterator<Item = SqlQuery<'a>> {
+const RETIRE_SPILLED_BELOW: &str = "DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_spill s JOIN mws_gate g ON g.id = s.gate WHERE s.gate >= CAST(?1 AS INTEGER) AND s.gate < CAST(?2 AS INTEGER) GROUP BY s.gate HAVING max(length(g.body) + coalesce(length(g.chunks), 0)) + sum(length(s.body)) >= CAST(?3 AS INTEGER) * (count(*) + 1))";
+
+const RETIRE_SPILL_BELOW: &str = "DELETE FROM mws_spill WHERE gate >= CAST(?1 AS INTEGER) AND gate < CAST(?2 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_gate g WHERE g.id = mws_spill.gate)";
+
+const RETIRE_GATES_BELOW: &str = "DELETE FROM mws_gate WHERE id >= CAST(?1 AS INTEGER) AND id < CAST(?2 AS INTEGER) AND length(body) + coalesce(length(chunks), 0) >= CAST(?3 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_spill s WHERE s.gate = mws_gate.id)";
+
+fn retired<'a>(key: i64, from: u64, root: Option<i64>) -> impl Iterator<Item = SqlQuery<'a>> {
     let kept = crate::sim::mutated(crate::sim::Mutation::CompactionRowsKept);
-    let (gates, spill) = if root.is_some() {
-        (RETIRE_GATES_BELOW, RETIRE_SPILL_BELOW)
-    } else {
-        (RETIRE_GATES, RETIRE_SPILL)
+    let from = i64::try_from(from).unwrap_or(i64::MAX);
+    let statements = match root {
+        Some(id) => {
+            let at = id - (id & (SPAN - 1)) + from;
+            [
+                (RETIRE_SPILLED_BELOW, vec![at, id, RETIRED_GATE_BYTES]),
+                (RETIRE_SPILL_BELOW, vec![at, id]),
+                (RETIRE_GATES_BELOW, vec![at, id, RETIRED_GATE_BYTES]),
+            ]
+        }
+        None => [
+            (RETIRE_SPILLED, vec![key, SPAN, from, RETIRED_GATE_BYTES]),
+            (RETIRE_SPILL, vec![key, SPAN, from]),
+            (RETIRE_GATES, vec![key, SPAN, from, RETIRED_GATE_BYTES]),
+        ],
     };
-    let params = move || match root {
-        Some(id) => vec![SqlParam::Int(id - (id & (SPAN - 1))), SqlParam::Int(id)],
-        None => vec![SqlParam::Int(key), SqlParam::Int(SPAN)],
-    };
-    (!kept)
-        .then_some(gates)
+    statements
         .into_iter()
-        .chain((spills && !kept).then_some(spill))
-        .map(move |sql| SqlQuery {
+        .filter(move |_| !kept)
+        .map(|(sql, params)| SqlQuery {
             sql,
-            params: params(),
+            params: params.into_iter().map(SqlParam::Int).collect(),
         })
 }
 
@@ -113,7 +119,7 @@ pub(crate) struct Statements {
 pub(crate) const HEX: Statements = Statements {
     chunked: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.chunks) FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id = m.slot * CAST(?2 AS INTEGER) + j.value AND g.chunks IS NOT NULL ORDER BY g.id",
     gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), unhex(?4), nullif(unhex(?5), x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
-    gates_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) + 1 AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
+    gates_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), hex(substr(g.body, CAST(?3 AS INTEGER))), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
     live_if_no_snap: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), hex(g.body) FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = unhex(?3)) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
@@ -138,7 +144,7 @@ pub(crate) const HEX: Statements = Statements {
 pub(crate) const RAW: Statements = Statements {
     chunked: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.chunks FROM mws_root m CROSS JOIN json_each(?3) j CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id = m.slot * CAST(?2 AS INTEGER) + j.value AND g.chunks IS NOT NULL ORDER BY g.id",
     gate: "INSERT INTO mws_gate (id, body, chunks) SELECT m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER), ?4, nullif(?5, x'') FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= m.slot * CAST(?2 AS INTEGER) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), m.slot * CAST(?2 AS INTEGER)) = m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1 RETURNING CAST(id AS TEXT)",
-    gates_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) + 1 AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
+    gates_after: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, CAST(?3 AS INTEGER) + 1) AND g.id <= m.slot * CAST(?2 AS INTEGER) + CAST(?4 AS INTEGER) ORDER BY g.id",
     head: "SELECT CAST(m.root AS TEXT), CAST(coalesce(g.id - m.slot * CAST(?2 AS INTEGER), 0) AS TEXT), substr(g.body, CAST(?3 AS INTEGER)), m.id, CAST(m.slot AS TEXT) FROM mws_root m LEFT JOIN mws_gate g ON g.id = (SELECT g2.id FROM mws_gate g2 WHERE g2.id >= m.slot * CAST(?2 AS INTEGER) AND g2.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g2.id DESC LIMIT 1) WHERE m.session = CAST(?1 AS INTEGER)",
     live: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
     live_if_no_snap: "SELECT CAST(g.id - m.slot * CAST(?2 AS INTEGER) AS TEXT), g.body FROM mws_root m CROSS JOIN mws_gate g WHERE m.session = CAST(?1 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_template WHERE digest = ?3) AND g.id >= m.slot * CAST(?2 AS INTEGER) + max(m.root, 1) AND g.id < (m.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id",
@@ -623,7 +629,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     },
                 });
             }
-            let creates = !pieces.is_empty()
+            let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
                 && !self.spill.load(std::sync::atomic::Ordering::Acquire)
                 && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
             if creates {
@@ -658,10 +664,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             statements.push(gate_query);
             let last = statements.len() - 1;
             if gate.header.kind == Kind::Compaction {
-                let spills = creates
-                    || !pieces.is_empty()
-                    || self.spill.load(std::sync::atomic::Ordering::Acquire);
-                statements.extend(retired(key, spills, sole));
+                statements.extend(retired(key, head.root, sole));
             }
             let mut sink = |statement: usize, _: &[Option<&[u8]>]| {
                 if statement == last {
@@ -672,7 +675,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             let written = self
                 .batch(SqlAccess::Write, "mws_gate", &statements, &mut sink)
                 .await;
-            if written.is_ok() && !pieces.is_empty() {
+            if written.is_ok() && (creates || !pieces.is_empty()) {
                 self.spill.store(true, std::sync::atomic::Ordering::Release);
             }
             written
@@ -845,7 +848,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
             });
         }
-        let creates = !pieces.is_empty()
+        let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
             && !self.spill.load(std::sync::atomic::Ordering::Acquire)
             && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
         if creates {
@@ -879,10 +882,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             ],
         });
         if gate.header.kind == Kind::Compaction {
-            let spills = creates
-                || !pieces.is_empty()
-                || self.spill.load(std::sync::atomic::Ordering::Acquire);
-            stmts.extend(retired(key, spills, None));
+            stmts.extend(retired(key, head.root, None));
         }
         let mut landed = 0_u64;
         let mut slot: Option<i64> = None;
@@ -897,7 +897,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         let outcome = self
             .batch(SqlAccess::Write, "mws_claim_gate", &stmts, &mut sink)
             .await;
-        if outcome.is_ok() && !pieces.is_empty() {
+        if outcome.is_ok() && (creates || !pieces.is_empty()) {
             self.spill.store(true, std::sync::atomic::Ordering::Release);
         }
         match (&outcome, landed, delta) {

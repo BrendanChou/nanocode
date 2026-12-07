@@ -381,11 +381,17 @@ enum Statement {
     RetireSpill,
     RetireGatesBelow,
     RetireSpillBelow,
+    RetireSpilled,
+    RetireSpilledBelow,
 }
 
 impl Statement {
     fn of(sql: &str) -> Self {
-        let kind = if sql.starts_with("DELETE FROM mws_gate WHERE id >= CAST(?1") {
+        let kind = if sql.starts_with("DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_spill") {
+            Self::RetireSpilledBelow
+        } else if sql.starts_with("DELETE FROM mws_gate WHERE id IN") {
+            Self::RetireSpilled
+        } else if sql.starts_with("DELETE FROM mws_gate WHERE id >= CAST(?1") {
             Self::RetireGatesBelow
         } else if sql.starts_with("DELETE FROM mws_spill WHERE gate >= CAST(?1") {
             Self::RetireSpillBelow
@@ -493,6 +499,8 @@ impl Statement {
                 | Self::RetireSpill
                 | Self::RetireGatesBelow
                 | Self::RetireSpillBelow
+                | Self::RetireSpilled
+                | Self::RetireSpilledBelow
         )
     }
 }
@@ -535,6 +543,28 @@ impl Tables {
         Ok(())
     }
 
+    fn inline_bytes(gate: &GateRow) -> i64 {
+        let bytes = gate.body.len() + gate.chunks.as_ref().map_or(0, |chunks| chunks.len());
+        i64::try_from(bytes).unwrap_or(i64::MAX)
+    }
+
+    fn pieces(&self, id: i64) -> i64 {
+        let pieces = self.spill.range((id, i64::MIN)..=(id, i64::MAX)).count();
+        i64::try_from(pieces).unwrap_or(i64::MAX)
+    }
+
+    fn stored_bytes(&self, id: i64) -> i64 {
+        let Some(gate) = self.gates.get(&id) else {
+            return 0;
+        };
+        let pieces: usize = self
+            .spill
+            .range((id, i64::MIN)..=(id, i64::MAX))
+            .map(|(_, body)| body.len())
+            .sum();
+        Self::inline_bytes(gate).saturating_add(i64::try_from(pieces).unwrap_or(i64::MAX))
+    }
+
     fn insert_piece(&mut self, gate: i64, piece: i64, body: Vec<u8>) -> Result<(), StoreError> {
         if self.spill.contains_key(&(gate, piece)) {
             return Err(StoreError::Backend(UNIQUE_SPILL.to_owned()));
@@ -570,6 +600,8 @@ impl Tables {
             | Statement::Spilled
             | Statement::RetireSpill
             | Statement::RetireSpillBelow
+            | Statement::RetireSpilled
+            | Statement::RetireSpilledBelow
                 if !self.spill_table =>
             {
                 Err(StoreError::Backend("no such table: mws_spill".to_owned()))
@@ -610,37 +642,55 @@ impl Tables {
                     Ok(Vec::new())
                 }
             }
-            Statement::RetireGatesBelow | Statement::RetireSpillBelow => {
-                let (from, to) = (params.int(0), params.int(1));
-                if kind == Statement::RetireGatesBelow {
-                    let retired: Vec<i64> = self.gates.range(from..to).map(|(id, _)| *id).collect();
-                    if !retired.is_empty() {
-                        points.insert("sqlite_rows_retired");
-                    }
-                    for id in retired {
-                        self.gates.remove(&id);
-                    }
+            Statement::RetireGates
+            | Statement::RetireSpill
+            | Statement::RetireSpilled
+            | Statement::RetireGatesBelow
+            | Statement::RetireSpillBelow
+            | Statement::RetireSpilledBelow => {
+                let below = matches!(
+                    kind,
+                    Statement::RetireGatesBelow
+                        | Statement::RetireSpillBelow
+                        | Statement::RetireSpilledBelow
+                );
+                let (from, to) = if below {
+                    (params.int(0), params.int(1))
                 } else {
-                    self.spill.retain(|(gate, _), _| *gate < from || *gate >= to);
-                }
-                Ok(Vec::new())
-            }
-            Statement::RetireGates | Statement::RetireSpill => {
-                span(1);
-                let Some(root) = self.roots.get(&params.int(0)) else {
-                    return Ok(Vec::new());
+                    span(1);
+                    let Some(root) = self.roots.get(&params.int(0)) else {
+                        return Ok(Vec::new());
+                    };
+                    (
+                        root.slot * SPAN + params.int(2),
+                        root.slot * SPAN + root.root,
+                    )
                 };
-                let (from, to) = (root.slot * SPAN, root.slot * SPAN + root.root);
-                if kind == Statement::RetireGates {
-                    let retired: Vec<i64> = self.gates.range(from..to).map(|(id, _)| *id).collect();
-                    if !retired.is_empty() {
-                        points.insert("sqlite_rows_retired");
-                    }
-                    for id in retired {
-                        self.gates.remove(&id);
-                    }
-                } else {
-                    self.spill.retain(|(gate, _), _| *gate < from || *gate >= to);
+                let to = to.max(from);
+                if matches!(kind, Statement::RetireSpill | Statement::RetireSpillBelow) {
+                    let gates = &self.gates;
+                    self.spill.retain(|(gate, _), _| {
+                        *gate < from || *gate >= to || gates.contains_key(gate)
+                    });
+                    return Ok(Vec::new());
+                }
+                let bytes = params.int(if below { 2 } else { 3 });
+                let spilled = matches!(kind, Statement::RetireSpilled | Statement::RetireSpilledBelow);
+                let retired: Vec<i64> = self
+                    .gates
+                    .range(from..to)
+                    .map(|(id, _)| *id)
+                    .filter(|id| {
+                        let pieces = self.pieces(*id);
+                        (pieces > 0) == spilled
+                            && self.stored_bytes(*id) >= bytes.saturating_mul(pieces + 1)
+                    })
+                    .collect();
+                if !retired.is_empty() {
+                    points.insert("sqlite_rows_retired");
+                }
+                for id in retired {
+                    self.gates.remove(&id);
                 }
                 Ok(Vec::new())
             }
@@ -741,13 +791,15 @@ impl Tables {
                 let floor = root.root.max(1);
                 let (from, until) = match kind {
                     Statement::LiveAfter => (floor.max(params.int(2) + 1), SPAN - 1),
-                    Statement::LiveRange => (floor.max(params.int(2) + 1), params.int(3)),
-                    Statement::GatesAfter => (params.int(2) + 1, params.int(3)),
+                    Statement::LiveRange | Statement::GatesAfter => {
+                        (floor.max(params.int(2) + 1), params.int(3))
+                    }
                     _ => (floor, SPAN - 1),
                 };
+                let until = until.min(SPAN - 1).max(from - 1);
                 let rows = self
                     .gates
-                    .range(base + from..=base + until.min(SPAN - 1))
+                    .range(base + from..base + until + 1)
                     .map(|(id, gate)| vec![Cell::Int(id - base), Cell::Blob(gate.body.clone())]);
                 Ok(if kind == Statement::LiveTip {
                     rows.last().into_iter().collect()
@@ -1346,7 +1398,7 @@ impl Sim<'_> {
             let raw: Vec<(u64, GateRow)> = state
                 .tables
                 .gates
-                .range(base..base + SPAN)
+                .range(base + root.root.max(1)..base + SPAN)
                 .map(|(id, gate)| {
                     (
                         u64::try_from(id - base).expect("a positive seq"),
@@ -1399,14 +1451,24 @@ impl Sim<'_> {
                 .and_then(|at| rows.get(usize::try_from(at).ok()?))
         };
         self.run.checked(Invariant::D6);
-        if let Some((first, _)) = rows.first()
-            && *first < floor
-        {
+        let kept = self.db.with(|state| {
+            let tables = &state.tables;
+            let root = tables.roots.get(&enrolled)?;
+            let base = root.slot * SPAN;
+            tables
+                .gates
+                .range(base..base + root.root)
+                .map(|(id, _)| (*id - base, tables.stored_bytes(*id), tables.pieces(*id)))
+                .find(|(_, bytes, pieces)| {
+                    *bytes >= gatelog::RETIRED_GATE_BYTES.saturating_mul(pieces + 1)
+                })
+        });
+        if let Some((seq, bytes, pieces)) = kept {
             self.run.fail(
                 Invariant::D6,
                 format!(
-                    "the store still holds gates {first} through {} below the compaction root {floor}",
-                    floor - 1
+                    "the store still holds gate {seq} of {bytes} bytes in {} rows below the compaction root {floor}",
+                    pieces + 1
                 ),
             );
             return;
