@@ -439,7 +439,21 @@ fn hosted(seed: u64, clock: &Clock, wrapped: bool) -> Result<(), String> {
     Ok(())
 }
 
+fn agent_host() -> Result<(), String> {
+    use nanocode_tool_runtime::effects::EffectGate as _;
+    let (_, logs) = nanocode_agent_host::gate_sessions(
+        Arc::new(nanocode_gatelog::MemoryGates::new()),
+        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
+    );
+    if logs.facts().gates_cells() {
+        Ok(())
+    } else {
+        Err("lazy_gate: the agent host's gate sessions do not let exec gate its own cells, so every cell writes its gate row before it runs".to_owned())
+    }
+}
+
 pub(super) fn lazy_gate(seed: u64, clock: &Clock) -> Result<(), String> {
+    agent_host()?;
     crashed_read(seed, clock)?;
     hosted(seed, clock, false)?;
     hosted(seed, clock, true)?;
