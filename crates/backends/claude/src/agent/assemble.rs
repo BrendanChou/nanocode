@@ -107,6 +107,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     let mut code_turn_preempt = Vec::new();
     let mut code_turn_settle = Vec::new();
     let mut code_quiet = Vec::new();
+    let mut cells = HashSet::new();
     let mut agent_bound = Vec::new();
     let mut turn_hold = Vec::new();
     let mut round_notices = Vec::new();
@@ -130,6 +131,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         code_turn_preempt.extend(native.code_turn_preempt);
         code_turn_settle.extend(native.code_turn_settle);
         code_quiet.extend(native.code_quiet);
+        cells.extend(native.cells);
         agent_bound.extend(native.agent_bound);
         turn_hold.extend(native.turn_hold);
         round_notices.extend(native.round_notices);
@@ -335,6 +337,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             code_turn_preempt: Vec::new(),
             code_turn_settle: Vec::new(),
             code_quiet: Vec::new(),
+            cells: std::mem::take(&mut cells),
             nested_tools: nested_tools.clone(),
             recovery: recovery.clone(),
             abandon: abandon.clone(),
@@ -367,6 +370,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         code_turn_preempt.extend(adapted.code_turn_preempt);
         code_turn_settle.extend(adapted.code_turn_settle);
         code_quiet.extend(adapted.code_quiet);
+        cells.extend(adapted.cells);
         agent_bound.extend(adapted.agent_bound);
         turn_hold.extend(adapted.turn_hold);
         round_notices.extend(adapted.round_notices);
@@ -639,6 +643,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         code_turn_preempt,
         code_turn_settle,
         code_quiet,
+        cells,
         turn_hold,
         round_notices,
         deadline: builder.deadline.map(if builder.stop_at_target {

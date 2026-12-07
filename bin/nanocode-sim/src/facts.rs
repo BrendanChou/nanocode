@@ -801,6 +801,7 @@ impl World {
             call_id: call.clone(),
             tool: "Bash".to_owned(),
             target: IntentTarget::ToolUse(block),
+            cell: false,
         });
         if mutated(FactsMutation::DispatchBeforeIntent) {
             self.dispatch(&call);

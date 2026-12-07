@@ -485,6 +485,7 @@ impl Inner {
     }
 
     pub(crate) async fn fact_intent(&self, turn: &str, call_id: &str, tool: &str) -> Result<()> {
+        let cell = self.config.nano.is_cell(tool);
         let Some(facts) = &self.config.facts else {
             return Ok(());
         };
@@ -506,6 +507,7 @@ impl Inner {
             call_id: call_id.to_owned(),
             tool: tool.to_owned(),
             target: IntentTarget::ToolUse(block),
+            cell,
         });
         facts.commit(fact).await.map(drop)
     }

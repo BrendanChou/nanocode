@@ -830,7 +830,7 @@ impl State {
         facts.read(result_of(id)).await
     }
 
-    pub(super) async fn fact_intent(&self, turn: Option<&str>, id: &str) -> Result<()> {
+    pub(super) async fn fact_intent(&self, turn: Option<&str>, id: &str, cell: bool) -> Result<()> {
         let Some(facts) = self.facts() else {
             return Ok(());
         };
@@ -858,6 +858,7 @@ impl State {
             call_id: id.to_owned(),
             tool,
             target: IntentTarget::ToolUse(block),
+            cell,
         });
         facts.commit(fact).await.map(drop)
     }

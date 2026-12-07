@@ -345,10 +345,6 @@ impl nanocode_tool_runtime::effects::EffectGate for Effects {
         self.ended.fetch_add(1, Ordering::SeqCst);
         Box::pin(async {})
     }
-
-    fn gates_cells(&self) -> bool {
-        true
-    }
 }
 
 struct Hosted(Arc<Effects>);
@@ -370,12 +366,31 @@ impl nanocode_tool_runtime::FunctionHandler for Hosted {
     }
 }
 
-fn hosted(seed: u64, clock: &Clock, wrapped: bool) -> Result<(), String> {
+fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(), String> {
     let effects = Arc::new(Effects::default());
     let tools = nanocode_tool_runtime::Tools::builder()
         .build()
-        .map_err(|error| format!("lazy_gate: tools: {error:?}"))?
-        .code_mode_host(nanocode_code_mode::code_mode::LocalCells::new())
+        .map_err(|error| format!("lazy_gate: tools: {error:?}"))?;
+    let tools = if routed {
+        let executors = nanocode_code_mode::remote::CodeModeExecutors::new();
+        let local: Arc<str> = Arc::from("local");
+        executors.insert(
+            Arc::clone(&local),
+            Arc::new(nanocode_code_mode::code_mode::LocalCells::new())
+                as Arc<dyn nanocode_code_mode::embedded::CodeModeHost>,
+        );
+        executors.set_default(Some(local));
+        tools.code_mode_host(executors)
+    } else {
+        tools.code_mode_host(nanocode_code_mode::code_mode::LocalCells::new())
+    };
+    let label = match (wrapped, routed) {
+        (true, false) => "native",
+        (false, false) => "embedded",
+        (true, true) => "native routed",
+        (false, true) => "embedded routed",
+    };
+    let tools = tools
         .with_default_effect_gate(Arc::clone(&effects) as Arc<dyn nanocode_tool_runtime::effects::EffectGate>);
     let builtin = [READ, EXTERNAL]
         .map(|name| {
@@ -387,7 +402,7 @@ fn hosted(seed: u64, clock: &Clock, wrapped: bool) -> Result<(), String> {
             )) as Arc<dyn nanocode_tool_runtime::Tool>
         })
         .to_vec();
-    let session = format!("lazy-hosted-{seed}-{wrapped}");
+    let session = format!("lazy-hosted-{seed}-{wrapped}-{routed}");
     let mut spawned = Vec::new();
     let mut cell = |source: &str, call: &str| -> Result<CodeModeExecution, String> {
         let context = cell_context(&session, call);
@@ -419,7 +434,7 @@ fn hosted(seed: u64, clock: &Clock, wrapped: bool) -> Result<(), String> {
     if !read.success || execs != 0 || ended != 0 {
         return Err(format!(
             "lazy_gate: a read-only cell on the {} runtime gated exec {execs} times and ended {ended} gates (success {})",
-            if wrapped { "native" } else { "embedded" },
+            label,
             read.success
         ));
     }
@@ -432,31 +447,25 @@ fn hosted(seed: u64, clock: &Clock, wrapped: bool) -> Result<(), String> {
     if !external.success || execs != 1 || ended != 1 || externals != 1 || ungated != 0 {
         return Err(format!(
             "lazy_gate: an external cell on the {} runtime gated exec {execs} times, ended {ended} gates and ran {externals} external calls, {ungated} before its gate (success {})",
-            if wrapped { "native" } else { "embedded" },
+            label,
             external.success
         ));
     }
     Ok(())
 }
 
-fn agent_host() -> Result<(), String> {
-    use nanocode_tool_runtime::effects::EffectGate as _;
-    let (_, logs) = nanocode_agent_host::gate_sessions(
-        Arc::new(nanocode_gatelog::MemoryGates::new()),
-        Arc::new(nanocode::claude::durability::ClaudeExtract::new(Vec::new())),
-    );
-    if logs.facts().gates_cells() {
-        Ok(())
+pub(super) fn lazy_gate(seed: u64, clock: &Clock, ungated: bool) -> Result<(), String> {
+    nanocode_tool_runtime::sim::mutate(if ungated {
+        nanocode_tool_runtime::sim::Mutation::CellsUngated
     } else {
-        Err("lazy_gate: the agent host's gate sessions do not let exec gate its own cells, so every cell writes its gate row before it runs".to_owned())
-    }
-}
-
-pub(super) fn lazy_gate(seed: u64, clock: &Clock) -> Result<(), String> {
-    agent_host()?;
+        nanocode_tool_runtime::sim::Mutation::None
+    });
+    let hosts = [(false, false), (true, false), (false, true), (true, true)]
+        .into_iter()
+        .try_for_each(|host| hosted(seed, clock, host));
+    nanocode_tool_runtime::sim::mutate(nanocode_tool_runtime::sim::Mutation::None);
+    hosts?;
     crashed_read(seed, clock)?;
-    hosted(seed, clock, false)?;
-    hosted(seed, clock, true)?;
     rows(seed, clock, "await tools.x({}); await tools.r({}); await tools.x({}); text('done')", (4, 0))?;
     rows(seed, clock, "await tools.r({}); await tools.r({}); await tools.x({}); text('done')", (4, 2))?;
     refused(seed, clock, true)?;

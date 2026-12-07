@@ -945,6 +945,7 @@ impl Ctx<'_> {
                         model_out: seq,
                         block: u32::try_from(block).map_err(|error| error.to_string())?,
                     }),
+                    cell: false,
                 }),
             )
             .await?;
@@ -2802,6 +2803,7 @@ async fn put_uses(facts: &GateFacts, family: Family, calls: &[Called<'_>]) -> Re
                     model_out: seq,
                     block: u32::try_from(block).map_err(|error| error.to_string())?,
                 }),
+                cell: false,
             }),
         )
         .await?;

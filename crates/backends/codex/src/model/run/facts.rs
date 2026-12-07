@@ -362,7 +362,12 @@ pub(super) async fn fact_model(
     facts.commit(fact).await.map(drop)
 }
 
-pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &str) -> Result<()> {
+pub(super) async fn fact_intent(
+    steps: &ExecutionSteps,
+    call_id: &str,
+    tool: &str,
+    cell: bool,
+) -> Result<()> {
     let Some(facts) = steps.facts() else {
         return Ok(());
     };
@@ -389,6 +394,7 @@ pub(super) async fn fact_intent(steps: &ExecutionSteps, call_id: &str, tool: &st
         call_id: call_id.to_owned(),
         tool: tool.to_owned(),
         target: IntentTarget::ToolUse(block),
+        cell,
     });
     facts.commit(fact).await.map(drop)
 }

@@ -8,10 +8,10 @@ pub(super) fn call_tool<'a>(
     input: (Value, Option<nanocode_sync::SharedStr>),
     handler: &'a Handler,
     events: &'a AgentEventPublisher,
-    control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>),
+    control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>, bool),
 ) -> AgentFuture<'a, Result<ContentBlock>> {
     Box::pin(async move {
-        let (cursor, cancel, recovered) = control;
+        let (cursor, cancel, recovered, cell) = control;
         let index = cursor.index;
         let (input, recorded) = input;
         let call = |arguments| event::ToolCall {
@@ -63,7 +63,7 @@ pub(super) fn call_tool<'a>(
         };
         let mut stopped = false;
         if recovered.is_none() {
-            state.fact_intent(cursor.operation.as_deref(), id).await?;
+            state.fact_intent(cursor.operation.as_deref(), id, cell).await?;
         }
         let outcome = if let Some(reply) = recovered {
             Ok(reply)

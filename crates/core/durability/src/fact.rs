@@ -234,6 +234,8 @@ pub struct Intent<V> {
     pub call_id: String,
     pub tool: String,
     pub target: IntentTarget<V>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cell: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -404,6 +406,7 @@ impl<V, D> Fact<V, D> {
                         input: value(input)?,
                     },
                 },
+                cell: intent.cell,
             }),
             Self::EffectResult(result) => Fact::EffectResult(EffectResult {
                 call_id: result.call_id.clone(),

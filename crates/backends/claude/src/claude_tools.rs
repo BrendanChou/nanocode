@@ -761,6 +761,9 @@ fn catalog(
         };
         let tool_name = name.to_string();
         native.shared_tool_names.insert(tool_name.clone());
+        if matches!(call, Call::Exec) {
+            native.cells.insert(tool_name.clone());
+        }
         let definition = ToolDefinition {
             description,
             name: tool_name,

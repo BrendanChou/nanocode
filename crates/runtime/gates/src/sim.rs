@@ -56,11 +56,12 @@ pub enum Mutation {
     AnswersUnread,
     ReplayedUntipped,
     TurnCostUnread,
+    ExecNamedCell,
     HarnessDeduplicated,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 50] = [
+    pub const ALL: [Self; 51] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -110,6 +111,7 @@ impl Mutation {
         Self::AnswersUnread,
         Self::ReplayedUntipped,
         Self::TurnCostUnread,
+        Self::ExecNamedCell,
         Self::HarnessDeduplicated,
     ];
 
@@ -164,6 +166,7 @@ impl Mutation {
             Self::AnswersUnread => "gates_answers_unread",
             Self::ReplayedUntipped => "gates_replayed_untipped",
             Self::TurnCostUnread => "gates_turn_cost_unread",
+            Self::ExecNamedCell => "gates_exec_named_cell",
             Self::HarnessDeduplicated => "gates_harness_deduplicated",
         }
     }

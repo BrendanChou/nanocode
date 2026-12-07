@@ -978,6 +978,7 @@ fn run_checks_inner(
                 model_out: 2,
                 block: 0,
             }),
+            cell: false,
         });
         let out1 = serde_json::value::to_raw_value(&serde_json::json!({
             "tool_name": "bash",

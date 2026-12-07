@@ -1751,6 +1751,7 @@ fn derive_events(
             call_id,
             tool,
             target,
+            ..
         }) => {
             let used = match target {
                 IntentTarget::ToolUse(used) => arguments(paging, extract, call_id, used.model_out),

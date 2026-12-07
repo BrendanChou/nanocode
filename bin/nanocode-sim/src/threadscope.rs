@@ -898,6 +898,7 @@ fn scoped(rng: &mut Rng, turns: u64, state: Option<&ThreadState>) -> ThreadComma
                             parent: format!("p{id}"),
                             input: raw(&json!({ "intent": id })),
                         },
+                        cell: false,
                     }),
                     owner,
                 )],

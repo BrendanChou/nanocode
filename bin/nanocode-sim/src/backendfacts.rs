@@ -135,10 +135,11 @@ pub enum BackendFactsMutation {
     RowsCopied,
     HarnessDeduplicated,
     CompactionUnrendered,
+    ExecNamedCell,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 73] = [
+    pub const ALL: [Self; 74] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -212,6 +213,7 @@ impl BackendFactsMutation {
         Self::RowsCopied,
         Self::HarnessDeduplicated,
         Self::CompactionUnrendered,
+        Self::ExecNamedCell,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -290,6 +292,7 @@ impl BackendFactsMutation {
             Self::RowsCopied => "rows_copied",
             Self::HarnessDeduplicated => "harness_deduplicated",
             Self::CompactionUnrendered => "compaction_unrendered",
+            Self::ExecNamedCell => "exec_named_cell",
         }
     }
 
@@ -861,6 +864,7 @@ impl<F: Family> World<F> {
                 model_out: round.model_out,
                 block,
             }),
+            cell: false,
         });
         self.round = Some(round);
         if !mutated(BackendFactsMutation::ResultWithoutIntent)
@@ -1388,6 +1392,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
             nanocode_gates::sim::Mutation::PendingTemplateUnread
         }
         BackendFactsMutation::TurnCostUnread => nanocode_gates::sim::Mutation::TurnCostUnread,
+        BackendFactsMutation::ExecNamedCell => nanocode_gates::sim::Mutation::ExecNamedCell,
         BackendFactsMutation::HarnessDeduplicated => {
             nanocode_gates::sim::Mutation::HarnessDeduplicated
         }

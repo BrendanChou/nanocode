@@ -136,6 +136,7 @@ fn intent(rng: &mut Rng, world: &World, sides: &Sides, call_id: &str) -> Option<
             parent: format!("parent{call_id}"),
             input: raw(&json!({ "call": call_id })),
         },
+        cell: false,
     });
     let Some(ours) = sides.one.store().facts() else {
         flag(

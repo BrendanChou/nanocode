@@ -481,6 +481,7 @@ fn unfinished_facts(
                             .map_err(|_| invalid("its reply holds more parts than u32 counts"))?,
                     },
                 ),
+                cell: false,
             }));
             continue;
         }

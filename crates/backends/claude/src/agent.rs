@@ -453,6 +453,7 @@ pub struct ClaudeTools {
     pub(crate) code_turn_preempt: Vec<ToolCleanup>,
     pub(crate) code_turn_settle: Vec<ToolCleanup>,
     pub(crate) code_quiet: Vec<CodeQuiet>,
+    pub(crate) cells: HashSet<String>,
     pub(crate) nested_tools: Option<NestedToolLookup>,
     pub(crate) recovery: Option<ToolRecovery>,
     pub(crate) abandon: Option<ToolAbandon>,
@@ -505,6 +506,7 @@ impl nanocode_tools::ToolCollection for ClaudeTools {
             self.code_turn_preempt = replacement.code_turn_preempt;
             self.code_turn_settle = replacement.code_turn_settle;
             self.code_quiet = replacement.code_quiet;
+            self.cells = replacement.cells;
             self.nested_tools = replacement.nested_tools;
             self.recovery = replacement.recovery;
             self.abandon = replacement.abandon;
@@ -4090,6 +4092,7 @@ struct State {
     code_turn_preempt: Vec<ToolCleanup>,
     code_turn_settle: Vec<ToolCleanup>,
     code_quiet: Vec<CodeQuiet>,
+    cells: HashSet<String>,
     turn_hold: Vec<TurnHold>,
     round_notices: Vec<RoundNotices>,
     deadline: Option<crate::deadline::Reminders>,
@@ -7103,28 +7106,37 @@ impl State {
         cursor.template.tools.splice(at..at, dynamic);
     }
     fn dynamic_catalog(&self) -> Vec<(ToolDefinition, Handler)> {
+        self.dynamic_cells().0
+    }
+    fn dynamic_cells(&self) -> (Vec<(ToolDefinition, Handler)>, HashSet<String>) {
         let mut names = self
             .tools
             .iter()
             .map(|tool| tool.name.clone())
             .chain(self.server_tools.iter().map(|tool| tool.name.clone()))
             .collect::<HashSet<_>>();
-        self.dynamic_tools
-            .iter()
-            .flat_map(|factory| factory().tools)
-            .filter(|(definition, _)| {
-                !definition.name.is_empty()
-                    && definition.input_schema.is_object()
-                    && names.insert(definition.name.clone())
-            })
-            .map(|(definition, handler)| {
+        let mut tools = Vec::new();
+        let mut cells = HashSet::new();
+        for factory in &self.dynamic_tools {
+            let catalog = factory();
+            for (definition, handler) in catalog.tools {
+                if definition.name.is_empty()
+                    || !definition.input_schema.is_object()
+                    || !names.insert(definition.name.clone())
+                {
+                    continue;
+                }
+                if catalog.cells.contains(&definition.name) {
+                    cells.insert(definition.name.clone());
+                }
                 let mut handler = handler;
                 for hooks in self.tool_hooks.iter().rev() {
                     handler = hooked_handler(definition.name.clone(), handler, hooks.clone());
                 }
-                (definition, handler)
-            })
-            .collect()
+                tools.push((definition, handler));
+            }
+        }
+        (tools, cells)
     }
     fn compaction_threshold(&self) -> u64 {
         let model = self.model();
@@ -7639,7 +7651,7 @@ impl State {
         input: (Value, Option<nanocode_sync::SharedStr>),
         handler: &Handler,
         events: &AgentEventPublisher,
-        control: (&Cursor, &Cancellation, Option<ClaudeToolReply>),
+        control: (&Cursor, &Cancellation, Option<ClaudeToolReply>, bool),
     ) -> Result<ContentBlock> {
         turn::call_tool(self, id, name, input, handler, events, control).await
     }

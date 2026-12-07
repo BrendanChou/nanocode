@@ -375,6 +375,7 @@ fn inlined(fact: OwnedFact<Box<RawValue>>) -> StoredFact {
                     input: Value::Inline(input),
                 },
             },
+            cell: intent.cell,
         }),
         Fact::EffectResult(result) => Fact::EffectResult(EffectResult {
             call_id: result.call_id,
@@ -449,15 +450,15 @@ fn external(tools: &dyn Tools, tool: &str) -> bool {
     tools.effect(tool) == EffectClass::External
 }
 
-fn eager(tools: &dyn Tools, tool: &str) -> bool {
-    !(tool == EXEC && tools.gates_cells()) && external(tools, tool)
+fn eager<V>(tools: &dyn Tools, intent: &Intent<V>) -> bool {
+    let cell = intent.cell
+        || (crate::sim::mutated(crate::sim::Mutation::ExecNamedCell) && intent.tool == "exec");
+    !cell && external(tools, &intent.tool)
 }
-
-const EXEC: &str = "exec";
 
 fn gates(fact: &StoredFact, at_risk: bool, tools: &dyn Tools) -> bool {
     match fact {
-        Fact::Intent(intent) => eager(tools, &intent.tool),
+        Fact::Intent(intent) => eager(tools, intent),
         Fact::Marker(Marker::Status { status, .. }) => {
             matches!(status, TurnStatus::Finished { .. })
                 && !crate::sim::mutated(crate::sim::Mutation::ReplyBeforeGate)
@@ -631,6 +632,7 @@ impl GateSession {
                         input: resolve(input)?,
                     },
                 },
+                cell: intent.cell,
             }),
             Fact::EffectResult(result) => {
                 Fact::EffectResult(nanocode_durability_core::EffectResult {
@@ -689,7 +691,7 @@ impl GateSession {
                 )
                 .await?;
             }
-            Fact::Intent(intent) if eager(tools, &intent.tool) => {
+            Fact::Intent(intent) if eager(tools, &intent) => {
                 let id = match &intent.target {
                     IntentTarget::ToolUse(_) => intent.call_id.as_str(),
                     IntentTarget::Nested { parent, .. } => parent.as_str(),

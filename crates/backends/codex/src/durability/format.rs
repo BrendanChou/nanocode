@@ -545,6 +545,7 @@ async fn unfinished_facts(
                     model_out,
                     block: u32::try_from(block).map_err(|error| invalid(&error.to_string()))?,
                 }),
+                cell: false,
             }));
             let Some(receipt) = &step.output else {
                 open = true;

@@ -250,6 +250,10 @@ impl NanoTools {
         self.routes.contains_key(name)
     }
 
+    pub(crate) fn is_cell(&self, name: &str) -> bool {
+        matches!(self.routes.get(name), Some(Route::Exec))
+    }
+
     pub fn is_code_mode(&self, name: &str) -> bool {
         matches!(self.routes.get(name), Some(Route::Exec | Route::Wait))
     }

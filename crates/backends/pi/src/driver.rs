@@ -1788,6 +1788,7 @@ impl Inner {
                                     model_out: seq,
                                     block: extract_block_idx,
                                 }),
+                                cell: false,
                             }))
                             .await;
                     }

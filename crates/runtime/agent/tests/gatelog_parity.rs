@@ -1280,6 +1280,7 @@ fn claude_reopen_after_rendered_tool_round_does_not_reconcile_earlier_round() {
                             model_out: out_seq,
                             block: 0,
                         }),
+                        cell: false,
                     }))
                 }))
                 .await
@@ -1410,6 +1411,7 @@ fn claude_reopen_after_rendered_call_in_latest_round_does_not_reconcile_it() {
                             model_out: out_seq,
                             block: 1,
                         }),
+                        cell: false,
                     }))
                 }))
                 .await
@@ -1602,6 +1604,7 @@ fn claude_reopen_ignores_stale_ok_result_from_earlier_round() {
                             model_out: out_seq,
                             block: 0,
                         }),
+                        cell: false,
                     }))
                 }))
                 .await

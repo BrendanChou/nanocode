@@ -741,6 +741,7 @@ impl GateSession {
                             model_out,
                             block: used.block,
                         }),
+                        cell: false,
                     };
                     if effect && tools.effect(&intent.tool).needs_row() {
                         walk.push(out, Fact::Intent(intent));

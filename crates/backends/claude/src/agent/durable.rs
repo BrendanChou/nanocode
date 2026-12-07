@@ -1652,7 +1652,7 @@ impl State {
     pub(super) async fn durable_tool(
         &self,
         control: (&Cursor, &Cancellation),
-        call: (&str, &str, super::history::ToolInput),
+        call: (&str, &str, super::history::ToolInput, bool),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
         journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
@@ -1677,6 +1677,7 @@ impl State {
                 value: input,
                 recorded: shared,
             },
+            cell,
         ) = call;
         let (writes, timing) = journal;
         let index = cursor.index;
@@ -1795,7 +1796,7 @@ impl State {
                 called,
                 handler,
                 events,
-                (cursor, cancel, Some(reply)),
+                (cursor, cancel, Some(reply), cell),
             )
             .await?
         } else if let Some(settled) = self.settled_fact(id).await? {
@@ -1848,11 +1849,11 @@ impl State {
         } else if let Some(handler) = handler
             && matches!(name, "exec" | "wait")
         {
-            self.call_tool(id, name, called, handler, events, (cursor, cancel, None))
+            self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell))
                 .await?
         } else if let Some(handler) = handler {
             nanocode_sync::select! {
-                result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None)) => result?,
+                result = self.call_tool(id, name, called, handler, events, (cursor, cancel, None, cell)) => result?,
                 () = cancel.cancelled() => match self.abandoned(id).await? {
                     Some(settled) => settled,
                     None => unknown(),

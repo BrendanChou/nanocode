@@ -868,6 +868,7 @@ impl ModelRun {
                                             steps,
                                             &call.call_id,
                                             &qualified_tool_name(&call),
+                                            code_cell(&call),
                                         )
                                         .await?;
                                     }
@@ -1310,7 +1311,7 @@ impl ModelRun {
             });
         }
         let code_mode_entrypoint =
-            call.namespace.is_none() && matches!(call.name.as_str(), "exec" | "wait");
+            code_cell(&call) || (call.namespace.is_none() && call.name == "wait");
         if !code_mode_entrypoint
             && matches!(call.kind, CodeCallKind::Function | CodeCallKind::Custom)
         {
@@ -1611,4 +1612,8 @@ impl ModelRun {
             truncated: execution.truncated,
         })
     }
+}
+
+fn code_cell(call: &CodeCall) -> bool {
+    call.namespace.is_none() && call.name == "exec"
 }

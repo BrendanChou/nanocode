@@ -247,6 +247,7 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
                     model_out: 0,
                     block: 1,
                 }),
+                cell: false,
             }),
         ));
     }

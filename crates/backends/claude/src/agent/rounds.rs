@@ -917,7 +917,8 @@ pub(super) fn run_rounds<'a>(
                     .as_ref()
                     .is_some_and(|profile| profile.enabled),
             );
-            let dynamic_handlers = state.dynamic_catalog().into_iter()
+            let (dynamic_catalog, dynamic_cells) = state.dynamic_cells();
+            let dynamic_handlers = dynamic_catalog.into_iter()
                 .map(|(definition, handler)| {
                     let admitted = cursor.template.tools.iter().find_map(|tool| match tool {
                         ClaudeToolSpec::Client(tool) if tool.name == definition.name => Some(tool),
@@ -1017,7 +1018,13 @@ pub(super) fn run_rounds<'a>(
                             } else {
                                 state.handlers.get(name)
                             };
-                            tool_calls.push((id, name, (), handler));
+                            let cell = handler.is_some()
+                                && if cursor.dynamic_tool_names.contains(name) {
+                                    dynamic_cells.contains(name)
+                                } else {
+                                    state.cells.contains(name)
+                                };
+                            tool_calls.push((id, name, cell, handler));
                         }
                         ContentBlock::Thinking { .. }
                         | ContentBlock::RedactedThinking { .. }
@@ -1135,7 +1142,7 @@ pub(super) fn run_rounds<'a>(
                     let mut writes = journal.take();
                     let mut calls = nanocode_sync::InOrder::new();
                     for position in batch {
-                        let (id, name, (), handler) = &tool_calls[position];
+                        let (id, name, cell, handler) = &tool_calls[position];
                         let input = call_inputs[position]
                             .take()
                             .expect("a tool input is dispatched once");
@@ -1147,7 +1154,7 @@ pub(super) fn run_rounds<'a>(
                                 state
                                     .durable_tool(
                                         (cursor, cancel),
-                                        (id, name, input),
+                                        (id, name, input, *cell),
                                         *handler,
                                         &request.events,
                                         (writes, timing),
@@ -1179,7 +1186,7 @@ pub(super) fn run_rounds<'a>(
                     let mut calls = nanocode_sync::InOrder::new();
                     let mut remaining = batch.len();
                     for position in batch {
-                        let (id, name, (), handler) = &tool_calls[position];
+                        let (id, name, cell, handler) = &tool_calls[position];
                         let input = call_inputs[position]
                             .take()
                             .expect("a tool input is dispatched once");
@@ -1192,7 +1199,7 @@ pub(super) fn run_rounds<'a>(
                                     state
                                         .durable_tool(
                                             (cursor, cancel),
-                                            (id, name, input),
+                                            (id, name, input, *cell),
                                             *handler,
                                             &request.events,
                                             (Vec::new(), nanocode_durability::ResultTiming::Now),

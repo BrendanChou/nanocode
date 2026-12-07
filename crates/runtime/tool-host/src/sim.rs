@@ -11,6 +11,7 @@ pub enum Mutation {
     CallKeepsEscalation,
     ResumeIgnoresAnswer,
     TurnKeepsMetadata,
+    CellsUngated,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

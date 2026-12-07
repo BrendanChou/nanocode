@@ -73,10 +73,11 @@ pub enum CellCallsMutation {
     UnsharedToolMetadata,
     FailureDropsDelivered,
     ForceRemote10sYield,
+    CellsUngated,
 }
 
 impl CellCallsMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::None,
         Self::CrossResults,
         Self::RootRecoveryUnbound,
@@ -93,6 +94,7 @@ impl CellCallsMutation {
         Self::UnsharedToolMetadata,
         Self::FailureDropsDelivered,
         Self::ForceRemote10sYield,
+        Self::CellsUngated,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -119,6 +121,7 @@ impl CellCallsMutation {
             Self::UnsharedToolMetadata => "unshared_tool_metadata",
             Self::FailureDropsDelivered => "failure_drops_delivered",
             Self::ForceRemote10sYield => "force_remote_10s_yield",
+            Self::CellsUngated => "cells_ungated",
         }
     }
 
@@ -1712,7 +1715,9 @@ fn simulate(seed: u64, mutation: CellCallsMutation) -> CellCallsOutcome {
     };
     let lazy = {
         let clock = Clock::new();
-        crate::host::entered(seed, &clock, || lazy::lazy_gate(seed, &clock))
+        crate::host::entered(seed, &clock, || {
+            lazy::lazy_gate(seed, &clock, mutation == CellCallsMutation::CellsUngated)
+        })
     };
     let remote_yield = {
         let clock = Clock::new();

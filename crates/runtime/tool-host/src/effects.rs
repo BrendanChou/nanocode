@@ -53,10 +53,6 @@ pub trait EffectGate: Send + Sync + 'static {
 
     fn after<'a>(&'a self, call_id: &'a str, output: &'a ToolOutput) -> HostFuture<'a, ()>;
 
-    fn gates_cells(&self) -> bool {
-        false
-    }
-
     fn settle(&self) -> HostFuture<'_, Result<(), String>> {
         Box::pin(async { Ok(()) })
     }
@@ -139,10 +135,12 @@ impl Deferred {
         context: ToolContext<'_>,
         source: &str,
     ) -> Option<Arc<Self>> {
-        if context.cell_gate().is_some() {
+        if context.cell_gate().is_some()
+            || crate::sim::mutated(crate::sim::Mutation::CellsUngated)
+        {
             return None;
         }
-        let gate = gate.filter(|gate| gate.gates_cells() && gate.effect(EXEC).needs_row())?;
+        let gate = gate.filter(|gate| gate.effect(EXEC).needs_row())?;
         Some(Arc::new(Self {
             gate: Arc::clone(gate),
             call_id: context.call_id().to_owned(),
