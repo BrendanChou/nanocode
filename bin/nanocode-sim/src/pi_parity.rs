@@ -1446,8 +1446,9 @@ src/a.rs",
         let harness_default = PiHarness::new().default_thinking();
         if harness_default.is_some()
             || default_thinking_for_model("claude-opus-5-5") != Thinking::Medium
-            || default_thinking_for_model("claude-fable-5-2") != Thinking::High
-            || default_thinking_for_model("claude-sonnet-5-5") != Thinking::High
+            || default_thinking_for_model("claude-fable-5-2") != Thinking::Medium
+            || default_thinking_for_model("claude-sonnet-5-5") != Thinking::Medium
+            || default_thinking_for_model("claude-fable-5-5") != Thinking::High
             || default_thinking_for_model("gpt-6.2-astra") != Thinking::Medium
             || default_thinking_for_model("gemini-4-neon") != Thinking::High
             || default_thinking_for_model("gemini-4-argon") != Thinking::Medium

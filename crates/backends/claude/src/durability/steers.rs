@@ -56,7 +56,9 @@ async fn held(facts: &ClaudeFacts, message_id: &str) -> AgentResult<Option<Held>
 }
 
 async fn read(facts: &ClaudeFacts, message_id: &str) -> AgentResult<bool> {
-    if !facts.reconciles() || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX) {
+    if !facts.reconciles()
+        || message_id.starts_with(nanocode_durability::facts::COMPLETION_REQUEST_PREFIX)
+    {
         return Ok(held(facts, message_id).await?.is_some());
     }
     facts
@@ -136,13 +138,7 @@ pub(super) async fn carry(
             continue;
         }
         let accepted = owner
-            .accept_identified_steer_at(
-                operation_id.clone(),
-                message_id,
-                0,
-                &identity,
-                &input,
-            )
+            .accept_identified_steer_at(operation_id.clone(), message_id, 0, &identity, &input)
             .await
             .map_err(agent_error)?;
         carried.push(accepted);

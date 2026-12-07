@@ -296,7 +296,9 @@ impl<'a> ToolResult<'a> {
             original_bytes,
             result: match content {
                 ToolResultContent::Text(text) => Shown::Text(text),
-                ToolResultContent::Blocks(blocks) => Shown::ContentBlocks(sanitize_event_blocks(blocks)),
+                ToolResultContent::Blocks(blocks) => {
+                    Shown::ContentBlocks(sanitize_event_blocks(blocks))
+                }
             },
             structured_result: if large {
                 Cow::Owned(image_reference(structured_result))
@@ -419,7 +421,11 @@ mod tests {
         ];
         let sanitized = sanitize_event_blocks(&blocks);
         let encoded = serde_json::to_string(&sanitized).unwrap();
-        assert!(encoded.len() < 512, "expected compact event payload, got {} bytes", encoded.len());
+        assert!(
+            encoded.len() < 512,
+            "expected compact event payload, got {} bytes",
+            encoded.len()
+        );
         assert!(!encoded.contains("AAAAAAAAAAAA"));
         assert_eq!(sanitized[0]["text"], "screenshot captured");
         assert_eq!(sanitized[1]["source"]["media_type"], "image/png");

@@ -741,9 +741,8 @@ impl ClaudeFacts {
 
     pub(crate) fn mark_skip_close_snapshot(&self) {
         if let Ok(jobs) = self.channel() {
-            let job: Job = Box::new(move |owner| {
-                Box::pin(async move { owner.skip_close_snapshot = true })
-            });
+            let job: Job =
+                Box::new(move |owner| Box::pin(async move { owner.skip_close_snapshot = true }));
             drop(jobs.send(job));
         }
     }

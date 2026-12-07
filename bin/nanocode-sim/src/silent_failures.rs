@@ -759,13 +759,14 @@ fn check_eval_drilldown_3_sync(mutation: WireParityMutation) -> Result<(), Strin
         ));
     }
 
-    let sample_exec = "Run JS\n- Nanocode extension: a call to a name missing from `ALL_TOOLS` is still a nested call\n- Nanocode extension: `image` takes an image file's path, which it reads with `tools.Read({ path })`";
     let rendered_exec = if mutation == WireParityMutation::StripHeadlessImagePathDoc {
         String::from("Run JS")
     } else {
-        claude_sim::headless_exec_description_for_sim(sample_exec)
+        claude_sim::headless_exec_description_for_sim()
     };
     if rendered_exec.contains("missing from `ALL_TOOLS`")
+        || rendered_exec.contains("`audio(")
+        || rendered_exec.contains("`yield_control()")
         || !rendered_exec.contains("`image` takes an image file's path")
     {
         return Err(format!(

@@ -496,9 +496,8 @@ pub(super) fn summarize_locked<'a>(
                                         (true, false) => {
                                             effect.map(|effect| effect.scoped("unsigned-thinking"))
                                         }
-                                        (false, true) => {
-                                            effect.map(|effect| effect.scoped("no-thinking-binding"))
-                                        }
+                                        (false, true) => effect
+                                            .map(|effect| effect.scoped("no-thinking-binding")),
                                         (false, false) => effect,
                                     },
                                     journal: None,

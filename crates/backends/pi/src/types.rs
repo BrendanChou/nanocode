@@ -306,6 +306,10 @@ pub fn default_thinking_for_model(model: &str) -> Thinking {
         Thinking::None
     } else if lower.contains("opus-5-5")
         || lower.contains("opus-5.5")
+        || lower.contains("sonnet-5-5")
+        || lower.contains("sonnet-5.5")
+        || lower.contains("fable-5-2")
+        || lower.contains("fable-5.2")
         || lower.contains("haiku-5-5")
         || lower.contains("haiku-5.5")
         || lower.contains("gemini-4-carbon")

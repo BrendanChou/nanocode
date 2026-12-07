@@ -737,6 +737,12 @@ impl Tools {
     }
 
     #[must_use]
+    pub const fn headless_exec_description(mut self, headless: bool) -> Self {
+        self.code_tools_layout.headless = headless;
+        self
+    }
+
+    #[must_use]
     pub fn with_descriptions(mut self, descriptions: &HashMap<String, String>) -> Self {
         for registered in &mut self.registered {
             let definition = registered.handler.definition();

@@ -85,6 +85,17 @@ impl Route {
             Self::GoogleAiPlan => AuthMethod::GoogleAiPlan,
         }
     }
+
+    pub const fn user_agent(&self) -> &'static str {
+        match self {
+            Self::GeminiApi => USER_AGENT_API_KEY,
+            Self::Gateway => USER_AGENT_GATEWAY,
+            Self::Vertex { .. } => USER_AGENT_VERTEX,
+            Self::VertexExpress => USER_AGENT_VERTEX_EXPRESS,
+            Self::Antigravity { .. } => USER_AGENT_SUBSCRIPTION,
+            Self::GoogleAiPlan => PLAN_USER_AGENT,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -878,11 +889,9 @@ impl Sender for NativeSender {
 }
 
 fn session_identity(identity: &str) -> String {
-    let hash = identity
-        .bytes()
-        .fold(0xcbf29ce484222325_u64, |hash, byte| {
-            (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
-        });
+    let hash = identity.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    });
     (hash as i64).to_string()
 }
 

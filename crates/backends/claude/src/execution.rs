@@ -286,9 +286,7 @@ pub trait ClaudeExecutionPolicy: Send + Sync {
                 return Ok(None);
             };
             let input = match begin.wire {
-                Some(wire) => wire
-                    .durable_input()
-                    .map_err(crate::agent::provider_error)?,
+                Some(wire) => wire.durable_input().map_err(crate::agent::provider_error)?,
                 None => begin.input,
             };
             self.begin_step_encoded(id, begin.step_id, begin.kind, input)

@@ -1,5 +1,5 @@
-pub mod turn_types;
 pub mod identity;
+pub mod turn_types;
 pub use identity::BackendId;
 
 use serde::{Deserialize, Serialize};
@@ -298,6 +298,7 @@ impl Model {
             Self::Sol62 | Self::Sol | Self::Terra | Self::Astra62 | Self::Astra => {
                 SOL_CONTEXT_WINDOW_TOKENS
             }
+            Self::Custom(model) => custom_context_window_tokens(model.as_str().as_bytes()),
             _ => CONTEXT_WINDOW_TOKENS,
         }
     }
@@ -344,6 +345,47 @@ impl FromStr for Model {
             return Err("model identities must not be empty".to_owned());
         }
         Ok(Self::known(value).unwrap_or_else(|| Self::Custom(CustomModel::new(value))))
+    }
+}
+
+const fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < prefix.len() {
+        if !haystack[index].eq_ignore_ascii_case(&prefix[index]) {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+const fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a [u8], prefix: &[u8]) -> &'a [u8] {
+    if starts_with_ignore_ascii_case(haystack, prefix) {
+        haystack.split_at(prefix.len()).1
+    } else {
+        haystack
+    }
+}
+
+const fn custom_context_window_tokens(raw: &[u8]) -> u64 {
+    let model = strip_prefix_ignore_ascii_case(raw, b"anthropic/");
+    if !starts_with_ignore_ascii_case(model, b"claude-") {
+        return CONTEXT_WINDOW_TOKENS;
+    }
+    if starts_with_ignore_ascii_case(model, b"claude-opus-5")
+        || starts_with_ignore_ascii_case(model, b"claude-sonnet-5")
+        || starts_with_ignore_ascii_case(model, b"claude-fable-5")
+        || starts_with_ignore_ascii_case(model, b"claude-haiku-5")
+        || starts_with_ignore_ascii_case(model, b"claude-mythos-5")
+        || starts_with_ignore_ascii_case(model, b"claude-opus-4-8")
+        || starts_with_ignore_ascii_case(model, b"claude-opus-4-7")
+    {
+        1_000_000
+    } else {
+        200_000
     }
 }
 

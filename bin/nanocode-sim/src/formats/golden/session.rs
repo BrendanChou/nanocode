@@ -1,4 +1,6 @@
-use nanocode_agent_core::{ClaudeModel, Lineage, ModelSelection, Origin, SessionCheckpoint};
+use nanocode_agent_core::{
+    ClaudeModel, Lineage, ModelSelection, Origin, SessionCheckpoint, Thinking,
+};
 
 use super::Family;
 
@@ -26,7 +28,7 @@ fn write(version: &str) -> Result<Vec<u8>, String> {
         return Err(format!("no writer writes session checkpoint {version}"));
     }
     let model = ModelSelection::Claude(ClaudeModel::Sonnet55);
-    let thinking = model.default_thinking();
+    let thinking = Thinking::High;
     let root = Lineage::root(ROOT);
     let checkpoint = SessionCheckpoint::native(
         SESSION,

@@ -4590,7 +4590,8 @@ pub fn check_multimodal_tool_output_for_sim() -> Result<(), String> {
             reply.content
         ));
     }
-    let wire_for_rendered = tool_output(&content, false, None).map_err(|error| error.to_string())?;
+    let wire_for_rendered =
+        tool_output(&content, false, None).map_err(|error| error.to_string())?;
     if rendered("call_mm", "Read", wire_for_rendered, 25_000)?.is_some() {
         return Err("rendered() must return Ok(None) for multimodal tool results".to_owned());
     }

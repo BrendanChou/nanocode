@@ -122,6 +122,36 @@ const EXEC_DESCRIPTION_COMPACT: &str = r#"Run JavaScript to orchestrate tool cal
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. Exports of a `WebAssembly` instance, when the host provides one, return their results synchronously.
 - Globals: `text(value)` appends output (other values as JSON); `image(urlOrItem, detail?)` appends an image from a base64 `data:` URL, `{ image_url }`, `{ file_id }` or an MCP `ImageContent` block; `audio(urlOrItem)` appends audio the same way, which reaches the model only as a note that it was omitted; `generatedImage(result)` appends an image-generation result; `notify(value)` adds a separate output item for this call to the next result the cell returns; `store(key, value)` and `load(key)` keep serializable values across cells; `yield_control()` returns the output so far while the cell keeps running; `exit()` ends the cell successfully at once, running no `catch` or `finally`; `setTimeout` and `clearTimeout` (pending timers do not keep the cell alive); `ALL_TOOLS` lists `{ name, description }` of every nested tool."#;
 
+const EXEC_DESCRIPTION_HEADLESS: &str = r#"Run JavaScript code to orchestrate/compose tool calls
+- Evaluates the provided JavaScript code in a fresh JavaScript context as an async module.
+- All nested tools are available on the global `tools` object, for example `await tools.example_tool(...)`. Tool names are exposed as normalized JavaScript identifiers, for example `await tools.mcp__ologs__get_profile(...)`.
+- Nested tool methods take either a string or an object as their input argument.
+- Nested tools return either an object or a string, based on the description.
+- Runs raw JavaScript -- no Node, no file system, no network access, no console.
+- Accepts raw JavaScript source text, not JSON, quoted strings, or markdown code fences.
+- You may optionally start the tool input with a first-line pragma like `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}`.
+- `yield_time_ms` asks `exec` to yield early if the script is still running. Defaults to 10000 ms. Without it, a script waiting only on foreground commands yields once they return or reach their timeout.
+- `max_output_tokens` sets the token budget for direct `exec` results. Omit it for no budget of its own; the agent may still shorten a long result in its context, marking the cut with `…N tokens truncated…`.
+- When the JS code is fully evaluated, the isolate's lifetime ends: unawaited work still waiting on a timer is discarded, a nested call the script started but did not await still runs to its end and is reported with the cell's result (its value never reaches the script), and an unhandled promise rejection fails the script.
+
+- Global helpers:
+- `exit()`: Immediately ends the current script successfully (like an early return from the top level, except that no enclosing `catch` or `finally` block runs).
+- `text(value: string | number | boolean | undefined | null)`: Appends a text item. Non-string values are stringified with `JSON.stringify(...)` when possible.
+- `image(imageUrlOrItem: string | ({ image_url: string } | { file_id: string }) & { detail?: "auto" | "low" | "high" | "original" | null } | ImageContent, detail?: "auto" | "low" | "high" | "original" | null)`: Appends an image item. `image_url` must be a base64-encoded `data:` URL; `file_id` is an opaque provider image reference, never a local path. Provide exactly one. To forward an MCP tool image, pass an individual `ImageContent` block from `result.content`, for example `image(result.content[0])`. MCP image blocks may request detail with `_meta: { "codex/imageDetail": "original" }`. When provided, the second `detail` argument overrides any detail embedded in the first argument.
+- `store(key: string, value: any)`: stores a serializable value under a string key for later `exec` calls in the same session.
+- `load(key: string)`: returns the stored value for a string key, or `undefined` if it is missing.
+- `setTimeout(callback: () => void, delayMs?: number)`: schedules a callback to run later and returns a timeout id. Pending timeouts do not keep `exec` alive by themselves; await an explicit promise if you need to wait for one.
+- `clearTimeout(timeoutId?: number)`: cancels a timeout created by `setTimeout`.
+- `ALL_TOOLS`: metadata for the enabled nested tools as `{ name, description }` entries."#;
+
+const EXEC_DESCRIPTION_COMPACT_HEADLESS: &str = r#"Run JavaScript to orchestrate tool calls. Each call evaluates the code as a fresh async module.
+- Nested tools are async functions on the global `tools` object, named as JavaScript identifiers, for example `await tools.example_tool(...)` or `await tools.mcp__ologs__get_profile(...)`. Each takes a string or an object and returns a string or an object.
+- Send raw JavaScript source, not JSON, a quoted string or a markdown code fence.
+- An optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or, for a cell waiting only on foreground commands, once they return or reach their timeout) and the output token budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
+- Await every promise: when the code finishes, the cell ends, unawaited work still waiting on a timer is discarded, a started nested call still runs to its end but its value never reaches the code, and an unhandled rejection fails the script.
+- Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. Exports of a `WebAssembly` instance, when the host provides one, return their results synchronously.
+- Globals: `text(value)` appends output (other values as JSON); `image(urlOrItem, detail?)` appends an image from a base64 `data:` URL, `{ image_url }`, `{ file_id }` or an MCP `ImageContent` block; `store(key, value)` and `load(key)` keep serializable values across cells; `exit()` ends the cell successfully at once, running no `catch` or `finally`; `setTimeout` and `clearTimeout` (pending timers do not keep the cell alive); `ALL_TOOLS` lists `{ name, description }` of every nested tool."#;
+
 const MCP_TYPESCRIPT_COMPACT: &str = r#"type ImageContent = { type: "image"; data: string; mimeType: string };
 type ContentBlock = { type: "text"; text: string } | ImageContent | { type: "audio"; data: string; mimeType: string } | { type: "resource_link"; uri: string; name: string } | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };
 type CallToolResult<TStructured = { [key: string]: unknown }> = { content: ContentBlock[]; isError?: boolean; structuredContent?: TStructured; [key: string]: unknown };"#;
@@ -130,6 +160,7 @@ type CallToolResult<TStructured = { [key: string]: unknown }> = { content: Conte
 pub struct ExecLayout {
     pub heading: Option<Arc<str>>,
     pub undeclared: Arc<[String]>,
+    pub headless: bool,
 }
 
 pub fn exec_description(
@@ -157,10 +188,11 @@ pub fn exec_description_with(
     compact: bool,
     layout: &ExecLayout,
 ) -> String {
-    let base = if compact {
-        EXEC_DESCRIPTION_COMPACT
-    } else {
-        EXEC_DESCRIPTION
+    let base = match (compact, layout.headless) {
+        (true, true) => EXEC_DESCRIPTION_COMPACT_HEADLESS,
+        (true, false) => EXEC_DESCRIPTION_COMPACT,
+        (false, true) => EXEC_DESCRIPTION_HEADLESS,
+        (false, false) => EXEC_DESCRIPTION,
     };
     let example = definitions
         .iter()
@@ -181,7 +213,9 @@ pub fn exec_description_with(
     } else {
         description.push_str("\n- `ALL_TOOLS` is the catalog of callable nested tools for this execution. A tool exposed separately by the host is not necessarily callable through `tools`; use its direct tool entry when it is absent from this catalog.");
     }
-    description.push_str("\n- Nanocode extension: a call to a name missing from `ALL_TOOLS` is still a nested call the host answers: it runs that hand's tool of that name when its input names a `hand` (such as one only a phone offers) or a tool the host found since the cell started, and otherwise rejects with `TOOL_NOT_AVAILABLE`. An unfinished nested call may have executed even when its cell ends; an `outcome: unknown` receipt is not permission to retry it.");
+    if !layout.headless {
+        description.push_str("\n- Nanocode extension: a call to a name missing from `ALL_TOOLS` is still a nested call the host answers: it runs that hand's tool of that name when its input names a `hand` (such as one only a phone offers) or a tool the host found since the cell started, and otherwise rejects with `TOOL_NOT_AVAILABLE`. An unfinished nested call may have executed even when its cell ends; an `outcome: unknown` receipt is not permission to retry it.");
+    }
     if !compact {
         description.push_str("\n- Nanocode extension: despite \"no Node, no file system\" above, cells have a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace.");
     }

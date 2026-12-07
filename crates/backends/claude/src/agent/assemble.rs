@@ -171,13 +171,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
     }
     let mut handlers = HashMap::new();
     let mut definitions = Vec::new();
-    for (mut definition, handler) in builder.tools {
-        crate::instructions::upstream_tool(
-            &builder.claude.model,
-            builder.codesign,
-            builder.headless,
-            &mut definition,
-        );
+    for (definition, handler) in builder.tools {
         if definition.defer_loading
             && !builder.client_tool_search
             && !builder
@@ -309,13 +303,9 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             .into_iter()
             .map(|factory| {
                 let hooks = builder.tool_hooks.clone();
-                let model = builder.claude.model.clone();
-                let codesign = builder.codesign;
-                let headless = builder.headless;
                 Arc::new(move || {
                     let mut catalog = factory();
                     for (definition, handler) in &mut catalog.tools {
-                        crate::instructions::upstream_tool(&model, codesign, headless, definition);
                         for hook in hooks.iter().rev() {
                             *handler = hooked_handler(
                                 definition.name.clone(),
@@ -360,13 +350,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         nested_tools = adapted.nested_tools;
         recovery = adapted.recovery;
         abandon = adapted.abandon;
-        for (mut definition, handler) in adapted.tools {
-            crate::instructions::upstream_tool(
-                &builder.claude.model,
-                builder.codesign,
-                builder.headless,
-                &mut definition,
-            );
+        for (definition, handler) in adapted.tools {
             if definition.name.is_empty()
                 || !definition.input_schema.is_object()
                 || handlers.insert(definition.name.clone(), handler).is_some()

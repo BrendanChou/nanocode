@@ -1251,7 +1251,9 @@ impl Entry {
     }
 
     fn indexed(&self, record: &EncodedPayload, typed: &Message) -> Option<Stored> {
-        self.indexed_for(record, typed, true, scan, |json| Some(MessageDigests::of(json)))
+        self.indexed_for(record, typed, true, scan, |json| {
+            Some(MessageDigests::of(json))
+        })
     }
 
     fn indexed_for(
@@ -1311,10 +1313,7 @@ impl Entry {
                         .content
                         .iter()
                         .all(|block| matches!(block, ContentBlock::ToolResult { .. }));
-                (
-                    Some(digest(&written)),
-                    pages.then(|| Arc::from(written)),
-                )
+                (Some(digest(&written)), pages.then(|| Arc::from(written)))
             }
         };
         let digests = digest(&owner);
@@ -1331,7 +1330,8 @@ impl Entry {
         Some(Stored {
             key,
             length: OnceLock::from(length),
-            digests: digests.map_or_else(OnceLock::new, |digests| OnceLock::from(Box::new(digests))),
+            digests: digests
+                .map_or_else(OnceLock::new, |digests| OnceLock::from(Box::new(digests))),
             layout: <Message as WireMessage>::layout(typed),
             words: u16::try_from(scanned(&owner).raw).expect("the words fit a u16 mask"),
             turn_start: crate::is_user_turn_start(typed),

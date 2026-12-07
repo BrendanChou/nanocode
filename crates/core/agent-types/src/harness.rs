@@ -316,7 +316,10 @@ impl ModelSelection {
                         _ => set(&[Low, Medium, High, Xhigh, Max]),
                     },
                     match model {
-                        ClaudeModel::Opus55 | ClaudeModel::Haiku55 => Medium,
+                        ClaudeModel::Opus55
+                        | ClaudeModel::Sonnet55
+                        | ClaudeModel::Fable52
+                        | ClaudeModel::Haiku55 => Medium,
                         _ => High,
                     },
                     matches!(
@@ -631,10 +634,7 @@ pub fn is_openai_model(model: &str) -> bool {
         || name.starts_with("o4")
         || name.starts_with("codex")
         || name.starts_with("chatgpt-")
-        || matches!(
-            name,
-            "sol" | "terra" | "luna" | "astra" | "daybreak-blue"
-        )
+        || matches!(name, "sol" | "terra" | "luna" | "astra" | "daybreak-blue")
 }
 
 pub fn is_anthropic_model(model: &str) -> bool {

@@ -235,9 +235,8 @@ impl FoldCold {
                     let entry = if borrowed {
                         let ptr = Arc::as_ptr(block);
                         if cached_indexes.as_ref().map(|(p, _)| *p) != Some(ptr) {
-                            cached_indexes = block
-                                .read_cold_indexes_transient()
-                                .map(|idx| (ptr, idx));
+                            cached_indexes =
+                                block.read_cold_indexes_transient().map(|idx| (ptr, idx));
                         }
                         let transient = cached_indexes
                             .as_ref()

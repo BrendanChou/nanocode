@@ -178,7 +178,10 @@ pub async fn recovered_session(
     turn: &str,
     prompt: &Prompt,
 ) -> Result<(Resumed, Option<Resumable>), String> {
-    gates.prefetch().await.map_err(|error| format!("{error:?}"))?;
+    gates
+        .prefetch()
+        .await
+        .map_err(|error| format!("{error:?}"))?;
     let store = Arc::clone(gates.store());
     let (resumed, gates) = rendered(store, gates, tools, names, turn, prompt).await?;
     let resumable = match resumed {
@@ -200,7 +203,10 @@ async fn rendered(
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     let pending = live.seen(&prompt_id(turn));
     let Some(digest) = live.template() else {
-        return Ok((Resumed::Declined("the live context holds no template"), gates));
+        return Ok((
+            Resumed::Declined("the live context holds no template"),
+            gates,
+        ));
     };
     let body = match gates.prefetched_template(&digest) {
         Some(body) => body.to_vec(),
@@ -224,7 +230,10 @@ async fn rendered(
         .await
         .map_err(|error| format!("{error:?}"))?
     else {
-        return Ok((Resumed::Declined("the live context holds open effects"), gates));
+        return Ok((
+            Resumed::Declined("the live context holds open effects"),
+            gates,
+        ));
     };
     let wire = match pending {
         true => pending_wire(facts).map_err(|error| error.to_string())?,

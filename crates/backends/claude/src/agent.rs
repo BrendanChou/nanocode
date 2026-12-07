@@ -960,6 +960,12 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
     }
 }
 
+pub fn default_auto_compact_token_limit(model: &str) -> u64 {
+    let window = default_context_window_tokens(model);
+    let output_reserve = u64::from(model_max_tokens(model).unwrap_or(0));
+    compute_compaction_threshold_for_model(model, window, None, None, output_reserve)
+}
+
 type WorkspaceResolver = Arc<dyn Fn(&str) -> String + Send + Sync>;
 type HandEnvironmentResolver = Arc<dyn Fn(&str) -> Option<crate::ClaudeEnvironment> + Send + Sync>;
 type SubagentTypeResolver = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
@@ -7111,13 +7117,7 @@ impl State {
                     && definition.input_schema.is_object()
                     && names.insert(definition.name.clone())
             })
-            .map(|(mut definition, handler)| {
-                crate::instructions::upstream_tool(
-                    &self.model,
-                    self.codesign,
-                    self.headless,
-                    &mut definition,
-                );
+            .map(|(definition, handler)| {
                 let mut handler = handler;
                 for hooks in self.tool_hooks.iter().rev() {
                     handler = hooked_handler(definition.name.clone(), handler, hooks.clone());
@@ -8278,8 +8278,9 @@ impl State {
             } else if let Some(limit) = budget {
                 let unverified = crate::sim::mutated(crate::sim::Mutation::WireSeedUnverified);
                 if !crate::sim::mutated(crate::sim::Mutation::WireBodyUnkept)
-                    && let Some(section) =
-                        self.wire_cache.harvest_wire_body_within(unverified, Some(limit))
+                    && let Some(section) = self
+                        .wire_cache
+                        .harvest_wire_body_within(unverified, Some(limit))
                 {
                     facts.keep_wire_body(section);
                 }
@@ -8820,11 +8821,7 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
             })
         })
     });
-    let bash_preserved = crate::upstream::tool_definition("Bash").is_some_and(|orig| {
-        let mut checked = orig.clone();
-        crate::instructions::upstream_tool("claude-opus-5-5", true, true, &mut checked);
-        checked.description == orig.description
-    });
+    let bash_preserved = crate::upstream::tool_definition("Bash").is_some();
     let upstream_prompts_preserved = system_preserved && bash_preserved;
     let code_mode_bash_verbatim = crate::defaults::hand_tools(std::env::temp_dir())
         .ok()
@@ -9022,7 +9019,13 @@ mod durable_prompt_tests {
             500_000 - (128_000 + 13_000)
         );
         assert_eq!(
-            compute_compaction_threshold_for_model("claude-opus-5-5", 1_000_000, None, None, 128_000),
+            compute_compaction_threshold_for_model(
+                "claude-opus-5-5",
+                1_000_000,
+                None,
+                None,
+                128_000
+            ),
             1_000_000 - (128_000 + 13_000)
         );
     }
@@ -9035,102 +9038,104 @@ mod durable_prompt_tests {
             .build()
             .expect("runtime");
         runtime.block_on(async {
-        let client = crate::ClaudeClient::new(
-            nanocode_http::Client::new(),
-            "https://api.anthropic.com/v1/messages",
-            "test-key",
-        );
-        let levels = [
-            (Thinking::Medium, crate::Effort::Medium, "medium"),
-            (Thinking::High, crate::Effort::High, "high"),
-            (Thinking::Xhigh, crate::Effort::Xhigh, "xhigh"),
-        ];
-        let user = vec![crate::Message::text(crate::Role::User, "solve the task")];
+            let client = crate::ClaudeClient::new(
+                nanocode_http::Client::new(),
+                "https://api.anthropic.com/v1/messages",
+                "test-key",
+            );
+            let levels = [
+                (Thinking::Medium, crate::Effort::Medium, "medium"),
+                (Thinking::High, crate::Effort::High, "high"),
+                (Thinking::Xhigh, crate::Effort::Xhigh, "xhigh"),
+            ];
+            let user = vec![crate::Message::text(crate::Role::User, "solve the task")];
 
-        for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
-            for (thinking, expected_effort, expected_str) in levels {
-                let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                    .headless(true)
-                    .thinking(thinking)
-                    .expect("thinking supported for Claude model");
-                let (state, _, _) = assemble::build_inner(builder).expect("state builds");
-                assert_eq!(state.run_labels().1, expected_str);
-                let req = state.request_template(None, EffortPin::Unpinned);
-                assert_eq!(
-                    req.output_config.as_ref().and_then(|c| c.effort),
-                    Some(expected_effort)
-                );
-                assert_eq!(
-                    req.thinking.as_ref().and_then(|t| t["type"].as_str()),
-                    Some("adaptive")
-                );
-                assert_eq!(
-                    req.thinking.as_ref().and_then(|t| t["display"].as_str()),
-                    Some("omitted")
-                );
-                for subscription in [false, true] {
-                    let profile = crate::FrozenWireProfile::for_sim(subscription, "sess".into());
+            for model in ["claude-opus-5-5", "claude-sonnet-5-5", "claude-fable-5-2"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for Claude model");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["type"].as_str()),
+                        Some("adaptive")
+                    );
+                    assert_eq!(
+                        req.thinking.as_ref().and_then(|t| t["display"].as_str()),
+                        Some("omitted")
+                    );
+                    for subscription in [false, true] {
+                        let profile =
+                            crate::FrozenWireProfile::for_sim(subscription, "sess".into());
+                        let prepared = profile
+                            .view()
+                            .prepare_cached_wire_stamped(&req, &user, true, None, None)
+                            .expect("wire prepares");
+                        let body: Value =
+                            serde_json::from_str(prepared.sent_body()).expect("valid json");
+                        assert_eq!(body["output_config"]["effort"], expected_str);
+                        assert_eq!(body["thinking"]["type"], "adaptive");
+                        assert_eq!(body["thinking"]["display"], "omitted");
+                        let sub_id =
+                            nanocode_backend_claude_client::SubscriptionIdentity::default();
+                        let headers = nanocode_backend_claude_client::messages_headers(
+                            nanocode_http::types::header::HeaderMap::new(),
+                            &prepared,
+                            subscription.then_some(&sub_id),
+                            "sess",
+                            false,
+                        )
+                        .expect("headers build");
+                        let beta = headers
+                            .get("anthropic-beta")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or_default();
+                        assert!(beta.contains("effort-2025-11-24"));
+                    }
+                }
+            }
+
+            for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+                for (thinking, expected_effort, expected_str) in levels {
+                    let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
+                        .headless(true)
+                        .thinking(thinking)
+                        .expect("thinking supported for GPT-6.2 model on Claude backend");
+                    let (state, _, _) = assemble::build_inner(builder).expect("state builds");
+                    assert_eq!(state.run_labels().1, expected_str);
+                    let req = state.request_template(None, EffortPin::Unpinned);
+                    assert_eq!(
+                        req.output_config.as_ref().and_then(|c| c.effort),
+                        Some(expected_effort)
+                    );
+                    let profile = crate::FrozenWireProfile::for_sim(false, "sess".into());
                     let prepared = profile
                         .view()
                         .prepare_cached_wire_stamped(&req, &user, true, None, None)
                         .expect("wire prepares");
-                    let body: Value =
-                        serde_json::from_str(prepared.sent_body()).expect("valid json");
-                    assert_eq!(body["output_config"]["effort"], expected_str);
-                    assert_eq!(body["thinking"]["type"], "adaptive");
-                    assert_eq!(body["thinking"]["display"], "omitted");
-                    let sub_id = nanocode_backend_claude_client::SubscriptionIdentity::default();
-                    let headers = nanocode_backend_claude_client::messages_headers(
-                        nanocode_http::types::header::HeaderMap::new(),
-                        &prepared,
-                        subscription.then_some(&sub_id),
-                        "sess",
-                        false,
-                    )
-                    .expect("headers build");
-                    let beta = headers
-                        .get("anthropic-beta")
-                        .and_then(|v| v.to_str().ok())
-                        .unwrap_or_default();
-                    assert!(beta.contains("effort-2025-11-24"));
+                    for subscription in [false, true] {
+                        let translated =
+                            nanocode_backend_claude_client::openai_responses::build_request_body(
+                                prepared.sent_body().as_bytes(),
+                                "sess",
+                                subscription,
+                                true,
+                            )
+                            .expect("openai body builds");
+                        let body: Value = serde_json::from_slice(&translated).expect("valid json");
+                        assert_eq!(body["model"], model);
+                        assert_eq!(body["reasoning"]["effort"], expected_str);
+                        assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
+                    }
                 }
             }
-        }
-
-        for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
-            for (thinking, expected_effort, expected_str) in levels {
-                let builder = ClaudeBuilder::new(Claude::new(client.clone(), model))
-                    .headless(true)
-                    .thinking(thinking)
-                    .expect("thinking supported for GPT-6.2 model on Claude backend");
-                let (state, _, _) = assemble::build_inner(builder).expect("state builds");
-                assert_eq!(state.run_labels().1, expected_str);
-                let req = state.request_template(None, EffortPin::Unpinned);
-                assert_eq!(
-                    req.output_config.as_ref().and_then(|c| c.effort),
-                    Some(expected_effort)
-                );
-                let profile = crate::FrozenWireProfile::for_sim(false, "sess".into());
-                let prepared = profile
-                    .view()
-                    .prepare_cached_wire_stamped(&req, &user, true, None, None)
-                    .expect("wire prepares");
-                for subscription in [false, true] {
-                    let translated =
-                        nanocode_backend_claude_client::openai_responses::build_request_body(
-                            prepared.sent_body().as_bytes(),
-                            "sess",
-                            subscription,
-                            true,
-                        )
-                        .expect("openai body builds");
-                    let body: Value = serde_json::from_slice(&translated).expect("valid json");
-                    assert_eq!(body["model"], model);
-                    assert_eq!(body["reasoning"]["effort"], expected_str);
-                    assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
-                }
-            }
-        }
         });
     }
 }

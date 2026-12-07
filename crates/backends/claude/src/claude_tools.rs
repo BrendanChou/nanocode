@@ -141,6 +141,7 @@ pub(super) fn install(
         .clone()
         .for_session(&handle.session_environment())
         .for_backend(handle.session_id(), "claude")
+        .headless_exec_description(mode.headless)
         .with_code_mode_policy(crate::code_mode_policy::claude_tool_policy());
     let runtime = Arc::new(ToolRuntime::new_with_tools(
         workspace.clone(),

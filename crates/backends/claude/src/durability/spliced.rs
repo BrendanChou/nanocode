@@ -802,10 +802,7 @@ impl Log<'_> {
 }
 
 #[expect(clippy::too_many_lines, reason = "one pass over the live entries")]
-async fn walk(
-    gates: &GateSession,
-    log: &mut Log<'_>,
-) -> Result<Option<()>, String> {
+async fn walk(gates: &GateSession, log: &mut Log<'_>) -> Result<Option<()>, String> {
     let live = gates.live().map_err(|error| format!("{error:?}"))?;
     for live in live.iter() {
         let entry = &live.entry;

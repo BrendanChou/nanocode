@@ -1687,6 +1687,49 @@ fn check_codex_harness_parity(
     if auto_compact_token_limit(Model::Sol62.as_str(), sol_window) != Some(450_000) {
         return Err("Sol62 auto_compact_token_limit expected 450_000".to_owned());
     }
+    let custom_opus55: Model = "claude-opus-5-5"
+        .parse()
+        .map_err(|e| format!("parse custom claude-opus-5-5: {e}"))?;
+    let custom_opus46: Model = "claude-opus-4-6"
+        .parse()
+        .map_err(|e| format!("parse custom claude-opus-4-6: {e}"))?;
+    if custom_opus55.default_context_window_tokens() != 1_000_000
+        || custom_opus46.default_context_window_tokens() != 200_000
+    {
+        return Err(format!(
+            "Model::Custom Claude windows drifted: opus-5-5={}, opus-4-6={}",
+            custom_opus55.default_context_window_tokens(),
+            custom_opus46.default_context_window_tokens(),
+        ));
+    }
+    if nanocode::claude::default_auto_compact_token_limit("claude-opus-5-5") != 859_000
+        || nanocode::claude::default_auto_compact_token_limit("claude-opus-4-6") != 167_000
+    {
+        return Err("claude::default_auto_compact_token_limit drifted".to_owned());
+    }
+    if !nanocode::antigravity::Route::GeminiApi
+        .user_agent()
+        .starts_with("antigravity/cli/1.5.13")
+        || nanocode::antigravity::Profile::for_model("gemini-4-neon").context_window != 1_048_576
+    {
+        return Err("antigravity route UA or profile context_window drifted".to_owned());
+    }
+    for model in [
+        nanocode::ClaudeModel::Opus55,
+        nanocode::ClaudeModel::Sonnet55,
+        nanocode::ClaudeModel::Fable52,
+        nanocode::ClaudeModel::Haiku55,
+    ] {
+        if nanocode::ModelSelection::Claude(model).default_thinking() != nanocode::Thinking::Medium
+        {
+            return Err(format!("expected Medium default thinking for {model:?}"));
+        }
+    }
+    if nanocode::ModelSelection::Claude(nanocode::ClaudeModel::Fable55).default_thinking()
+        != nanocode::Thinking::High
+    {
+        return Err("expected High default thinking for Fable55".to_owned());
+    }
     let astra_cfg = ModelConfig::for_sim(Model::Astra62);
     if astra_cfg.context_window_tokens != 500_000 {
         return Err(format!(

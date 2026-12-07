@@ -214,8 +214,7 @@ impl Extract for ClaudeExtract {
             #[serde(other)]
             Other,
         }
-        let Ok(Decision::Splice(splice)) = serde_json::from_str::<Decision>(decision.get())
-        else {
+        let Ok(Decision::Splice(splice)) = serde_json::from_str::<Decision>(decision.get()) else {
             return Vec::new();
         };
         if splice.from != 0 || splice.to != 0 {
@@ -248,9 +247,7 @@ impl Extract for ClaudeExtract {
                                 }
                             }
                             Some("thinking") => {
-                                if let Some(text) =
-                                    block.get("thinking").and_then(|t| t.as_str())
-                                {
+                                if let Some(text) = block.get("thinking").and_then(|t| t.as_str()) {
                                     if !text.is_empty() {
                                         items.push(
                                             serde_json::json!({"kind": "reasoning", "text": text}),
@@ -260,8 +257,7 @@ impl Extract for ClaudeExtract {
                             }
                             Some("tool_use") => {
                                 let id = block.get("id").and_then(|v| v.as_str()).unwrap_or("");
-                                let name =
-                                    block.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                                let name = block.get("name").and_then(|v| v.as_str()).unwrap_or("");
                                 let input = block
                                     .get("input")
                                     .map(|v| v.to_string())
