@@ -2785,13 +2785,36 @@ fn abandoned_calls(observation: &mut CellObservationState, when: &str, advice: &
     )
 }
 
+const MAX_BOUNDED_CALL_WAIT_MS: u64 = 180_000;
+const BOUNDED_CALL_GRACE_MS: u64 = 2_000;
+
+fn bounded_call_wait(input: &serde_json::Value) -> Option<Duration> {
+    let ms = input
+        .get("wait_seconds")
+        .and_then(|v| v.as_f64())
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .map(|s| (s * 1_000.0).round() as u64)
+        .or_else(|| {
+            input
+                .get("timeout_ms")
+                .and_then(|v| v.as_f64())
+                .filter(|ms| ms.is_finite() && *ms > 0.0)
+                .map(|ms| ms.round() as u64)
+        })?;
+    Some(Duration::from_millis(
+        ms.min(MAX_BOUNDED_CALL_WAIT_MS)
+            .saturating_add(BOUNDED_CALL_GRACE_MS),
+    ))
+}
+
 fn commands_return_by(tools: &dyn CodeModeToolset, running: &[RunningCall]) -> Option<Instant> {
     running
         .iter()
         .try_fold(None, |latest: Option<Instant>, call| {
-            let until = call
-                .started
-                .checked_add(tools.returns_within(&call.name, &call.input)?)?;
+            let within = tools
+                .returns_within(&call.name, &call.input)
+                .or_else(|| bounded_call_wait(&call.input))?;
+            let until = call.started.checked_add(within)?;
             Some(Some(latest.map_or(until, |latest| latest.max(until))))
         })
         .flatten()
@@ -4038,4 +4061,34 @@ fn with_status(
     }
     content.insert(0, ToolOutputContent::InputText { text: header });
     ToolOutputBody::Content(content)
+}
+
+#[cfg(test)]
+mod bounded_call_wait_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn bounded_call_wait_handles_wait_seconds_and_timeout_ms() {
+        assert_eq!(
+            bounded_call_wait(&json!({ "wait_seconds": 150 })),
+            Some(Duration::from_millis(152_000))
+        );
+        assert_eq!(
+            bounded_call_wait(&json!({ "timeout_ms": 30_000 })),
+            Some(Duration::from_millis(32_000))
+        );
+        assert_eq!(
+            bounded_call_wait(&json!({ "wait_seconds": 600 })),
+            Some(Duration::from_millis(182_000))
+        );
+        assert_eq!(
+            bounded_call_wait(&json!({ "timeout_ms": 999_999 })),
+            Some(Duration::from_millis(182_000))
+        );
+        assert_eq!(bounded_call_wait(&json!({ "wait_seconds": 0 })), None);
+        assert_eq!(bounded_call_wait(&json!({ "wait_seconds": -5 })), None);
+        assert_eq!(bounded_call_wait(&json!({ "timeout_ms": 0 })), None);
+        assert_eq!(bounded_call_wait(&json!({ "cmd": "ls" })), None);
+    }
 }
