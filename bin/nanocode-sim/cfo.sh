@@ -181,6 +181,7 @@ default_table='
 1 runtime_log_pinned_lost_snapshot_answer pass --scenario runtime --store log --seed 48
 4 runtime_log_board pass --scenario runtime --store log --subagents-board
 1 runtime_board_pinned_claim_terminal pass --scenario runtime --subagents-board --seed 1795172135120000028
+1 runtime_log_board_pinned_wake_crash pass --scenario runtime --store log --subagents-board --seed 112
 1 runtime_sql_remote_pinned_close_message pass --scenario runtime --store sql --children remote --seed 559288643416904524
 1 runtime_sql_remote_pinned_close_cancel pass --scenario runtime --store sql --children remote --seed 557886671430719270
 1 runtime_sql_remote_pinned_close_start pass --scenario runtime --store sql --children remote --seed 7300000000000016081
