@@ -1206,7 +1206,7 @@ impl GateSession {
                 .collect();
             (facts, blobs)
         } else {
-            let settled = self.log.all_caught_up(self.log.last)
+            let settled = (self.log.blobs.is_empty() || self.log.all_caught_up(self.log.last))
                 && self.log.tail.is_empty()
                 && self.log.buffered.is_empty()
                 && self.facts.between_turns()

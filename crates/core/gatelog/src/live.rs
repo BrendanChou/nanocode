@@ -629,9 +629,35 @@ impl SeenSet {
     }
 
     fn extend_ids(&mut self, ids: impl IntoIterator<Item = ClientId>) {
+        let mut incoming = Vec::new();
         for id in ids {
-            self.insert(id);
+            incoming.push(id);
         }
+        if incoming.is_empty() {
+            return;
+        }
+        if self.cold.is_empty() && self.external.is_none() && self.hot.is_empty() {
+            *self = Self::from_unsorted(incoming);
+            return;
+        }
+        if self.hot.len() + incoming.len() < SEEN_HOT_MAX {
+            for id in incoming {
+                if self.cold.binary_search(&id).is_err() && !self.external_contains(&id) {
+                    self.hot.insert(id);
+                }
+            }
+            return;
+        }
+        let mut all = Vec::with_capacity(
+            self.external_len + self.cold.len() + self.hot.len() + incoming.len(),
+        );
+        self.read_external(&mut all);
+        all.append(&mut self.cold);
+        all.extend(self.hot.drain());
+        all.extend(incoming);
+        all.sort_unstable();
+        all.dedup();
+        *self = Self::from_sorted(all);
     }
 
     fn read_external(&self, out: &mut Vec<ClientId>) {
@@ -667,7 +693,7 @@ impl SeenSet {
                 raw.extend_from_slice(id);
                 Self::bloom_set(&mut self.bloom, id);
             }
-            if let Some(blob) = nanocode_sync::external_put(&raw) {
+            if let Some(blob) = nanocode_sync::external_put_uncompressed(&raw) {
                 self.external_len = all.len();
                 self.external = Some(blob);
                 self.cold = Vec::new();
@@ -700,7 +726,7 @@ impl SeenSet {
                 raw.extend_from_slice(id);
                 Self::bloom_set(&mut bloom, id);
             }
-            if let Some(blob) = nanocode_sync::external_put(&raw) {
+            if let Some(blob) = nanocode_sync::external_put_uncompressed(&raw) {
                 return Self {
                     hot: HashSet::new(),
                     cold: Vec::new(),

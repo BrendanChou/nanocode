@@ -22,7 +22,7 @@ use nanocode::{
     session_host::{Submission, Submitted, TurnLog, TurnState},
 };
 use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
-use nanocode_durability_core::{DurableFold, StoreError, StoreFuture, fold_facts};
+use nanocode_durability_core::{DurableFold, SectionSource, StoreError, StoreFuture, fold_facts};
 use nanocode_gatelog::{
     AtRisk, ChunkKey, ChunkSink, Codec, ENTRY_HEADER_MAX, Encoded, Entry, GATE_ENVELOPE_MAX,
     GateError, GateStore, Hash, Head, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
@@ -55,6 +55,7 @@ pub const COVERAGE: &[&str] = &[
     "runtime_compacted_mid_turn",
     "runtime_compaction_resumed",
     "runtime_seen_aged",
+    "runtime_compaction_bounded",
     "runtime_carried_chunks",
     "runtime_ack_early",
     "runtime_at_risk",
@@ -1522,9 +1523,101 @@ fn aged(run: &mut Run) -> Result<(), String> {
             .map_err(|error| format!("reply {turn}: {error}"))?;
         session.published().map_err(|error| error.to_string())?;
     }
+    if run.seed == 0 || run.seed % 4 == 0 {
+        compaction_bounded(run)?;
+    }
     Ok(())
 }
 
+fn compaction_bounded(run: &mut Run) -> Result<(), String> {
+    let turns: u64 = if run.seed == 0 { 10_000 } else { 600 };
+    let every: u64 = 200;
+    let window: u64 = 64;
+    let memory = Arc::new(MemoryGates::new());
+    let template_body = br#"{"system":"scale"}"#;
+    let template = *nanocode_digest::blake3(template_body).as_bytes();
+    let policy = Policy {
+        codec: Codec::Plain,
+        at_risk: AtRisk { max: None },
+        seen: Window::Turns(window),
+        thinking: ThinkingRetention::Session,
+    };
+    let mut session = nanocode_sync::block_on(nanocode_gates::GateSession::open(
+        Arc::clone(&memory) as Arc<dyn GateStore>,
+        Session::new("compaction-scale"),
+        policy,
+    ))
+    .map_err(|error| format!("compaction_bounded open: {error}"))?;
+    nanocode_sync::block_on(session.template(template, template_body))
+        .map_err(|error| format!("compaction_bounded template: {error}"))?;
+    for turn in 0..turns {
+        session
+            .input(nanocode_gatelog::InputClass::Prompt, client_id(turn), b"{}")
+            .map_err(|error| format!("input {turn}: {error}"))?;
+        if (turn + 1) % every == 0 && (turn + 1) < turns {
+            nanocode_sync::block_on(session.compact(template, b"{}", Vec::new()))
+                .map_err(|error| format!("compact {turn}: {error}"))?;
+        }
+        nanocode_sync::block_on(session.reply(nanocode_gatelog::Outcome::Completed))
+            .map_err(|error| format!("reply {turn}: {error}"))?;
+        session.published().map_err(|error| error.to_string())?;
+    }
+    let live = session.live().map_err(|error| error.to_string())?;
+    let sections = live
+        .sections_streaming()
+        .ok_or("compaction_bounded sections")?;
+    let cold_len = sections.cold.section_len();
+    let meter = memory.meter();
+    let compactions = (turns.saturating_sub(1)) / every;
+    let max_writes = turns + compactions * 2 + 16;
+    drop(session);
+    let before = memory.reads();
+    let reopened = nanocode_sync::block_on(nanocode_gates::GateSession::open(
+        Arc::clone(&memory) as Arc<dyn GateStore>,
+        Session::new("compaction-scale"),
+        policy,
+    ))
+    .map_err(|error| format!("compaction_bounded reopen: {error}"))?;
+    let live = reopened.live().map_err(|error| error.to_string())?;
+    let unseen = live.seen(&client_id(turns + 77_777));
+    let recent = live.seen(&client_id(turns - 1));
+    let after = memory.reads();
+    let resume_gate_bytes = after.gate_bytes.saturating_sub(before.gate_bytes);
+    run.cover("runtime_compaction_bounded");
+    run.checked(Invariant::D8);
+    if cold_len > 65_536 {
+        run.fail(
+            Invariant::D8,
+            format!(
+                "runtime: after {turns} compacted turns GATELOG_COLD grew to {cold_len} bytes (> 65536)"
+            ),
+        );
+    }
+    if resume_gate_bytes > 65_536 {
+        run.fail(
+            Invariant::D8,
+            format!(
+                "runtime: cold resume at {turns} turns read {resume_gate_bytes} gate bytes (> 65536)"
+            ),
+        );
+    }
+    if meter.appends + meter.templates > max_writes {
+        run.fail(
+            Invariant::D8,
+            format!(
+                "runtime: {turns} compacted turns wrote {} gate + {} template rows (limit {max_writes})",
+                meter.appends, meter.templates
+            ),
+        );
+    }
+    if unseen || !recent {
+        run.fail(
+            Invariant::D2,
+            format!("runtime: reopened {turns}-turn session seen check failed (unseen={unseen}, recent={recent})"),
+        );
+    }
+    Ok(())
+}
 fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String> {
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();

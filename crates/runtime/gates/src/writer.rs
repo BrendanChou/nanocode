@@ -460,6 +460,8 @@ impl GateSession {
             &assembled.pages,
         )?;
         let chunks = assembled.chunks;
+        drop(assembled.body);
+        drop(assembled.pages);
         let covers = live.len();
         if at_tip {
             assert_eq!(

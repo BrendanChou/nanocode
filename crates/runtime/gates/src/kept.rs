@@ -186,8 +186,8 @@ impl Kept {
         seal_sectioned(
             session_key,
             codec,
-            (&head, Vec::new()),
-            &state,
+            (head, Vec::new()),
+            state,
             Some(parts),
             Vec::new(),
             (live, chunks),
@@ -272,13 +272,13 @@ impl Kept {
         let head = serde_json::to_vec(&head).map_err(|error| error.to_string())?;
         let packed = self.fold.packed.take();
         let state = self.fold.state;
-        let (state, sections) = match &packed {
+        let (state, sections) = match packed {
             Some(Packed::Deferred(source)) => {
                 match source.split().map_err(|error| error.to_string())? {
                     Some(Split { head, sections }) => (State::Packed(head), sections),
                     None => (
                         State::Packed(
-                            Packed::Deferred(Arc::clone(source))
+                            Packed::Deferred(source)
                                 .into_bytes()
                                 .map_err(|error| error.to_string())?,
                         ),
@@ -286,14 +286,14 @@ impl Kept {
                     ),
                 }
             }
-            Some(Packed::Bytes(bytes)) => (State::Packed(bytes.clone()), Vec::new()),
+            Some(Packed::Bytes(bytes)) => (State::Packed(bytes), Vec::new()),
             None => (State::Json(state.get().as_bytes().to_vec()), Vec::new()),
         };
         seal_sectioned(
             session_key,
             codec,
-            (&head, values),
-            &state,
+            (head, values),
+            state,
             live.sections_streaming(),
             sections,
             (live, chunks),
@@ -492,8 +492,8 @@ enum State {
 fn seal_sectioned(
     session_key: u64,
     codec: Codec,
-    (head, values): (&[u8], Vec<u8>),
-    state: &State,
+    (head, values): (Vec<u8>, Vec<u8>),
+    state: State,
     live: Option<StreamingLiveSections>,
     fold: Vec<(u8, Arc<dyn SectionSource>)>,
     (context, chunks): (&LiveContext, &Chunks),
@@ -509,17 +509,21 @@ fn seal_sectioned(
         }
         Section::packed(kind, codec, session_key, plain).map_err(|error| error.to_string())
     };
-    let (kind, state) = match state {
-        State::Json(json) => (JSON_STATE, json.as_slice()),
-        State::Packed(packed) => (PACKED_STATE, packed.as_slice()),
+    let first = {
+        let (kind, state_bytes) = match &state {
+            State::Json(json) => (JSON_STATE, json.as_slice()),
+            State::Packed(packed) => (PACKED_STATE, packed.as_slice()),
+        };
+        Section::streamed(sections::HEAD, codec, |writer| {
+            write_part(writer, &head)?;
+            writer.write(&[kind])?;
+            write_part(writer, state_bytes)?;
+            write_part(writer, &live.state)
+        })
+        .map_err(|error: WireError| error.to_string())?
     };
-    let first = Section::streamed(sections::HEAD, codec, |writer| {
-        write_part(writer, head)?;
-        writer.write(&[kind])?;
-        write_part(writer, state)?;
-        write_part(writer, &live.state)
-    })
-    .map_err(|error: WireError| error.to_string())?;
+    drop(head);
+    drop(state);
     let pre_chunk = {
         let mut raw_total = first
             .len()
