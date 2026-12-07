@@ -1137,7 +1137,7 @@ async fn check_gate_log_projector_dst(
                 now_ms += 25;
                 let summary = format!("compacted summary {s_idx} after turn {turn_round}");
                 let encoded_c = writer
-                    .compact([0u8; 32], summary.as_bytes(), Vec::new(), Vec::new(), &[])
+                    .compact([0u8; 32], summary.as_bytes(), Vec::new(), (Vec::new(), Vec::new()), &[])
                     .map_err(|err| format!("encode compact failed: {err:?}"))?;
                 let head_c = nanocode_gatelog::GateStore::append(
                     notifying.as_ref(),

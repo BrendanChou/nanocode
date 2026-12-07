@@ -56,6 +56,7 @@ pub const COVERAGE: &[&str] = &[
     "runtime_compaction_resumed",
     "runtime_seen_aged",
     "runtime_compaction_bounded",
+    "runtime_prompts_seen_across_compactions",
     "runtime_carried_chunks",
     "runtime_ack_early",
     "runtime_at_risk",
@@ -116,6 +117,7 @@ pub enum Mutation {
     CompactionIgnored,
     CompactionFlushed,
     SeenUnaged,
+    PromptsDropped,
     AckSkipped,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
@@ -130,7 +132,7 @@ pub enum Mutation {
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 20] = [
+pub const ALL: [Mutation; 21] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -139,6 +141,7 @@ pub const ALL: [Mutation; 20] = [
     Mutation::CompactionIgnored,
     Mutation::CompactionFlushed,
     Mutation::SeenUnaged,
+    Mutation::PromptsDropped,
     Mutation::AckSkipped,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
@@ -175,6 +178,7 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
+            | Self::PromptsDropped
             | Self::AckSkipped => self.gates().name(),
         }
     }
@@ -192,6 +196,7 @@ impl Mutation {
             }
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
+            Self::PromptsDropped => Invariant::D2,
             Self::GeminiPromptOpens | Self::GeminiPromptTwice | Self::ClaudePromptTwice => {
                 Invariant::D2
             }
@@ -210,6 +215,7 @@ impl Mutation {
             Self::CompactionIgnored => nanocode_gates::sim::Mutation::CompactionIgnored,
             Self::CompactionFlushed => nanocode_gates::sim::Mutation::CompactionFlushed,
             Self::SeenUnaged => nanocode_gates::sim::Mutation::SeenUnaged,
+            Self::PromptsDropped => nanocode_gates::sim::Mutation::CompactionPromptsDropped,
             Self::AckSkipped => nanocode_gates::sim::Mutation::AckSkipped,
             Self::ExecUngated
             | Self::FoldResumeReadmits
@@ -242,6 +248,7 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
+            | Self::PromptsDropped
             | Self::AckSkipped
             | Self::JournalOnStore
             | Self::GeminiPromptOpens
@@ -263,6 +270,7 @@ impl Mutation {
             | Self::CompactionIgnored
             | Self::CompactionFlushed
             | Self::SeenUnaged
+            | Self::PromptsDropped
             | Self::AckSkipped
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
@@ -1523,6 +1531,33 @@ fn aged(run: &mut Run) -> Result<(), String> {
             .map_err(|error| format!("reply {turn}: {error}"))?;
         session.published().map_err(|error| error.to_string())?;
     }
+    let reopened = nanocode_sync::block_on(nanocode_gates::GateSession::open(
+        Arc::clone(&gates) as Arc<dyn GateStore>,
+        Session::new(SESSION),
+        Policy {
+            codec: Codec::Plain,
+            at_risk: AtRisk { max: None },
+            seen: Window::Turns(window),
+            thinking: ThinkingRetention::Session,
+        },
+    ))
+    .map_err(|error| format!("reopen: {error}"))?;
+    let live = reopened.live().map_err(|error| error.to_string())?;
+    let forgotten: Vec<u64> = (0..turns)
+        .filter(|turn| !live.seen(&client_id(*turn)))
+        .collect();
+    if turns > every {
+        run.cover("runtime_prompts_seen_across_compactions");
+    }
+    run.checked(Invariant::D2);
+    if !forgotten.is_empty() {
+        run.fail(
+            Invariant::D2,
+            format!(
+                "runtime: after compactions every {every} turns the reopened session forgot the prompts of turns {forgotten:?}, so a repost of one runs again"
+            ),
+        );
+    }
     if run.seed == 0 || run.seed % 4 == 0 {
         compaction_bounded(run)?;
     }
@@ -1585,19 +1620,23 @@ fn compaction_bounded(run: &mut Run) -> Result<(), String> {
     let resume_gate_bytes = after.gate_bytes.saturating_sub(before.gate_bytes);
     run.cover("runtime_compaction_bounded");
     run.checked(Invariant::D8);
-    if cold_len > 65_536 {
+    // The compaction frame keeps every prompt ID the session has seen, at most 24 bytes each
+    // with its turn, so a compacted turn reads back and a repost of it does not run again.
+    // Nothing else in it may grow with the session.
+    let bound = 65_536 + 24 * turns;
+    if u64::try_from(cold_len).unwrap_or(u64::MAX) > bound {
         run.fail(
             Invariant::D8,
             format!(
-                "runtime: after {turns} compacted turns GATELOG_COLD grew to {cold_len} bytes (> 65536)"
+                "runtime: after {turns} compacted turns GATELOG_COLD grew to {cold_len} bytes (> {bound})"
             ),
         );
     }
-    if resume_gate_bytes > 65_536 {
+    if resume_gate_bytes > bound {
         run.fail(
             Invariant::D8,
             format!(
-                "runtime: cold resume at {turns} turns read {resume_gate_bytes} gate bytes (> 65536)"
+                "runtime: cold resume at {turns} turns read {resume_gate_bytes} gate bytes (> {bound})"
             ),
         );
     }

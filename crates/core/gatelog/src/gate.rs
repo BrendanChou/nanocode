@@ -615,7 +615,7 @@ impl Writer {
         template: Hash,
         summary: &[u8],
         retained: Vec<Entry>,
-        seen: Vec<(u64, ClientId)>,
+        (seen, prompts): (Vec<(u64, ClientId)>, Vec<(u64, ClientId)>),
         bodies: &[ChunkRow],
     ) -> Result<&Encoded, WriterError> {
         self.idle()?;
@@ -701,6 +701,9 @@ impl Writer {
             entries.push(Entry::Close(outcome));
         }
         entries.push(Entry::Seen(seen));
+        if !prompts.is_empty() {
+            entries.push(Entry::Seen(prompts));
+        }
         self.pending = Pending {
             entries,
             rows,
