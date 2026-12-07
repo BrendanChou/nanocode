@@ -80,18 +80,13 @@ const ENROL: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST
 
 const ENROL_RETURNING: &str = "INSERT INTO mws_root (session, slot, root, id) VALUES (CAST(?1 AS INTEGER), (SELECT coalesce(max(slot), 0) + 1 FROM mws_root), 0, ?2) ON CONFLICT (session) DO NOTHING RETURNING CAST(slot AS TEXT)";
 
-const MOVE_ROOT_SOLE: &str =
-    "UPDATE mws_root SET root = CAST(?2 AS INTEGER) WHERE session = CAST(?1 AS INTEGER)";
-
-const MOVE_ROOT: &str = "UPDATE mws_root SET root = CAST(?3 AS INTEGER) WHERE session = CAST(?1 AS INTEGER) AND coalesce((SELECT g.id FROM mws_gate g WHERE g.id >= mws_root.slot * CAST(?2 AS INTEGER) AND g.id < (mws_root.slot + 1) * CAST(?2 AS INTEGER) ORDER BY g.id DESC LIMIT 1), mws_root.slot * CAST(?2 AS INTEGER)) = mws_root.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) - 1";
-
 pub const RETIRED_GATE_BYTES: i64 = 4096;
 
-const RETIRE_SPILLED: &str = "DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_root m CROSS JOIN mws_spill s JOIN mws_gate g ON g.id = s.gate WHERE m.session = CAST(?1 AS INTEGER) AND s.gate >= m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) AND s.gate < m.slot * CAST(?2 AS INTEGER) + m.root GROUP BY s.gate HAVING max(length(g.body) + coalesce(length(g.chunks), 0)) + sum(length(s.body)) >= CAST(?4 AS INTEGER) * (count(*) + 1))";
+const RETIRE_SPILLED: &str = concat!("DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_root m CROSS JOIN mws_spill s JOIN mws_gate g ON g.id = s.gate WHERE m.session = CAST(?1 AS INTEGER) AND s.gate >= m.slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) AND s.gate < m.slot * CAST(?2 AS INTEGER) + ", carried_root!(), " GROUP BY s.gate HAVING max(length(g.body) + coalesce(length(g.chunks), 0)) + sum(length(s.body)) >= CAST(?4 AS INTEGER) * (count(*) + 1))");
 
-const RETIRE_SPILL: &str = "DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND gate < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM mws_gate g WHERE g.id = mws_spill.gate)";
+const RETIRE_SPILL: &str = concat!("DELETE FROM mws_spill WHERE gate >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND gate < (SELECT m.slot * CAST(?2 AS INTEGER) + ", carried_root!(), " FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)) AND NOT EXISTS (SELECT 1 FROM mws_gate g WHERE g.id = mws_spill.gate)");
 
-const RETIRE_GATES: &str = "DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND id < (SELECT slot * CAST(?2 AS INTEGER) + root FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND length(body) + coalesce(length(chunks), 0) >= CAST(?4 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_spill s WHERE s.gate = mws_gate.id)";
+const RETIRE_GATES: &str = concat!("DELETE FROM mws_gate WHERE id >= (SELECT slot * CAST(?2 AS INTEGER) + CAST(?3 AS INTEGER) FROM mws_root WHERE session = CAST(?1 AS INTEGER)) AND id < (SELECT m.slot * CAST(?2 AS INTEGER) + ", carried_root!(), " FROM mws_root m WHERE m.session = CAST(?1 AS INTEGER)) AND length(body) + coalesce(length(chunks), 0) >= CAST(?4 AS INTEGER) AND NOT EXISTS (SELECT 1 FROM mws_spill s WHERE s.gate = mws_gate.id)");
 
 const RETIRE_SPILLED_BELOW: &str = "DELETE FROM mws_gate WHERE id IN (SELECT s.gate FROM mws_spill s JOIN mws_gate g ON g.id = s.gate WHERE s.gate >= CAST(?1 AS INTEGER) AND s.gate < CAST(?2 AS INTEGER) GROUP BY s.gate HAVING max(length(g.body) + coalesce(length(g.chunks), 0)) + sum(length(s.body)) >= CAST(?3 AS INTEGER) * (count(*) + 1))";
 
@@ -674,18 +669,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                     params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
                 });
             }
-            if gate.header.kind == Kind::Compaction {
-                statements.push(match sole {
-                    Some(_) => SqlQuery {
-                        sql: MOVE_ROOT_SOLE,
-                        params: vec![SqlParam::Int(key), SqlParam::Int(at)],
-                    },
-                    None => SqlQuery {
-                        sql: MOVE_ROOT,
-                        params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
-                    },
-                });
-            }
             let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)
                 && !self.spill.load(std::sync::atomic::Ordering::Acquire)
                 && !crate::sim::mutated(crate::sim::Mutation::SpillUnprobed);
@@ -898,12 +881,6 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             stmts.push(SqlQuery {
                 sql: sql.put_template,
                 params: vec![SqlParam::Bytes(digest.as_slice()), SqlParam::Bytes(body)],
-            });
-        }
-        if gate.header.kind == Kind::Compaction {
-            stmts.push(SqlQuery {
-                sql: MOVE_ROOT,
-                params: vec![SqlParam::Int(key), SqlParam::Int(SPAN), SqlParam::Int(at)],
             });
         }
         let creates = (!pieces.is_empty() || gate.header.kind == Kind::Compaction)

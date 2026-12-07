@@ -364,8 +364,6 @@ enum Statement {
     WriteFormat,
     Enrol,
     EnrolReturning,
-    MoveRootSole,
-    MoveRoot,
     Gate,
     SoleGate,
     Spill,
@@ -423,10 +421,6 @@ impl Statement {
             Self::EnrolReturning
         } else if sql.starts_with("INSERT INTO mws_root") {
             Self::Enrol
-        } else if sql.starts_with("UPDATE mws_root SET root = CAST(?2") {
-            Self::MoveRootSole
-        } else if sql.starts_with("UPDATE mws_root SET root = CAST(?3") {
-            Self::MoveRoot
         } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks, root) SELECT") {
             Self::Gate
         } else if sql.starts_with("INSERT INTO mws_gate (id, body, chunks, root) VALUES") {
@@ -491,7 +485,7 @@ impl Statement {
         self.writes_rows()
             || matches!(
                 self,
-                Self::WriteFormat | Self::Enrol | Self::MoveRootSole | Self::MoveRoot
+                Self::WriteFormat | Self::Enrol
             )
     }
 
@@ -697,7 +691,7 @@ impl Tables {
                     };
                     (
                         root.slot * SPAN + params.int(2),
-                        root.slot * SPAN + root.root,
+                        root.slot * SPAN + self.root_of(root),
                     )
                 };
                 let to = to.max(from);
@@ -725,20 +719,6 @@ impl Tables {
                 }
                 for id in retired {
                     self.gates.remove(&id);
-                }
-                Ok(Vec::new())
-            }
-            Statement::MoveRootSole => {
-                if let Some(root) = self.roots.get_mut(&params.int(0)) {
-                    root.root = params.int(1);
-                }
-                Ok(Vec::new())
-            }
-            Statement::MoveRoot => {
-                span(1);
-                let (key, at) = (params.int(0), params.int(2));
-                if self.next(key, at).is_some() {
-                    self.roots.get_mut(&key).expect("an enrolled session").root = at;
                 }
                 Ok(Vec::new())
             }
@@ -975,12 +955,7 @@ impl State {
         {
             let mut root_writes = statements
                 .iter()
-                .filter(|(sql, _)| {
-                    matches!(
-                        Statement::of(sql),
-                        Statement::MoveRoot | Statement::MoveRootSole
-                    )
-                })
+                .filter(|(sql, _)| sql.starts_with("UPDATE mws_root"))
                 .count();
             if self.root_written_every_gate {
                 root_writes += 1;
@@ -1432,7 +1407,7 @@ impl Sim<'_> {
             let raw: Vec<(u64, GateRow)> = state
                 .tables
                 .gates
-                .range(base + root.root.max(1)..base + SPAN)
+                .range(base + state.tables.root_of(root).max(1)..base + SPAN)
                 .map(|(id, gate)| {
                     (
                         u64::try_from(id - base).expect("a positive seq"),
@@ -1479,7 +1454,7 @@ impl Sim<'_> {
                 .tables
                 .roots
                 .get(&enrolled)
-                .map_or(1, |root| u64::try_from(root.root.max(1)).expect("a positive root"))
+                .map_or(1, |root| u64::try_from(state.tables.root_of(root).max(1)).expect("a positive root"))
         });
         let index = |seq: u64| {
             seq.checked_sub(floor)
@@ -1492,7 +1467,7 @@ impl Sim<'_> {
             let base = root.slot * SPAN;
             tables
                 .gates
-                .range(base..base + root.root)
+                .range(base..base + tables.root_of(root))
                 .map(|(id, _)| (*id - base, tables.stored_bytes(*id), tables.pieces(*id)))
                 .find(|(_, bytes, pieces)| {
                     *bytes >= gatelog::RETIRED_GATE_BYTES.saturating_mul(pieces + 1)
