@@ -379,7 +379,11 @@ pub(crate) fn impl_py_freeze(input: Tokens, compiler: &dyn Compiler) -> Result<T
         .source
         .compile(args.mode, &args.module_name, compiler)?;
 
-    let data = frozen::FrozenLib::encode(code_map.iter().map(|(k, v)| {
+    // Encode in module name order: the map's iteration order changes from one compiler run to the
+    // next, which made the built wasm differ between builds of the same source.
+    let mut modules: Vec<_> = code_map.iter().collect();
+    modules.sort_by(|a, b| a.0.cmp(b.0));
+    let data = frozen::FrozenLib::encode(modules.into_iter().map(|(k, v)| {
         let v = frozen::FrozenModule {
             code: frozen::FrozenCodeObject::encode(&v.code),
             package: v.package,

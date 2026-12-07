@@ -37,6 +37,8 @@ fn main() {
         println!("cargo:rerun-if-changed={display}");
     }
 
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+
     // = 3.14.0alpha
     python_version(3, 14, 0, "alpha", 0);
 
@@ -124,8 +126,20 @@ fn git_identifier() -> String {
     }
 }
 
+fn source_date_epoch() -> Option<i64> {
+    env::var("SOURCE_DATE_EPOCH")
+        .ok()?
+        .trim()
+        .parse::<i64>()
+        .ok()
+}
+
 fn get_git_timestamp_raw() -> Option<i64> {
-    let git_timestamp = git_timestamp().parse::<i64>().ok()?;
+    // See: https://reproducible-builds.org/docs/source-date-epoch/
+    let git_timestamp = match source_date_epoch() {
+        Some(seconds) => seconds,
+        None => git_timestamp().parse::<i64>().ok()?,
+    };
     (UNIX_SECONDS_MIN..=UNIX_SECONDS_MAX)
         .contains(&git_timestamp)
         .then_some(git_timestamp)
@@ -149,7 +163,12 @@ fn local_time(seconds: i64) -> LocalTime {
     } else {
         UNIX_EPOCH + magnitude
     };
-    let local = seconds + i64::from(utc_offset_seconds(at));
+    let offset = if source_date_epoch().is_some() {
+        0
+    } else {
+        i64::from(utc_offset_seconds(at))
+    };
+    let local = seconds + offset;
     let (year, month, day) = civil_from_days(local.div_euclid(SECONDS_PER_DAY));
     LocalTime {
         year,

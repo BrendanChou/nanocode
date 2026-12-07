@@ -1723,7 +1723,13 @@ impl GetSetNursery {
 impl ToTokens for GetSetNursery {
     fn to_tokens(&self, tokens: &mut Tokens) {
         assert!(self.validated, "Call `validate()` before token generation");
-        let properties = self.map.iter().map(|((name, cfgs), entry)| {
+        // Emit in name order: the map's iteration order changes from one compiler run to the next,
+        // which made the built wasm differ between builds of the same source.
+        let mut entries: Vec<_> = self.map.iter().collect();
+        entries.sort_by_cached_key(|((name, cfgs), _)| {
+            (name.clone(), quote!(#( #cfgs )*).to_string())
+        });
+        let properties = entries.into_iter().map(|((name, cfgs), entry)| {
             let getter = entry.getter.as_ref().unwrap();
             let setter = match &entry.setter {
                 Some(setter) => quote_spanned! { setter.span() => .with_set(Self::#setter)},
