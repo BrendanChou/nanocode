@@ -27,6 +27,11 @@ impl TaskTree {
         Ok(AgentId::next(&mut self.next_id))
     }
 
+    /// Numbers new agents past `id`, which an earlier process already gave out.
+    pub(super) fn reserve_past(&mut self, id: AgentId) {
+        self.next_id = self.next_id.max(id.get());
+    }
+
     pub(super) const fn reserved_any(&self) -> bool {
         self.next_id > 0
     }

@@ -287,6 +287,18 @@ pub(super) fn restore_inner<'a>(
         let store = reg
             .store_for(root_session_id)
             .ok_or_else(|| std::io::Error::other("no subagent store is installed"))?;
+        // The board outlives a journal that never reached the store, so its agents' IDs stay
+        // taken: reusing one would bind a new child to an earlier child's board task.
+        if let Some(last) = reg
+            .board_agents(root_session_id)
+            .await?
+            .and_then(|board| board.last_key_value().map(|(id, _)| *id))
+        {
+            let root = root_session_id.to_owned();
+            reg.state
+                .call(move |state| state.scope_mut(&root).topology.reserve_past(last))
+                .await;
+        }
         let Some(payload) = store.load(root_session_id).await? else {
             return Ok(RestoreReport::default());
         };
