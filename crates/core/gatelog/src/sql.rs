@@ -6,7 +6,7 @@ use nanocode_durability_core::{
 };
 #[cfg(not(target_family = "wasm"))]
 use nanocode_durability_core::{Settle, SqlAccess, SqlParam, SqlQuery};
-use nanocode_sync::AtomMap;
+use nanocode_sync::{Atom, AtomMap};
 
 use crate::formats::{FAMILY, LOG_FAMILY};
 use crate::store::{
@@ -304,6 +304,7 @@ pub struct SqlGates<H: ?Sized> {
     pub(crate) checked: AtomicBool,
     pub(crate) has_partitioned: AtomicU8,
     pub(crate) known_templates: AtomMap<Hash, ()>,
+    pub(crate) last_template: Atom<Option<(Hash, Arc<[u8]>)>>,
     pub(crate) deltas: crate::delta::Windows,
     pub(crate) last_stored: AtomMap<u64, u64>,
     pub(crate) spill: AtomicBool,
@@ -350,6 +351,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             checked: AtomicBool::new(true),
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
+            last_template: Atom::new(None),
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
@@ -384,6 +386,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             checked: AtomicBool::new(false),
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
+            last_template: Atom::new(None),
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
@@ -417,6 +420,7 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             checked: AtomicBool::new(true),
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
+            last_template: Atom::new(None),
             deltas: AtomMap::new(),
             last_stored: AtomMap::new(),
             spill: AtomicBool::new(false),
@@ -908,10 +912,23 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         digest: &'a Hash,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
-            match self.layout {
-                Layout::Log(_) => self.template_log(digest).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.template_sqlite(digest).await,
+            let last = self.last_template.read(|last| {
+                last.as_ref()
+                    .filter(|(known, _)| known == digest)
+                    .map(|(_, body)| body.to_vec())
+            });
+            if last.is_some() {
+                return Ok(last);
             }
+            let body = match self.layout {
+                Layout::Log(_) => self.template_log(digest).await?,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.template_sqlite(digest).await?,
+            };
+            if let Some(body) = &body {
+                self.last_template
+                    .set(Some((*digest, Arc::from(body.as_slice()))));
+            }
+            Ok(body)
         })
     }
 
