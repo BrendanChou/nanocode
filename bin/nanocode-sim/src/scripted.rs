@@ -455,8 +455,15 @@ impl LifecycleBackend for ScriptedBackend {
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
-        let started = self.start(prompt).map(BackendPromptRoute::Started);
-        Box::pin(async move { started })
+        let begun = prompt.begun.clone();
+        let started = self.start(prompt);
+        Box::pin(async move {
+            let turn = started?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(BackendPromptRoute::Started(turn))
+        })
     }
 
     fn steer(

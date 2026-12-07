@@ -1049,6 +1049,7 @@ impl Agent {
                 carried_steers,
                 cancel_on_admission,
                 events,
+                begun: None,
             })
             .await;
         drop(resuming);
@@ -1164,6 +1165,13 @@ impl Agent {
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
         let (prompt, claimed) = self.claim_seed(prompt).await?;
+        let begun = match &durable {
+            Some(((turns, id), true)) => {
+                let (turns, id) = (Arc::clone(turns), id.clone());
+                Some(Arc::new(move || turns.routed(id.clone(), true)) as super::backend::TurnBegun)
+            }
+            _ => None,
+        };
         let prompt = BackendPrompt {
             key,
             prompt,
@@ -1171,6 +1179,7 @@ impl Agent {
             carried_steers: Vec::new(),
             cancel_on_admission,
             events,
+            begun,
         };
         let routed = if interrupted {
             self.backend
@@ -1183,9 +1192,6 @@ impl Agent {
         drop(resuming);
         match routed {
             Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
-                if let Some(((turns, id), true)) = &durable {
-                    turns.routed(id.clone(), true).await?;
-                }
                 let result = self.finishing(
                     durable.map(|(durable, _)| durable),
                     claimed,

@@ -593,8 +593,15 @@ impl LifecycleBackend for RemoteBackend {
     }
 
     fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+        let begun = prompt.begun.clone();
         let turn = self.start(prompt);
-        Box::pin(async move { turn.await.map(BackendPromptRoute::Started) })
+        Box::pin(async move {
+            let turn = turn.await?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(BackendPromptRoute::Started(turn))
+        })
     }
 
     fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {

@@ -174,6 +174,10 @@ pub enum Prefetched {
     Seeded,
 }
 
+/// Runs once when the backend begins executing a turn, before its first
+/// model call, so a turn log records turns in the order they run.
+pub type TurnBegun = Arc<dyn Fn() -> BackendFuture<Result<()>> + Send + Sync>;
+
 #[doc(hidden)]
 #[derive(Clone)]
 pub struct BackendPrompt {
@@ -188,6 +192,8 @@ pub struct BackendPrompt {
     pub cancel_on_admission: bool,
 
     pub events: nanocode_types::events::AgentEventPublisher,
+
+    pub begun: Option<TurnBegun>,
 }
 
 #[doc(hidden)]

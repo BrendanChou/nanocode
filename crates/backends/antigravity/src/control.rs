@@ -736,7 +736,12 @@ impl Inner {
                 Err(error) => return Err(error),
             }
         }
-        self.admit(request).await.map(BackendPromptRoute::Started)
+        let begun = request.begun.clone();
+        let turn = self.admit(request).await?;
+        if let Some(begun) = begun {
+            begun().await?;
+        }
+        Ok(BackendPromptRoute::Started(turn))
     }
 
     fn running(&self, key: u64) -> Result<Arc<Turn>> {

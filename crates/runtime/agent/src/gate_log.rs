@@ -483,14 +483,6 @@ impl State {
         )))))
     }
 
-    fn adopted(&mut self, request_id: &str) {
-        if let Some(index) = self.position(request_id)
-            && self.turns[index].state == TurnState::Queued
-        {
-            self.turns[index].state = TurnState::Running;
-        }
-    }
-
     async fn started(&mut self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
@@ -866,18 +858,6 @@ impl GateLog {
             .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
             .map_err(stopped)?
-    }
-
-    pub async fn adopt(&self, request_id: &str) -> Result<(), StoreError> {
-        if self.mode == LogMode::Sync {
-            let id = request_id.to_owned();
-            return self.with_sync(|state| { state.adopted(&id); Ok(()) }).await;
-        }
-        let id = request_id.to_owned();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.adopted(&id) }))
-            .await
-            .map_err(stopped)
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
@@ -2648,7 +2628,10 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             if started {
-                return log.adopt(&request_id).await.map_err(turn_error);
+                return TurnLog::start_unacked(&*log, &request_id)
+                    .await
+                    .map(drop)
+                    .map_err(turn_error);
             }
             let fields = Map::from_iter([("steered".to_owned(), Json::Bool(true))]);
             TurnLog::cancel(&*log, &request_id, &fields)

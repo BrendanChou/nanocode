@@ -4508,6 +4508,14 @@ async fn start_turn(
     cancellation: Arc<Cancellation>,
 ) -> AdmittedTurn {
     let state = state.clone();
+    if let Some(begun) = &request.begun
+        && let Err(error) = begun().await
+    {
+        return AdmittedTurn {
+            request_id: request.request_id,
+            result: TurnSettled::Ready(Err(error)),
+        };
+    }
 
     let turn_id = request
         .events

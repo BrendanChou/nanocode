@@ -267,6 +267,7 @@ impl Shared {
                     carried_steers: Vec::new(),
                     cancel_on_admission: false,
                     events: turn_events.with_turn_id(id),
+                    begun: None,
                 })
                 .await?;
         }

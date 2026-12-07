@@ -35,6 +35,7 @@ pub(super) fn resume_turn<'a>(
                 carried_steers: Vec::new(),
                 cancel_on_admission: false,
                 events,
+                begun: None,
             })
             .await;
         let turn = match submitted {

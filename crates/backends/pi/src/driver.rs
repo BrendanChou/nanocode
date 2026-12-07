@@ -1684,7 +1684,12 @@ impl LifecycleBackend for Driver {
                 inner.steers.set(list);
                 return Ok(BackendPromptRoute::Steered);
             }
-            inner.start_turn(prompt).map(BackendPromptRoute::Started)
+            let begun = prompt.begun.clone();
+            let turn = inner.start_turn(prompt)?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(BackendPromptRoute::Started(turn))
         })
     }
 
