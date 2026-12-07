@@ -19,7 +19,7 @@ pub(crate) trait Delegates: Send + Sync + 'static {
     ) -> HostFuture<'a, SubagentActivity>;
     fn await_restored<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()>;
     fn control(&self) -> &SubagentControl;
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()>;
+    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool>;
     fn persist<'a>(&'a self, root: &'a str) -> HostFuture<'a, std::io::Result<()>>;
     fn release_journal(&self, root: &str, journal: &ChildJournal);
     fn remote(&self, host: Arc<dyn ChildHost>) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>);
@@ -84,9 +84,13 @@ impl Delegates for Live {
         &self.control
     }
 
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()> {
+    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool> {
         Box::pin(async move {
-            self.control.deliver_completions(parent, root).await;
+            self.control
+                .deliver_completions(parent, root)
+                .await
+                .into_iter()
+                .any(|(_, routed)| matches!(routed, Ok(true)))
         })
     }
 

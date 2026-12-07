@@ -2068,10 +2068,15 @@ impl LiveContext {
                 continue;
             }
             match &live.entry {
-                Entry::Output { call, blocks } if live.at.seq <= effect => {
-                    for block in 0..blocks.len() {
-                        if uses(blocks, block) {
-                            calls.push((effect, *call, block as u64));
+                Entry::Output { call, blocks } => {
+                    // A new model output proves every earlier round's tool calls already settled
+                    // (even if settled via a rendered decision without an Entry::Result).
+                    calls.clear();
+                    if live.at.seq <= effect {
+                        for block in 0..blocks.len() {
+                            if uses(blocks, block) {
+                                calls.push((effect, *call, block as u64));
+                            }
                         }
                     }
                 }
@@ -2358,5 +2363,93 @@ impl LiveSink for Resume {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
         self.chunks.push((key, body.to_vec()));
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod open_calls_tests {
+    use super::*;
+    use crate::wire::{Block, Content, Decoded, Entry, Header, Kind, Status};
+
+    fn tool_use(id: &str) -> Block {
+        Block::ToolUse {
+            id: id.to_owned(),
+            tool: 0,
+            input: b"{}".to_vec(),
+        }
+    }
+
+    fn gate(seq: u64, kind: Kind, turn: u64, entries: Vec<Entry>) -> Decoded {
+        Decoded {
+            header: Header {
+                kind,
+                epoch: 1,
+                seq,
+                turn,
+            },
+            entries,
+            compressed: None,
+            chunked: false,
+        }
+    }
+
+    #[test]
+    fn open_calls_only_reports_latest_round_not_earlier_rendered_rounds() {
+        let mut live = LiveContext::default();
+        // Round 0: tool_use settled via ClaudeDecision::Rendered (no Entry::Result written)
+        live.apply(gate(
+            1,
+            Kind::AtRisk,
+            1,
+            vec![Entry::Output {
+                call: 0,
+                blocks: vec![tool_use("toolu_round0")],
+            }],
+        ))
+        .unwrap();
+        // Round 1: gated effect tool_use still in flight when session reopens
+        live.apply(gate(
+            2,
+            Kind::Effect,
+            1,
+            vec![Entry::Output {
+                call: 1,
+                blocks: vec![tool_use("toolu_round1_a"), tool_use("toolu_round1_b")],
+            }],
+        ))
+        .unwrap();
+        live.apply(gate(
+            3,
+            Kind::AtRisk,
+            1,
+            vec![Entry::Result {
+                call: 1,
+                block: 0,
+                status: Status::Ok,
+                content: Content::Inline(b"ok".to_vec()),
+            }],
+        ))
+        .unwrap();
+
+        let open = live.open_calls_with(|blocks, idx| matches!(blocks.get(idx), Some(Block::ToolUse { .. })));
+        assert_eq!(
+            open,
+            vec![(2, 1, 1)],
+            "must report only unfinished block 1 of latest round (call=1), never earlier round call=0"
+        );
+
+        // Round 2 arrives after the earlier Effect gate -> zero open calls
+        live.apply(gate(
+            4,
+            Kind::AtRisk,
+            1,
+            vec![Entry::Output {
+                call: 2,
+                blocks: vec![tool_use("toolu_round2")],
+            }],
+        ))
+        .unwrap();
+        let open_after = live.open_calls_with(|blocks, idx| matches!(blocks.get(idx), Some(Block::ToolUse { .. })));
+        assert!(open_after.is_empty());
     }
 }

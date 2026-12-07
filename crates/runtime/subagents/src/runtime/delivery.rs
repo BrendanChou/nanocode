@@ -301,10 +301,7 @@ pub(super) fn dispatch_parent<'a>(
                     reg.next_completion_attempt(root_session_id, id, revision)
                         .await;
                 }
-                if !matches!(
-                    error,
-                    NanocodeError::AgentStopped | NanocodeError::TurnStopped
-                ) {
+                if !matches!(error, NanocodeError::AgentStopped) && !parent.is_stopped() {
                     reg.retry_completion(root_session_id, id, revision);
                 }
                 Err(std::io::Error::other(error))
@@ -527,10 +524,7 @@ pub(super) fn route_completions<'a>(
                 for (id, revision, _, _, _) in &group {
                     reg.release_route(root_session_id, *id, *revision);
                 }
-                if !matches!(
-                    error,
-                    NanocodeError::AgentStopped | NanocodeError::TurnStopped
-                ) {
+                if !matches!(error, NanocodeError::AgentStopped) && !parent.is_stopped() {
                     for (id, revision, _, _, _) in group {
                         if refused_input(&error) {
                             reg.next_completion_attempt(root_session_id, id, revision)

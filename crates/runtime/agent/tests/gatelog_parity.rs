@@ -1139,3 +1139,184 @@ fn claude_gatelog_preserves_cache_and_output_usage() {
         assert_eq!(usage["total_tokens"], 12620);
     });
 }
+
+// 9. Reopening a Claude turn where an earlier round settled via a rendered decision (without
+// Entry::Result, e.g. InputValidationError / unknown tool) while a later round has an open
+// Effect gate must only reconcile the later round's tool_use and never emit an out-of-round
+// Intent/EffectResult for the earlier round.
+#[test]
+fn claude_reopen_after_rendered_tool_round_does_not_reconcile_earlier_round() {
+    use nanocode_agent::durability::facts::{
+        BlockRef, Fact, Input, InputKind, Intent, IntentTarget, ModelOut, Value,
+    };
+    use nanocode_gates::Messages;
+    struct ExecEffectTools;
+    impl Tools for ExecEffectTools {
+        fn effect(&self, name: &str) -> EffectClass {
+            if name == "exec" {
+                EffectClass::External
+            } else {
+                EffectClass::None
+            }
+        }
+    }
+    let rt = nanocode_executor::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("rt");
+    rt.block_on(async {
+        let store = make_store();
+        let make_log = |store: &Arc<MemoryGates>| {
+            let config = GateConfig {
+                store: Arc::clone(store) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: AtRisk::default(),
+                    seen: Window::Turns(64),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(Messages::new(vec!["exec".to_owned()])),
+                tools: Arc::new(ExecEffectTools),
+                workspace: None,
+            };
+            let facts = Arc::new(GateFacts::new(config));
+            facts.log(SESSION_ID)
+        };
+        {
+            let log = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+                .await
+                .expect("open sync durable");
+            log.submit(&submission("t1")).await.expect("submit");
+            log.start("t1").await.expect("start");
+
+            // Round 0: tool_use settled via Harness Rendered decision (no EffectResult written)
+            let round0 = serde_json::value::to_raw_value(&json!({
+                "id": "msg_r0",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_r0_invalid",
+                    "name": "exec",
+                    "input": {}
+                }],
+                "usage": { "input_tokens": 10, "output_tokens": 10 }
+            }))
+            .expect("round0");
+            let rendered0 = serde_json::value::to_raw_value(&json!({
+                "kind": "rendered",
+                "block": {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_r0_invalid",
+                    "content": "<tool_use_error>InputValidationError</tool_use_error>",
+                    "is_error": true
+                }
+            }))
+            .expect("rendered0");
+            log.facts()
+                .append_at_tip(Box::new(move |_unseen, sink| {
+                    sink.append(Fact::ModelOut(ModelOut {
+                        turn: "t1".to_owned(),
+                        response: Value::Inline(round0),
+                        content: None,
+                        replayed: false,
+                        duration_ns: Some(100),
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
+                    }))?;
+                    sink.append(Fact::Input(Input {
+                        turn: "t1".to_owned(),
+                        kind: InputKind::Harness,
+                        value: Value::Inline(rendered0),
+                        metadata: Value::Inline(
+                            serde_json::value::RawValue::from_string("null".to_owned()).unwrap(),
+                        ),
+                        hand: None,
+                        first: None,
+                        session_id: None,
+                        item_id: None,
+                    }))
+                }))
+                .await
+                .expect("append round0");
+
+            // Round 1: gated exec tool_use interrupted mid-execution (Effect gate left open)
+            let round1 = serde_json::value::to_raw_value(&json!({
+                "id": "msg_r1",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-opus-5-5",
+                "stop_reason": "tool_use",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_r1_exec",
+                    "name": "exec",
+                    "input": { "code": "1 + 1" }
+                }],
+                "usage": { "input_tokens": 20, "output_tokens": 10 }
+            }))
+            .expect("round1");
+            log.facts()
+                .append_at_tip(Box::new(move |_unseen, sink| {
+                    let out_seq = sink.append(Fact::ModelOut(ModelOut {
+                        turn: "t1".to_owned(),
+                        response: Value::Inline(round1),
+                        content: None,
+                        replayed: false,
+                        duration_ns: Some(100),
+                        attempt: None,
+                        time_to_first_event_ns: None,
+                        time_to_first_output_ns: None,
+                    }))?;
+                    sink.append(Fact::Intent(Intent {
+                        turn: Some("t1".to_owned()),
+                        call_id: "toolu_r1_exec".to_owned(),
+                        tool: "exec".to_owned(),
+                        target: IntentTarget::ToolUse(BlockRef {
+                            model_out: out_seq,
+                            block: 0,
+                        }),
+                    }))
+                }))
+                .await
+                .expect("append round1");
+        }
+
+        // Reopen triggers reconcile() + rebuild_entries(): must recover ONLY toolu_r1_exec
+        let reopened = GateLog::new_sync_durable(make_log(&store), SESSION_ID)
+            .await
+            .expect("reopen sync durable");
+        let replay = nanocode_agent::durability::facts::FactLog::replay(reopened.facts().as_ref())
+            .await
+            .expect("replay reopened facts");
+        let mut saw_r1_result = false;
+        for (_, fact) in &replay.facts {
+            match fact {
+                Fact::Intent(intent) => {
+                    assert_ne!(
+                        intent.call_id, "toolu_r0_invalid",
+                        "must never synthesize Intent for earlier rendered round toolu_r0_invalid"
+                    );
+                }
+                Fact::EffectResult(result) => {
+                    assert_ne!(
+                        result.call_id, "toolu_r0_invalid",
+                        "must never reconcile earlier rendered round toolu_r0_invalid"
+                    );
+                    if result.call_id == "toolu_r1_exec" {
+                        saw_r1_result = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_r1_result,
+            "reopen must still reconcile the genuinely interrupted round-1 toolu_r1_exec"
+        );
+    });
+}

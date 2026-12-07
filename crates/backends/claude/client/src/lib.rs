@@ -180,7 +180,9 @@ impl ClaudeError {
                 should_retry,
                 ..
             } => should_retry.unwrap_or_else(|| {
-                (retry::retryable_status(*status) || (*status == 402 && transient_payment(body)))
+                (retry::retryable_status(*status)
+                    || (*status == 402 && transient_payment(body))
+                    || (*status == 401 && transient_auth(body)))
                     && !upstream_rejected(body)
             }),
             Self::Transport(error) => transport::is_transient(error),
@@ -253,6 +255,29 @@ fn transient_payment(body: &str) -> bool {
             .as_str()
             .is_some_and(|kind| TRANSIENT_PAYMENT_PROBLEMS.contains(&kind))
     })
+}
+
+fn transient_auth(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let wrapped_retryable = [
+        "status=429",
+        "status=502",
+        "status=503",
+        "status=504",
+        "status=529",
+    ]
+    .into_iter()
+    .any(|code| lower.contains(code));
+    let transient_message = [
+        "too many concurrent requests",
+        "service unavailable",
+        "temporarily unavailable",
+        "overloaded",
+        "rate limit",
+    ]
+    .into_iter()
+    .any(|phrase| lower.contains(phrase));
+    wrapped_retryable || transient_message
 }
 
 fn upstream_rejected(body: &str) -> bool {
@@ -6316,5 +6341,37 @@ fn is_canonical_flat_object(bytes: &[u8]) -> bool {
             return false;
         }
         i += 1;
+    }
+}
+
+#[cfg(test)]
+mod transient_auth_tests {
+    use super::*;
+
+    fn http_err(status: u16, body: &str) -> ClaudeError {
+        ClaudeError::Http {
+            status,
+            body: body.to_owned(),
+            retry_after: None,
+            should_retry: None,
+        }
+    }
+
+    #[test]
+    fn classifies_wrapped_503_concurrency_401_as_transient() {
+        let astra_503 = http_err(
+            401,
+            r#"authentication failed (status=503): {"error":"Too many concurrent requests"}"#,
+        );
+        assert!(astra_503.is_transient());
+
+        let wrapped_429 = http_err(401, "authentication failed (status=429): rate limit exceeded");
+        assert!(wrapped_429.is_transient());
+
+        let real_auth_err = http_err(
+            401,
+            r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+        );
+        assert!(!real_auth_err.is_transient());
     }
 }

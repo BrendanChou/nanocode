@@ -1247,7 +1247,7 @@ impl<L: EventLog + ?Sized> TurnInbox<L> {
     pub async fn deliver_completions(&self) {
         #[cfg(feature = "full")]
         if let Some(delegates) = self.runtime.delegates() {
-            delegates
+            let _ = delegates
                 .deliver_completions(&self.agent, self.agent.session_id())
                 .await;
         }
@@ -1916,6 +1916,14 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                 let activity = delegates.activity(root).await;
                 if activity.is_quiescent() && self.completion_turns().is_empty() {
                     break;
+                }
+                if !activity.pending_completions.is_empty()
+                    && activity.active.is_empty()
+                    && activity.resuming.is_empty()
+                    && self.completion_turns().is_empty()
+                    && delegates.deliver_completions(&self.agent, root).await
+                {
+                    continue;
                 }
                 delegates.activity_after(root, activity.revision).await;
             }

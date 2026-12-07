@@ -704,6 +704,9 @@ impl GateSession {
             Entry::Output { call, blocks } => {
                 walk.ran = true;
                 let call = *call;
+                // Any earlier round's ungated tool calls have already settled once a new model
+                // output arrives; never inject their stale Intent into a later round.
+                walk.ungated.retain(|(old_call, _), _| *old_call == call);
                 let response = extract.response(blocks).map_err(GatesError::Facts)?;
                 walk.push(
                     out,
@@ -752,6 +755,14 @@ impl GateSession {
                 content,
             } => {
                 let (call, block, status) = (*call, *block, *status);
+                // Stale recovery results from an earlier settled round (written before
+                // open_calls_with scoped to the latest Entry::Output) do not belong to the
+                // current round and would fail fold replay.
+                if status == Status::Unknown && call + 1 < walk.state.calls {
+                    walk.ungated.remove(&(call, block));
+                    walk.state.resulted.insert((call, block));
+                    return Ok(false);
+                }
                 let Some(call_id) = walk.state.id_of(call, block).map(str::to_owned) else {
                     return Err(GatesError::Facts(format!(
                         "a result names call {call} block {block} without a tool use"

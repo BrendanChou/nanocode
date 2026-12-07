@@ -163,10 +163,13 @@ impl Registry {
     }
 
     pub async fn await_restored_root(self: &Arc<Self>, parent: &Agent, root_session_id: &str) {
-        if self.await_restored(root_session_id).await.is_ok()
-            && self.needs_root_watch(root_session_id).await
-        {
-            self.watch_root(root_session_id, parent);
+        if self.await_restored(root_session_id).await.is_ok() {
+            if self.needs_root_watch(root_session_id).await {
+                self.watch_root(root_session_id, parent);
+            }
+            if !self.activity(root_session_id).await.pending_completions.is_empty() {
+                let _ = self.deliver_completions(parent, root_session_id).await;
+            }
         }
     }
 
