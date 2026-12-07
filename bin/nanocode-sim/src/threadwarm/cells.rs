@@ -1,7 +1,7 @@
 use std::{
     ops::Range,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicU64, Ordering},
     },
     time::Duration,
@@ -15,8 +15,10 @@ use nanocode::{
     session_host::{Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, TurnInbox, TurnState},
     turnlog::OneLog,
 };
-use nanocode_code_mode::code_mode::{CellJournals, LocalCells};
+use nanocode_code_mode::code_mode::{CellJournalSink, CellJournals, LocalCells};
 use nanocode_durability_core::StateStore;
+use nanocode_gatelog::{GateStore, MemoryGates};
+use nanocode_gates::cells::GateCells;
 use nanocode_turnlog::Fold;
 use serde_json::{Map, Value, json};
 
@@ -44,6 +46,7 @@ struct Wire {
     turn: AtomicU64,
     round: AtomicU64,
     calls: AtomicU64,
+    last: Mutex<String>,
 }
 
 impl Wire {
@@ -80,6 +83,9 @@ impl HttpTransport for Wired {
             let answered = request
                 .body
                 .contains(&format!("\"tool_use_id\":\"toolu_cells{at}r"));
+            if !compacting {
+                *self.0.last.lock().expect("the last request body") = request.body.to_string();
+            }
             drop(request);
             if compacting {
                 let id = format!("cells{at}c");
@@ -284,6 +290,7 @@ pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64,
         turn: AtomicU64::new(0),
         round: AtomicU64::new(0),
         calls: AtomicU64::new(0),
+        last: Mutex::default(),
     });
     let sections = written(&host, &mut rng, shape, &wire).await?;
     if sections > 1 {
@@ -368,6 +375,89 @@ pub(super) async fn reopen_idle(seed: u64, shape: Shape) -> Result<(Reopen, u64,
     Ok((reopen, row_bytes_max(&host).await?, idle))
 }
 
+pub(super) async fn gate_reopen(seed: u64, shape: Shape) -> Result<(), String> {
+    let host = Host::new();
+    let mut rng = Rng::derive(seed, "warm-gate-cells");
+    let wire = Arc::new(Wire {
+        sizes: Sizes {
+            stored: rng.range(STORED_BYTES.start, STORED_BYTES.end),
+            source: rng.range(SOURCE_BYTES.start, SOURCE_BYTES.end),
+            text: rng.range(TEXT_BYTES.start, TEXT_BYTES.end),
+        },
+        compact_turns: shape.turns + 2,
+        turn: AtomicU64::new(0),
+        round: AtomicU64::new(0),
+        calls: AtomicU64::new(0),
+        last: Mutex::default(),
+    });
+    let gates = Arc::new(MemoryGates::new());
+    let cells = || {
+        CellJournals::with_sink(GateCells::new_sync(
+            Arc::clone(&gates) as Arc<dyn GateStore + Send + Sync>
+        ) as Arc<dyn CellJournalSink>)
+    };
+    let log = opened(&host, shape).await?;
+    let crashed = runtime(&wire, session_store(&log)?, cells()).await?;
+    let agent = memory::claude_spawn(&crashed, true).await?;
+    for at in 0..shape.turns {
+        cell_turn(&log, &agent, &wire, &mut rng, at).await?;
+    }
+    memory::close(Some(agent)).await;
+    let mut flushed = log.store();
+    flushed
+        .flush()
+        .await
+        .map_err(|error| format!("the log does not flush: {error}"))?;
+    drop(crashed);
+    drop(log);
+    let log = opened(&host, shape).await?;
+    let store = session_store(&log)?;
+    let runtime = runtime(&wire, store.clone(), cells()).await?;
+    let record = SessionRecord::root(
+        memory::SESSION,
+        ModelSelection::new(HarnessFamily::Claude, memory::CLAUDE_MODEL),
+        None,
+    );
+    let (inbox, mut pump) = TurnInbox::open(
+        (*runtime).clone(),
+        &store,
+        record,
+        Arc::clone(&log),
+        Arc::new(Quiet),
+        Duration::ZERO,
+    )
+    .await
+    .map_err(|error| format!("the inbox does not open after a crash: {error}"))?;
+    let at = shape.turns;
+    let request = queued(&log, &mut rng, at).await?;
+    wire.begin(at);
+    let driven = crate::inboxstress::pumped(&mut pump, inbox.drive(Some(&request)))
+        .await
+        .map_err(|error| format!("the first turn after a crash: {error}"))?;
+    let rounds = wire.round.load(Ordering::Acquire);
+    let calls = wire.calls.load(Ordering::Acquire);
+    let last = wire.last.lock().expect("the last request body").clone();
+    drop(inbox);
+    drop(pump);
+    drop(runtime.shutdown().await);
+    if !matches!(driven, Driven::Finished(_)) || rounds != 2 || calls != CELL_CALLS {
+        return Err(format!(
+            "the first turn after a crash over gate cells ran as {driven:?} with {rounds} model calls and {calls} lookups"
+        ));
+    }
+    for turn in 0..=at {
+        let results = last
+            .matches(&format!("\"tool_use_id\":\"toolu_cells{turn}r0\""))
+            .count();
+        if results != 1 {
+            return Err(format!(
+                "after a crash over gate cells the model saw turn {turn}'s cell result {results} times"
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) struct Turned {
     pub(super) cost: Cost,
     pub(super) receipts: u64,
@@ -387,6 +477,7 @@ pub(super) async fn live(seed: u64, shape: Shape) -> Result<(Vec<Turned>, u64), 
         turn: AtomicU64::new(0),
         round: AtomicU64::new(0),
         calls: AtomicU64::new(0),
+        last: Mutex::default(),
     });
     let log = opened(&host, shape).await?;
     let store = session_store(&log)?;

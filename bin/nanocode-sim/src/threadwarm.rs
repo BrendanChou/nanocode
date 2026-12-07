@@ -1047,6 +1047,11 @@ fn cells_bounded(rng: &mut Rng, world: &World, shape: Shape) {
             flag(&world.wrong, format!("warm: {error}"));
         }
     }
+    if world.wrong.read(Option::is_none) {
+        if let Err(error) = executed(seed, world.clock(), cells::gate_reopen(seed, shape)) {
+            flag(&world.wrong, format!("warm: {error}"));
+        }
+    }
 }
 
 fn agent_bounded(rng: &mut Rng, world: &World, shape: Shape) {

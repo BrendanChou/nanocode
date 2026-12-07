@@ -52,6 +52,7 @@ pub struct Cells {
     /// The pending slots whose row this writer neither read nor wrote, which
     /// may already hold the value when a reopened session places it again.
     unverified: BTreeSet<(String, u32)>,
+    forgotten: BTreeMap<u64, Refs>,
     split: bool,
 }
 
@@ -321,7 +322,7 @@ impl Cells {
                 held.entry(name.clone()).or_default().insert(*slot);
             }
         }
-        for refs in self.refs.values() {
+        for refs in self.refs.values().chain(self.forgotten.values()) {
             for (name, slot) in refs.named() {
                 held.entry(name.to_owned()).or_default().insert(slot);
             }
@@ -505,9 +506,18 @@ impl Cells {
         Ok(())
     }
 
-    fn forget(&mut self, cell_id: u64) -> bool {
-        self.refs.remove(&cell_id);
-        self.cells.remove(&cell_id).is_some()
+    fn forget(&mut self, cell_id: u64) -> Write {
+        let refs = self.refs.remove(&cell_id);
+        let Some(updates) = self.cells.remove(&cell_id) else {
+            return Write::None;
+        };
+        if !updates.iter().any(|update| update.finished) {
+            return Write::Journals;
+        }
+        if let Some(refs) = refs {
+            self.forgotten.insert(cell_id, refs);
+        }
+        Write::None
     }
 }
 #[cfg(not(nanocode_gates_only))]
@@ -522,6 +532,7 @@ enum Write {
 enum Held {
     #[default]
     Unread,
+    Lost(BTreeSet<u64>),
     Read(Cells),
 }
 
@@ -658,15 +669,22 @@ async fn apply_change<R>(
     change: impl FnOnce(&mut Cells) -> Result<(R, Write), String>,
 ) -> Result<R, String> {
     let stored_id = stored_session(id.id());
-    if let Held::Unread = held {
-        *held = Held::Read(read(&*store, &id, &stored_id).await?);
+    if !matches!(held, Held::Read(_)) {
+        let mut cells = read(&*store, &id, &stored_id).await?;
+        if let Held::Lost(forgotten) = held {
+            for cell_id in std::mem::take(forgotten) {
+                cells.forget(cell_id);
+            }
+        }
+        *held = Held::Read(cells);
     }
     let Held::Read(cells) = held else {
         return Err("Code Mode cell journals were not read".to_owned());
     };
     let (answer, write) = change(cells)?;
     if let Err(error) = persist(&*store, &id, &stored_id, cells, write).await {
-        *held = Held::Unread;
+        let forgotten = std::mem::take(&mut cells.forgotten).into_keys().collect();
+        *held = Held::Lost(forgotten);
         return Err(error);
     }
     Ok(answer)
@@ -746,6 +764,7 @@ async fn persist<S: GateStore + ?Sized>(
             .put_cells(id, &body)
             .await
             .map_err(|error| error.to_string())?;
+        cells.forgotten.clear();
     }
     cells.split = true;
     cells.hold();
@@ -762,14 +781,7 @@ impl CellJournalSink for GateCells {
     }
 
     fn forget(&self, session_id: &str, cell_id: u64) -> HostFuture<'static, ()> {
-        let forgotten = self.with(session_id, move |cells| {
-            let write = if cells.forget(cell_id) {
-                Write::Journals
-            } else {
-                Write::None
-            };
-            Ok(((), write))
-        });
+        let forgotten = self.with(session_id, move |cells| Ok(((), cells.forget(cell_id))));
         Box::pin(async move {
             if let Err(error) = forgotten.await {
                 nanocode_trace::warn!(cell_id, %error, "a Code Mode cell journal could not be forgotten");
