@@ -47,6 +47,7 @@ pub(super) fn spawn(
             recipe.effort = state.effort();
             recipe.thinking_mode = state.thinking_mode.get();
             recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst);
+            let mut recipe = recipe.subagent_defaults();
             if let Some(thinking) = options.selected_thinking() {
                 recipe = recipe.thinking(thinking)?;
             }
@@ -79,6 +80,7 @@ pub(super) fn spawn(
         }
 
         recipe.fast_mode = state.fast_mode.load(Ordering::SeqCst) && selected.supports_fast_mode();
+        let mut recipe = recipe.subagent_defaults();
         state.initialize_child_workspace(&mut recipe)?;
         state.share_system_context(&mut recipe);
         let mut recipe =
@@ -192,6 +194,13 @@ pub(super) fn restore(
     Box::pin(async move {
         let state = available?;
         let mut recipe = recipe.resume(checkpoint)?;
+        if recipe
+            .lineage
+            .as_ref()
+            .is_none_or(|lineage| lineage.origin == Origin::Subagent)
+        {
+            recipe = recipe.subagent_defaults();
+        }
         if let Some(kept) = recipe
             .restored
             .as_mut()

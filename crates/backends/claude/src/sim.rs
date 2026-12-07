@@ -85,6 +85,8 @@ pub enum Mutation {
     HeadlessKeepaliveContinues,
     SnapshotDropsFold,
     CompactionUnrendered,
+    SubagentInheritsFastMode,
+    SubagentInheritsOneHourCache,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

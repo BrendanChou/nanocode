@@ -357,6 +357,11 @@ impl RuntimeBackend for ClaudeHarness {
                         .clone()
                         .deferred_durability(&state, record, text.clone())
                         .await?;
+                    let deferred = if spec.parent.is_some() {
+                        deferred.subagent_defaults()
+                    } else {
+                        deferred
+                    };
                     match nanocode_agent_core::Agent::persist_created(deferred.build()).await {
                         Ok((agent, events)) => {
                             host.initial_notice_committed(&agent, text);
@@ -373,6 +378,9 @@ impl RuntimeBackend for ClaudeHarness {
                     nanocode_trace::info_span!(target: "nanocode", "claude.open.durability"),
                 )
                 .await?;
+            }
+            if spec.parent.is_some() {
+                builder = builder.subagent_defaults();
             }
             nanocode_trace::info_span!(target: "nanocode", "claude.open.build")
                 .in_scope(|| builder.build())

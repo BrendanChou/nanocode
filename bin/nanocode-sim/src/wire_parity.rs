@@ -79,6 +79,8 @@ pub enum WireParityMutation {
     ShortNestedBashTimeout,
     BlockSleepWithoutBgJobs,
     DropImagesOnFrameCut,
+    SubagentInheritsFastMode,
+    SubagentInheritsOneHourCache,
 }
 
 impl WireParityMutation {
@@ -126,6 +128,8 @@ impl WireParityMutation {
         Self::ShortNestedBashTimeout,
         Self::BlockSleepWithoutBgJobs,
         Self::DropImagesOnFrameCut,
+        Self::SubagentInheritsFastMode,
+        Self::SubagentInheritsOneHourCache,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -174,6 +178,8 @@ impl WireParityMutation {
             "short_nested_bash_timeout" => Some(Self::ShortNestedBashTimeout),
             "block_sleep_without_bg_jobs" => Some(Self::BlockSleepWithoutBgJobs),
             "drop_images_on_frame_cut" => Some(Self::DropImagesOnFrameCut),
+            "subagent_inherits_fast_mode" => Some(Self::SubagentInheritsFastMode),
+            "subagent_inherits_one_hour_cache" => Some(Self::SubagentInheritsOneHourCache),
             _ => None,
         }
     }
@@ -224,6 +230,8 @@ impl WireParityMutation {
             Self::ShortNestedBashTimeout => "short_nested_bash_timeout",
             Self::BlockSleepWithoutBgJobs => "block_sleep_without_bg_jobs",
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
+            Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
+            Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
         }
     }
 

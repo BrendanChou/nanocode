@@ -1459,6 +1459,17 @@ impl ClaudeBuilder {
         self
     }
 
+    pub(crate) fn subagent_defaults(mut self) -> Self {
+        if !crate::sim::mutated(crate::sim::Mutation::SubagentInheritsFastMode) {
+            self.fast_mode = false;
+        }
+        if !crate::sim::mutated(crate::sim::Mutation::SubagentInheritsOneHourCache) {
+            self.cache_one_hour = false;
+            self.cache_one_hour_explicit = true;
+        }
+        self
+    }
+
     pub const fn tool_input_deltas(mut self, enabled: bool) -> Self {
         self.tool_input_deltas = enabled;
         self

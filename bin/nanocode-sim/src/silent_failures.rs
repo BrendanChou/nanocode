@@ -4,7 +4,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use nanocode::{
-    Nanocode, PromptRequest, Thinking,
+    Agent, Claude, ClaudeClient, ForkRequest, Nanocode, PromptRequest, Thinking,
     antigravity::{AntigravityHarness, Auth, Endpoint, GoogleBuilder, Profile, Route},
     backend::{Prompt, SpawnOptions},
     claude::{
@@ -15,10 +15,16 @@ use nanocode::{
             BashExecutor, BashRequest, BashResult, ClaudeBash, SessionEnvironment,
             bash::MAX_BACKGROUND_TIMEOUT_MS,
         },
+        transport::{
+            HttpError as ClaudeHttpError, HttpFuture as ClaudeHttpFuture,
+            HttpRequest as ClaudeHttpRequest, HttpResponse as ClaudeHttpResponse,
+            HttpTransport as ClaudeHttpTransport,
+        },
     },
     oai::{CustomModel, ImageDetail, PromptInput, UserInput},
 };
 use nanocode_agent::{GateHolds, GateWakes};
+use nanocode_agent_core::{ClaudeModel, ModelSelection};
 use nanocode_backend_antigravity::{AntigravityExtract, InlineData, Part};
 use nanocode_backend_codex::client::{Model as CodexModel, transport::translate_for_sim};
 use nanocode_durability::StoreError;
@@ -855,6 +861,163 @@ async fn check_leading_sleep_gating(mutation: WireParityMutation) -> Result<(), 
     Ok(())
 }
 
+struct RecordingClaudeTransport {
+    bodies: Arc<Atom<Vec<String>>>,
+}
+
+impl ClaudeHttpTransport for RecordingClaudeTransport {
+    fn post(
+        &self,
+        request: ClaudeHttpRequest,
+    ) -> ClaudeHttpFuture<'_, Result<ClaudeHttpResponse, ClaudeHttpError>> {
+        Box::pin(async move {
+            let text = String::from_utf8_lossy(request.body.as_bytes()).into_owned();
+            let parsed: Value = serde_json::from_str(&text).unwrap_or_default();
+            let model = parsed["model"]
+                .as_str()
+                .unwrap_or("claude-opus-5-5")
+                .to_owned();
+            let index = self.bodies.update(|bodies| {
+                let index = bodies.len();
+                bodies.push(text.clone());
+                index
+            });
+            let sse = crate::server::events(
+                &model,
+                &format!("subagent_policy_{index}"),
+                &json!({"type": "text", "text": ""}),
+                Some(json!({"type": "text_delta", "text": "ok"})),
+                "end_turn",
+            );
+            Ok(ClaudeHttpResponse::new(
+                StatusCode::OK,
+                event_stream(),
+                Box::pin(nanocode_sync::stream::once(async { Ok(sse.into_bytes()) })),
+            ))
+        })
+    }
+}
+
+async fn check_claude_subagent_policy(mutation: WireParityMutation) -> Result<(), String> {
+    let sim_mutation = match mutation {
+        WireParityMutation::SubagentInheritsFastMode => {
+            claude_sim::Mutation::SubagentInheritsFastMode
+        }
+        WireParityMutation::SubagentInheritsOneHourCache => {
+            claude_sim::Mutation::SubagentInheritsOneHourCache
+        }
+        _ => claude_sim::Mutation::None,
+    };
+    claude_sim::mutate(sim_mutation);
+    let result = check_claude_subagent_policy_inner().await;
+    claude_sim::mutate(claude_sim::Mutation::None);
+    result
+}
+
+async fn check_claude_subagent_policy_inner() -> Result<(), String> {
+    let bodies = Arc::new(Atom::new(Vec::new()));
+    let client = ClaudeClient::messages_api(
+        "http://claude-subagent-policy.sim/v1",
+        "sk-sim",
+        std::time::Duration::from_secs(30),
+        std::time::Duration::from_secs(30),
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(RecordingClaudeTransport {
+        bodies: Arc::clone(&bodies),
+    });
+    let (parent, _events): (Agent, _) = Claude::builder(client, "claude-opus-5-5")
+        .fast_mode(true)
+        .cache_one_hour()
+        .build()
+        .map_err(|error| format!("parent build: {error}"))?;
+    parent
+        .prompt(PromptRequest::new("parent turn"))
+        .await
+        .map_err(|error| format!("parent prompt: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("parent result: {error}"))?;
+
+    let (default_child, _default_events) = parent
+        .spawn_with(SpawnOptions::new())
+        .await
+        .map_err(|error| format!("default subagent spawn: {error}"))?;
+    default_child
+        .prompt(PromptRequest::new("default child turn"))
+        .await
+        .map_err(|error| format!("default child prompt: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("default child result: {error}"))?;
+
+    let (explicit_child, _explicit_events) = parent
+        .spawn_with(SpawnOptions::new().harness_model(ModelSelection::Claude(ClaudeModel::Opus55)))
+        .await
+        .map_err(|error| format!("explicit subagent spawn: {error}"))?;
+    explicit_child
+        .prompt(PromptRequest::new("explicit child turn"))
+        .await
+        .map_err(|error| format!("explicit child prompt: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("explicit child result: {error}"))?;
+
+    let (forked, _fork_events) = parent
+        .fork(ForkRequest::latest())
+        .await
+        .map_err(|error| format!("fork: {error}"))?;
+    forked
+        .prompt(PromptRequest::new("fork turn"))
+        .await
+        .map_err(|error| format!("fork prompt: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("fork result: {error}"))?;
+
+    let recorded = bodies.read(Clone::clone);
+    if recorded.len() != 4 {
+        return Err(format!(
+            "expected 4 Claude requests, got {}",
+            recorded.len()
+        ));
+    }
+    let has_fast = |body: &str| {
+        serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|v| v.get("speed").and_then(Value::as_str).map(str::to_owned))
+            .as_deref()
+            == Some("fast")
+    };
+    let has_1h_ttl = |body: &str| body.contains(r#""ttl":"1h""#);
+    if !has_fast(&recorded[0]) || !has_1h_ttl(&recorded[0]) {
+        return Err(format!(
+            "parent request must send fast speed and 1h cache TTL: fast={} ttl1h={}",
+            has_fast(&recorded[0]),
+            has_1h_ttl(&recorded[0])
+        ));
+    }
+    for (label, body) in [
+        ("default subagent", &recorded[1]),
+        ("explicit subagent", &recorded[2]),
+    ] {
+        if has_fast(body) {
+            return Err(format!("{label} must not inherit parent fast_mode"));
+        }
+        if has_1h_ttl(body) {
+            return Err(format!("{label} must not inherit parent 1h cache TTL"));
+        }
+    }
+    if !has_fast(&recorded[3]) || !has_1h_ttl(&recorded[3]) {
+        return Err(format!(
+            "fork must preserve parent fast_mode and 1h cache TTL: fast={} ttl1h={}",
+            has_fast(&recorded[3]),
+            has_1h_ttl(&recorded[3])
+        ));
+    }
+    Ok(())
+}
+
 pub fn verify(
     seed: u64,
     mutation: WireParityMutation,
@@ -897,6 +1060,9 @@ pub fn verify(
     })?;
     run_async(seed, "silent_failures gates", |_| {
         check_corrupt_gate_records()
+    })?;
+    run_async(seed, "silent_failures claude_subagent_policy", |_| {
+        check_claude_subagent_policy(mutation)
     })?;
     stats.prefix_checks += 16;
     *digest = fnv(*digest, b"silent_failures_v2");
