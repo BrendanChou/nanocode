@@ -133,6 +133,12 @@ impl ModelRetries {
 
     pub fn observe<'a>(&mut self, data: &'a AgentEventData) -> Option<Retry<'a>> {
         let (index, model, recovered) = match data {
+            AgentEventData::Model(ModelEvent::CallStarted(call)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::ModelRetriesKeepsStale) {
+                    self.retried.remove(&call.call_index);
+                }
+                return None;
+            }
             AgentEventData::Transport(event)
                 if event.kind() == AgentEventKind::ModelAttemptRetrying =>
             {

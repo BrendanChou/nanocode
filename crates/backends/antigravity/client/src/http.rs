@@ -359,6 +359,15 @@ impl ClientError {
             | Self::PlanAuth(_) => Failure::Other,
         }
     }
+
+    fn clear_hint(&mut self) {
+        if crate::sim::mutated(crate::sim::Mutation::RetryHintKept) {
+            return;
+        }
+        if let Self::Status { hint, .. } = self {
+            *hint = None;
+        }
+    }
 }
 
 impl std::fmt::Display for ClientError {
@@ -1303,10 +1312,11 @@ impl Client {
                 .await
             {
                 Ok(reply) => return Ok((reply, attempt)),
-                Err(Attempt::Fatal(error)) if error.failure() == Failure::ServiceDisabled => {
+                Err(Attempt::Fatal(mut error)) if error.failure() == Failure::ServiceDisabled => {
                     let Some(wait) = disabled.next() else {
                         return Err(error);
                     };
+                    error.clear_hint();
                     let remaining = u64::try_from(disabled.len()).unwrap_or(0);
                     let next_attempt = attempt.saturating_add(1);
                     on_event(StreamEvent::Retrying {
@@ -1324,10 +1334,11 @@ impl Client {
                 }
                 Err(Attempt::Fatal(error)) => return Err(error),
                 Err(Attempt::Retry(error, "stream_timeout")) if stalled => return Err(error),
-                Err(Attempt::Retry(error, error_class)) => {
+                Err(Attempt::Retry(mut error, error_class)) => {
                     if retries >= self.retry.max_retries {
                         return Err(error);
                     }
+                    error.clear_hint();
                     stalled |= error_class == "stream_timeout";
                     let remaining = u64::from(self.retry.max_retries - retries);
                     let next_attempt = attempt.saturating_add(1);
@@ -1502,10 +1513,11 @@ impl Attempt {
     }
 }
 
-const fn status_class(status: u16) -> &'static str {
+fn status_class(status: u16) -> &'static str {
     match status {
         408 => "http_timeout",
         429 => "http_rate_limit",
+        503 if !crate::sim::mutated(crate::sim::Mutation::OverloadAsServer) => "http_overloaded",
         500 | 502 | 503 | 504 => "http_server",
         _ => "http",
     }
