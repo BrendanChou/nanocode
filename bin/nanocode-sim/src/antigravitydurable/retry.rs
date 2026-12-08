@@ -56,8 +56,19 @@ const RATE_LIMIT: Fault = Fault {
 };
 const UNAVAILABLE: Fault = Fault {
     status: StatusCode::SERVICE_UNAVAILABLE,
-    body: r#"{"error":{"message":"unavailable"}}"#,
+    body: r#"{"error":{"message":"unavailable","status":"UNAVAILABLE"}}"#,
     error: "Gemini API returned 503: unavailable",
+};
+const OVERLOADED: Fault = Fault {
+    status: StatusCode::SERVICE_UNAVAILABLE,
+    body: concat!(
+        r#"{"error":{"message":"capacity exhausted","status":"UNAVAILABLE","details":["#,
+        r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"busy"},"#,
+        r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","#,
+        r#""reason":"MODEL_CAPACITY_EXHAUSTED"}"#,
+        r#"]}}"#,
+    ),
+    error: "Gemini API returned 503: capacity exhausted",
 };
 const SERVICE_DISABLED: Fault = Fault {
     status: StatusCode::FORBIDDEN,
@@ -73,7 +84,7 @@ const RATE_LIMIT_HINT: &str = "after nanocode's retries";
 const SERVICE_DISABLED_HINT: &str = "generativelanguage.googleapis.com";
 const RATE_LIMIT_DELAYS_NS: [u64; 4] = [1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000];
 const SERVICE_DISABLED_DELAYS_NS: [u64; 2] = [5_000_000_000, 15_000_000_000];
-const RECOVER_EXPECT: [RetryExpect; 2] = [
+const RECOVER_EXPECT: [RetryExpect; 3] = [
     RetryExpect {
         class: "http_rate_limit",
         cause: "rate_limit",
@@ -81,10 +92,16 @@ const RECOVER_EXPECT: [RetryExpect; 2] = [
         delay_ns: RATE_LIMIT_DELAYS_NS[0],
     },
     RetryExpect {
-        class: "http_overloaded",
-        cause: "overloaded",
+        class: "http_server",
+        cause: "server",
         error: UNAVAILABLE.error,
         delay_ns: RATE_LIMIT_DELAYS_NS[1],
+    },
+    RetryExpect {
+        class: "http_overloaded",
+        cause: "overloaded",
+        error: OVERLOADED.error,
+        delay_ns: RATE_LIMIT_DELAYS_NS[2],
     },
 ];
 
@@ -392,9 +409,10 @@ fn check_recover(
         CallStep::Started(0),
         CallStep::Retrying,
         CallStep::Retrying,
+        CallStep::Retrying,
         CallStep::Completed {
             index: 0,
-            attempt: 3,
+            attempt: 4,
         },
     ];
     if trace.steps != expected_steps {
@@ -406,7 +424,7 @@ fn check_recover(
     }
     let settled = SettledRetry {
         cause: "overloaded",
-        retries: 2,
+        retries: 3,
         recovered: true,
     };
     if trace.settled != [settled] || retries.exhausted().is_some() {
@@ -418,12 +436,12 @@ fn check_recover(
     }
     check_recover_timing(
         trace.timing.as_ref(),
-        RATE_LIMIT_DELAYS_NS[0] + RATE_LIMIT_DELAYS_NS[1],
+        RATE_LIMIT_DELAYS_NS[0] + RATE_LIMIT_DELAYS_NS[1] + RATE_LIMIT_DELAYS_NS[2],
     )
 }
 
 async fn recover(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
-    let faults: &'static [Fault] = &[RATE_LIMIT, UNAVAILABLE];
+    let faults: &'static [Fault] = &[RATE_LIMIT, UNAVAILABLE, OVERLOADED];
     let sender = RetrySender::new(faults, &clock);
     let (agent, mut events) = open_agent(media, &sender).await?;
     let mut retries = ModelRetries::default();
@@ -441,7 +459,7 @@ async fn recover(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
         .map_err(|error| format!("shutdown: {error}"))?;
     let sends = sender.sends.read(Clone::clone);
     check_recover(&sends, outcome, &trace, &retries)?;
-    Ok(3)
+    Ok(4)
 }
 
 fn check_exhausted(
