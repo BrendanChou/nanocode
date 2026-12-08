@@ -14,6 +14,6 @@ pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
 }
 
-pub fn mutated(mutation: Mutation) -> bool {
+pub(crate) fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }

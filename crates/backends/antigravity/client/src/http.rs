@@ -361,10 +361,9 @@ impl ClientError {
     }
 
     fn clear_hint(&mut self) {
-        if crate::sim::mutated(crate::sim::Mutation::RetryHintKept) {
-            return;
-        }
-        if let Self::Status { hint, .. } = self {
+        if let Self::Status { hint, .. } = self
+            && !crate::sim::mutated(crate::sim::Mutation::RetryHintKept)
+        {
             *hint = None;
         }
     }
