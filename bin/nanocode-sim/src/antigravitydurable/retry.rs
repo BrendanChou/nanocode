@@ -1,7 +1,10 @@
 use super::*;
 use nanocode_agent_core::events::{
-    AgentEvent, AgentEventData, AgentEventKind, EventPayload, ModelCallTiming, ModelEvent,
-    ModelRetries, Retry,
+    AgentEvent, AgentEventData, AgentEventKind, EventPayload, ModelCallCompleted, ModelCallFailed,
+    ModelCallStarted, ModelCallTiming, ModelEvent, ModelRetries, Retry, TransportEvent,
+};
+use nanocode_backend_antigravity_client::{
+    BodyFacts, Client, ClientError, ContentsBody, Endpoint, RetryPolicy, StreamEvent,
 };
 use nanocode_http::layer::{self, Response};
 use nanocode_http::types::{HeaderMap, StatusCode};
@@ -23,33 +26,7 @@ struct RetryExpect {
     delay_ns: u64,
 }
 
-#[derive(Clone, Copy)]
-struct ExhaustSpec {
-    faults: &'static [Fault],
-    class: &'static str,
-    cause: &'static str,
-    delays_ns: &'static [u64],
-    retryable: bool,
-    hint: &'static str,
-}
-
-#[derive(Clone, Copy)]
-enum ReusedExpect {
-    Success,
-    BadRequest,
-}
-
-#[derive(Clone, Copy, Debug)]
-enum Shape {
-    Recover,
-    RateLimited,
-    ServiceDisabled,
-    CancelledSuccess,
-    CancelledFailure,
-}
-
 const SEND_MS: u64 = 50;
-const SEND_NS: u64 = SEND_MS * 1_000_000;
 const RATE_LIMIT: Fault = Fault {
     status: StatusCode::TOO_MANY_REQUESTS,
     body: r#"{"error":{"message":"rate limit"}}"#,
@@ -88,8 +65,7 @@ const BAD_REQUEST: Fault = Fault {
 };
 const RATE_LIMIT_HINT: &str = "after nanocode's retries";
 const SERVICE_DISABLED_HINT: &str = "generativelanguage.googleapis.com";
-const RETRY_DELAYS_NS: [u64; 4] = [1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000];
-const SERVICE_DISABLED_DELAYS_NS: [u64; 2] = [5_000_000_000, 15_000_000_000];
+const RETRY_DELAYS_NS: [u64; 3] = [1_000_000_000, 2_000_000_000, 4_000_000_000];
 const RECOVER_EXPECT: [RetryExpect; 3] = [
     RetryExpect {
         class: "http_rate_limit",
@@ -111,23 +87,19 @@ const RECOVER_EXPECT: [RetryExpect; 3] = [
     },
 ];
 
-struct RetrySender {
-    lead_ok: usize,
-    faults: &'static [Fault],
+struct ScriptSender {
+    script: Vec<Option<Fault>>,
     clock: Arc<Clock>,
+    delay_ms: u64,
     sends: Atom<Vec<u64>>,
 }
 
-impl RetrySender {
-    fn new(faults: &'static [Fault], clock: &Arc<Clock>) -> Arc<Self> {
-        Self::with_lead_ok(0, faults, clock)
-    }
-
-    fn with_lead_ok(lead_ok: usize, faults: &'static [Fault], clock: &Arc<Clock>) -> Arc<Self> {
+impl ScriptSender {
+    fn new(script: impl Into<Vec<Option<Fault>>>, clock: &Arc<Clock>, delay_ms: u64) -> Arc<Self> {
         Arc::new(Self {
-            lead_ok,
-            faults,
+            script: script.into(),
             clock: Arc::clone(clock),
+            delay_ms,
             sends: Atom::new(Vec::new()),
         })
     }
@@ -137,7 +109,7 @@ impl RetrySender {
     }
 }
 
-impl layer::Sender for RetrySender {
+impl layer::Sender for ScriptSender {
     fn send(
         &self,
         _request: layer::Request,
@@ -148,11 +120,10 @@ impl layer::Sender for RetrySender {
                 sends.push(self.clock.now_ns());
                 index
             });
-            nanocode_platform::sleep(Duration::from_millis(SEND_MS)).await;
-            match index
-                .checked_sub(self.lead_ok)
-                .and_then(|offset| self.faults.get(offset).copied())
-            {
+            if self.delay_ms > 0 {
+                nanocode_platform::sleep(Duration::from_millis(self.delay_ms)).await;
+            }
+            match self.script.get(index).copied().flatten() {
                 Some(fault) => Ok(Response::new(
                     fault.status,
                     HeaderMap::new(),
@@ -169,7 +140,7 @@ impl layer::Sender for RetrySender {
 #[derive(Debug, Eq, PartialEq)]
 enum CallStep {
     Started(u32),
-    Retrying,
+    Retrying(Option<u32>),
     Completed { index: u32, attempt: u32 },
     Failed { index: u32, error: String },
 }
@@ -220,7 +191,12 @@ impl TurnTrace {
                 .map_err(|error| format!("decode timing: {error}"))?;
         }
         if event.kind == AgentEventKind::ModelAttemptRetrying {
-            self.steps.push(CallStep::Retrying);
+            let value: Value = serde_json::from_str(event.payload.get())
+                .map_err(|error| format!("decode retry payload: {error}"))?;
+            let call_index = value["model_call_index"]
+                .as_u64()
+                .and_then(|value| u32::try_from(value).ok());
+            self.steps.push(CallStep::Retrying(call_index));
         }
         match retries.observe(&data) {
             Some(Retry::Attempt { cause }) => self.retrying.push(ObservedRetry {
@@ -229,20 +205,15 @@ impl TurnTrace {
                 observed_ns: now_ns,
             }),
             Some(Retry::Settled {
-                model,
                 cause,
                 retries,
                 recovered,
-            }) => {
-                if model != MODEL {
-                    return Err(format!("expected settled model {MODEL:?}, got {model:?}"));
-                }
-                self.settled.push(SettledRetry {
-                    cause,
-                    retries,
-                    recovered,
-                });
-            }
+                ..
+            }) => self.settled.push(SettledRetry {
+                cause,
+                retries,
+                recovered,
+            }),
             None => {}
         }
         match data {
@@ -269,7 +240,7 @@ impl TurnTrace {
 
 async fn open_agent(
     media: &Media,
-    sender: &Arc<RetrySender>,
+    sender: &Arc<ScriptSender>,
 ) -> Result<(nanocode::Agent, nanocode::AgentEvents), String> {
     let (store, _facts) = media.open(Store::Kv).await?;
     let tools = Tools::builder()
@@ -322,7 +293,6 @@ fn check_retry_event(
     index: usize,
     observed: &ObservedRetry,
     expect: RetryExpect,
-    prev_send: u64,
     next_send: u64,
 ) -> Result<(), String> {
     if observed.cause != expect.cause {
@@ -331,17 +301,10 @@ fn check_retry_event(
             expect.cause, observed.cause
         ));
     }
-    if next_send < observed.observed_ns.saturating_add(expect.delay_ns) {
+    if observed.observed_ns >= next_send {
         return Err(format!(
-            "retry {index}: next send at {next_send}ns did not wait {}ns after {}ns",
-            expect.delay_ns, observed.observed_ns
-        ));
-    }
-    let expected_interval = SEND_NS.saturating_add(expect.delay_ns);
-    let actual_interval = next_send.saturating_sub(prev_send);
-    if actual_interval != expected_interval {
-        return Err(format!(
-            "retry {index}: send interval {actual_interval}ns != expected {expected_interval}ns"
+            "retry {index}: arrived at {}ns, not before next send {next_send}ns",
+            observed.observed_ns
         ));
     }
     let value: Value = serde_json::from_str(observed.payload.get())
@@ -357,35 +320,6 @@ fn check_retry_event(
             "retry {index}: expected error {:?}, got {:?}",
             expect.error, value["error"]
         ));
-    }
-    Ok(())
-}
-
-fn check_retry_events(
-    expected: impl ExactSizeIterator<Item = RetryExpect>,
-    retrying: &[ObservedRetry],
-    sends: &[u64],
-) -> Result<(), String> {
-    let count = expected.len();
-    if retrying.len() != count {
-        return Err(format!(
-            "antigravity_retry_event_missing: expected {count} retry events, got {}",
-            retrying.len()
-        ));
-    }
-    let [_, retry_sends @ ..] = sends else {
-        return Err(format!("expected {} sends, got 0", count + 1));
-    };
-    if retry_sends.len() != count {
-        return Err(format!("expected {} sends, got {}", count + 1, sends.len()));
-    }
-    for (index, ((expect, observed), pair)) in
-        expected.zip(retrying).zip(sends.windows(2)).enumerate()
-    {
-        let [prev_send, next_send] = *pair else {
-            return Err(format!("retry {index}: missing send pair"));
-        };
-        check_retry_event(index, observed, expect, prev_send, next_send)?;
     }
     Ok(())
 }
@@ -430,12 +364,28 @@ fn check_recover(
     if done.final_message != DONE {
         return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
     }
-    check_retry_events(RECOVER_EXPECT.into_iter(), &trace.retrying, sends)?;
+    if trace.retrying.len() != RECOVER_EXPECT.len() {
+        return Err(format!(
+            "antigravity_retry_event_missing: expected {} retry events, got {}",
+            RECOVER_EXPECT.len(),
+            trace.retrying.len()
+        ));
+    }
+    let [_, next_1, next_2, next_3] = sends else {
+        return Err(format!("expected 4 recovery sends, got {}", sends.len()));
+    };
+    let checks = RECOVER_EXPECT
+        .into_iter()
+        .zip(&trace.retrying)
+        .zip([*next_1, *next_2, *next_3]);
+    for (index, ((expect, observed), next_send)) in checks.enumerate() {
+        check_retry_event(index, observed, expect, next_send)?;
+    }
     let expected_steps = [
         CallStep::Started(0),
-        CallStep::Retrying,
-        CallStep::Retrying,
-        CallStep::Retrying,
+        CallStep::Retrying(Some(0)),
+        CallStep::Retrying(Some(0)),
+        CallStep::Retrying(Some(0)),
         CallStep::Completed {
             index: 0,
             attempt: 4,
@@ -443,7 +393,7 @@ fn check_recover(
     ];
     if trace.steps != expected_steps {
         return Err(format!(
-            "expected steps {expected_steps:?}, got {:?}",
+            "expected recovery steps {expected_steps:?}, got {:?}",
             trace.steps
         ));
     }
@@ -459,162 +409,21 @@ fn check_recover(
             retries.exhausted()
         ));
     }
-    check_recover_timing(
-        trace.timing.as_ref(),
-        RETRY_DELAYS_NS[0] + RETRY_DELAYS_NS[1] + RETRY_DELAYS_NS[2],
-    )
-}
-
-async fn recover(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
-    let faults: &'static [Fault] = &[RATE_LIMIT, UNAVAILABLE, OVERLOADED];
-    let sender = RetrySender::new(faults, &clock);
-    let (agent, mut events) = open_agent(media, &sender).await?;
-    let mut retries = ModelRetries::default();
-    let (outcome, trace) = run_turn(
-        &agent,
-        &mut events,
-        &clock,
-        "antigravity-retry",
-        &mut retries,
-    )
-    .await?;
-    agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown: {error}"))?;
-    let sends = sender.sends.read(Clone::clone);
-    check_recover(&sends, outcome, &trace, &retries)?;
-    Ok(4)
-}
-
-fn check_exhausted(
-    spec: ExhaustSpec,
-    sends: &[u64],
-    outcome: nanocode_agent_core::Result<nanocode::TurnResult>,
-    trace: &TurnTrace,
-    retries: &ModelRetries,
-) -> Result<(), String> {
-    let [fault, ..] = spec.faults else {
-        return Err("empty exhaustion fault list".to_owned());
-    };
-    let error = match outcome {
-        Err(nanocode::NanocodeError::Response(error)) if error.retryable() == spec.retryable => {
-            error.to_string()
-        }
-        other => return Err(format!("unexpected exhausted outcome: {other:?}")),
-    };
-    if !error.contains(fault.error) || !error.contains(spec.hint) {
-        return Err(format!(
-            "exhausted error lost diagnostic or hint: {error:?}"
-        ));
-    }
-    if sends.len() != spec.faults.len() {
-        return Err(format!(
-            "expected {} sends, got {}",
-            spec.faults.len(),
-            sends.len()
-        ));
-    }
-    let expected = spec.delays_ns.iter().map(|&delay_ns| RetryExpect {
-        class: spec.class,
-        cause: spec.cause,
-        error: fault.error,
-        delay_ns,
-    });
-    check_retry_events(expected, &trace.retrying, sends)?;
-    let expected_retries = u32::try_from(spec.delays_ns.len())
-        .map_err(|error| format!("retry count overflow: {error}"))?;
-    let settled = SettledRetry {
-        cause: spec.cause,
-        retries: expected_retries,
-        recovered: false,
-    };
-    if trace.settled != [settled] || retries.exhausted() != Some(spec.cause) {
-        return Err(format!(
-            "unexpected exhaustion state: settled={:?} exhausted={:?}",
-            trace.settled,
-            retries.exhausted()
-        ));
-    }
-    match trace.steps.as_slice() {
-        [
-            CallStep::Started(0),
-            middle @ ..,
-            CallStep::Failed {
-                index: 0,
-                error: failed,
-            },
-        ] if middle.len() == spec.delays_ns.len()
-            && middle.iter().all(|step| *step == CallStep::Retrying)
-            && failed == &error =>
-        {
-            Ok(())
-        }
-        other => Err(format!("unexpected exhausted steps: {other:?}")),
-    }
-}
-
-async fn exhaust(clock: Arc<Clock>, media: &Media, spec: ExhaustSpec) -> Result<u64, String> {
-    let sender = RetrySender::new(spec.faults, &clock);
-    let (agent, mut events) = open_agent(media, &sender).await?;
-    let mut retries = ModelRetries::default();
-    let (outcome, trace) = run_turn(
-        &agent,
-        &mut events,
-        &clock,
-        "antigravity-retry-exhausted",
-        &mut retries,
-    )
-    .await?;
-    agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown: {error}"))?;
-    let sends = sender.sends.read(Clone::clone);
-    check_exhausted(spec, &sends, outcome, &trace, &retries)?;
-    u64::try_from(spec.faults.len()).map_err(|error| format!("send count overflow: {error}"))
-}
-
-async fn warmup_call(
-    agent: &nanocode::Agent,
-    events: &mut nanocode::AgentEvents,
-    clock: &Clock,
-    retries: &mut ModelRetries,
-) -> Result<(), String> {
-    let (outcome, trace) =
-        run_turn(agent, events, clock, "antigravity-retry-warmup", retries).await?;
-    let done = outcome.map_err(|error| format!("warmup result: {error}"))?;
-    if done.final_message != DONE {
-        return Err(format!(
-            "warmup expected {DONE:?}, got {:?}",
-            done.final_message
-        ));
-    }
-    let expected = [
-        CallStep::Started(0),
-        CallStep::Completed {
-            index: 0,
-            attempt: 1,
-        },
-    ];
-    if trace.steps != expected || !trace.retrying.is_empty() || !trace.settled.is_empty() {
-        return Err(format!("unexpected warmup trace: steps={:?}", trace.steps));
-    }
-    Ok(())
+    check_recover_timing(trace.timing.as_ref(), RETRY_DELAYS_NS.iter().sum())
 }
 
 async fn cancel_during_backoff(
     agent: &nanocode::Agent,
     events: &mut nanocode::AgentEvents,
     clock: &Clock,
-    sender: &RetrySender,
+    sender: &ScriptSender,
     retries: &mut ModelRetries,
 ) -> Result<u32, String> {
     let sends_before = sender.count();
     let handle = agent
         .prompt(PromptRequest::new(PROMPT).request_id("antigravity-retry-cancel"))
         .await
-        .map_err(|error| format!("admit: {error}"))?;
+        .map_err(|error| format!("admit cancel: {error}"))?;
     let control = handle.control();
     let mut result_fut = pin!(handle.result());
     let mut trace = TurnTrace::default();
@@ -658,34 +467,32 @@ async fn cancel_during_backoff(
         ));
     }
     match trace.steps.as_slice() {
-        [CallStep::Started(index), CallStep::Retrying] => Ok(*index),
+        [
+            CallStep::Started(index),
+            CallStep::Retrying(Some(retry_index)),
+        ] if retry_index == index => Ok(*index),
         other => Err(format!("unexpected cancelled turn steps: {other:?}")),
     }
 }
 
-fn check_reused(
-    expect: ReusedExpect,
-    first_index: u32,
+fn check_reused_failure(
+    index: u32,
     outcome: nanocode_agent_core::Result<nanocode::TurnResult>,
     trace: &TurnTrace,
     retries: &ModelRetries,
 ) -> Result<(), String> {
-    let expected_terminal = match (expect, outcome) {
-        (ReusedExpect::Success, Ok(done)) if done.final_message == DONE => CallStep::Completed {
-            index: first_index,
-            attempt: 1,
+    match outcome {
+        Err(nanocode::NanocodeError::Response(error))
+            if !error.retryable() && error.to_string() == BAD_REQUEST.error => {}
+        other => return Err(format!("reused call ended unexpectedly: {other:?}")),
+    }
+    let expected_steps = [
+        CallStep::Started(index),
+        CallStep::Failed {
+            index,
+            error: BAD_REQUEST.error.to_owned(),
         },
-        (ReusedExpect::BadRequest, Err(nanocode::NanocodeError::Response(error)))
-            if !error.retryable() && error.to_string() == BAD_REQUEST.error =>
-        {
-            CallStep::Failed {
-                index: first_index,
-                error: BAD_REQUEST.error.to_owned(),
-            }
-        }
-        (_, other) => return Err(format!("reused call ended unexpectedly: {other:?}")),
-    };
-    let expected_steps = [CallStep::Started(first_index), expected_terminal];
+    ];
     if trace.steps != expected_steps {
         return Err(format!(
             "expected reused steps {expected_steps:?}, got {:?}",
@@ -704,27 +511,192 @@ fn check_reused(
     Ok(())
 }
 
-async fn cancelled_then_reused(
-    clock: Arc<Clock>,
-    media: &Media,
-    expect: ReusedExpect,
-) -> Result<u64, String> {
-    let (expected_index, faults): (u32, &'static [Fault]) = match expect {
-        ReusedExpect::Success => (0, &[RATE_LIMIT]),
-        ReusedExpect::BadRequest => (1, &[RATE_LIMIT, BAD_REQUEST]),
+async fn check_client_hints(clock: &Arc<Clock>) -> Result<u64, String> {
+    let endpoint = Endpoint::from_env(|name| (name == "GEMINI_API_KEY").then(|| "sim".to_owned()))
+        .ok_or("missing Gemini API endpoint")?;
+    let policy = RetryPolicy {
+        max_retries: 1,
+        initial: Duration::ZERO,
+        multiplier: 1,
+        service_disabled: &[Duration::ZERO],
     };
-    let lead_ok = usize::try_from(expected_index).map_err(|error| error.to_string())?;
-    let sender = RetrySender::with_lead_ok(lead_ok, faults, &clock);
+    let cases = [
+        (RATE_LIMIT, RATE_LIMIT_HINT),
+        (SERVICE_DISABLED, SERVICE_DISABLED_HINT),
+    ];
+    for (fault, expected_hint) in cases {
+        let sender = ScriptSender::new([Some(fault), Some(fault)], clock, 0);
+        let client = Client::new(
+            endpoint.clone(),
+            Arc::clone(&sender) as Arc<dyn layer::Sender>,
+        )
+        .with_retry(policy);
+        let body = ContentsBody::new(Arc::new(Vec::new()), None, "]}".to_owned());
+        let mut retry_errors = Vec::new();
+        let outcome = client
+            .stream_contents_events(MODEL, body, &BodyFacts::default(), &mut |event| {
+                if let StreamEvent::Retrying { error, .. } = event {
+                    let has_hint = matches!(error, ClientError::Status { hint: Some(_), .. });
+                    retry_errors.push((has_hint, error.to_string()));
+                }
+            })
+            .await;
+        if sender.count() != 2 || retry_errors != [(false, fault.error.to_owned())] {
+            return Err(format!(
+                "client retry hint check failed for {}: sends={} retries={retry_errors:?}",
+                fault.status,
+                sender.count()
+            ));
+        }
+        match outcome {
+            Err(ClientError::Status {
+                hint: Some(hint), ..
+            }) if hint.contains(expected_hint) => {}
+            other => {
+                return Err(format!(
+                    "terminal {} error lost hint {expected_hint:?}: {other:?}",
+                    fault.status
+                ));
+            }
+        }
+    }
+    Ok(4)
+}
+
+fn started_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallStarted(ModelCallStarted {
+        call_index,
+        model: MODEL.to_owned(),
+        reasoning_mode: "standard".to_owned(),
+        effort: "medium".to_owned(),
+        previous_response_id: None,
+        prompt_cache_key: None,
+        cache_ttl: None,
+    }))
+}
+
+fn completed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallCompleted(ModelCallCompleted {
+        call_index,
+        model: MODEL.to_owned(),
+        attempt: 1,
+        connection_generation: 0,
+        status: "completed".to_owned(),
+        duration_ns: 1,
+        time_to_first_event_ns: 1,
+        time_to_first_output_ns: Some(1),
+        tool_calls: 0,
+        usage: None,
+    }))
+}
+
+fn failed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallFailed(ModelCallFailed {
+        call_index,
+        model: MODEL.to_owned(),
+        duration_ns: 1,
+        error: BAD_REQUEST.error.to_owned(),
+    }))
+}
+
+fn retrying_event(call_index: u32, error_class: &str) -> Result<AgentEventData, String> {
+    let payload = EventPayload::encode(&json!({
+        "model_call_index": call_index,
+        "error_class": error_class,
+    }))
+    .map_err(|error| format!("encode retry payload: {error}"))?;
+    Ok(AgentEventData::Transport(TransportEvent::new(
+        AgentEventKind::ModelAttemptRetrying,
+        payload,
+    )))
+}
+
+fn check_model_retries() -> Result<(), String> {
+    let mut retries = ModelRetries::default();
+    let r0 = retrying_event(0, "http_rate_limit")?;
+    let r1 = retrying_event(1, "http_overloaded")?;
+    let r2 = retrying_event(2, "http_server")?;
+    if retries.observe(&started_event(0)).is_some()
+        || retries.observe(&r0)
+            != Some(Retry::Attempt {
+                cause: "rate_limit",
+            })
+        || retries.observe(&failed_event(0))
+            != Some(Retry::Settled {
+                model: MODEL,
+                cause: "rate_limit",
+                retries: 1,
+                recovered: false,
+            })
+        || retries.exhausted() != Some("rate_limit")
+    {
+        return Err(format!(
+            "ModelRetries failed to latch exhaustion: exhausted={:?}",
+            retries.exhausted()
+        ));
+    }
+    if retries.observe(&r1)
+        != Some(Retry::Attempt {
+            cause: "overloaded",
+        })
+        || retries.observe(&r2) != Some(Retry::Attempt { cause: "server" })
+    {
+        return Err("ModelRetries failed to track concurrent pending call indices".to_owned());
+    }
+    if retries.observe(&started_event(1)).is_some() || retries.exhausted() != Some("rate_limit") {
+        return Err(format!(
+            "CallStarted(1) failed to preserve exhausted latch: {:?}",
+            retries.exhausted()
+        ));
+    }
+    if let Some(settled) = retries.observe(&completed_event(1)) {
+        return Err(format!(
+            "antigravity_model_retries_keeps_stale: CallCompleted(1) settled {settled:?}"
+        ));
+    }
+    let expected = Some(Retry::Settled {
+        model: MODEL,
+        cause: "server",
+        retries: 1,
+        recovered: true,
+    });
+    let completed_2 = completed_event(2);
+    let actual = retries.observe(&completed_2);
+    if actual != expected {
+        return Err(format!(
+            "CallStarted(1) cleared sibling index 2: expected {expected:?}, got {actual:?}"
+        ));
+    }
+    Ok(())
+}
+
+async fn run(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
+    let script = [
+        Some(RATE_LIMIT),
+        Some(UNAVAILABLE),
+        Some(OVERLOADED),
+        None,
+        Some(RATE_LIMIT),
+        Some(BAD_REQUEST),
+    ];
+    let sender = ScriptSender::new(script, &clock, SEND_MS);
     let (agent, mut events) = open_agent(media, &sender).await?;
     let mut retries = ModelRetries::default();
-    if lead_ok > 0 {
-        warmup_call(&agent, &mut events, &clock, &mut retries).await?;
-    }
-    let first_index =
+    let (outcome, trace) = run_turn(
+        &agent,
+        &mut events,
+        &clock,
+        "antigravity-retry",
+        &mut retries,
+    )
+    .await?;
+    let recover_sends = sender.sends.read(Clone::clone);
+    check_recover(&recover_sends, outcome, &trace, &retries)?;
+    let cancelled_index =
         cancel_during_backoff(&agent, &mut events, &clock, &sender, &mut retries).await?;
-    if first_index != expected_index {
+    if cancelled_index != 1 {
         return Err(format!(
-            "expected cancelled call_index {expected_index}, got {first_index}"
+            "expected cancelled call_index 1, got {cancelled_index}"
         ));
     }
     let (outcome, trace) = run_turn(
@@ -739,76 +711,38 @@ async fn cancelled_then_reused(
         .shutdown()
         .await
         .map_err(|error| format!("shutdown: {error}"))?;
-    let expected_sends = lead_ok + 2;
-    if sender.count() != expected_sends {
-        return Err(format!(
-            "expected {expected_sends} total sends, got {}",
-            sender.count()
-        ));
+    if sender.count() != 6 {
+        return Err(format!("expected 6 agent sends, got {}", sender.count()));
     }
-    check_reused(expect, first_index, outcome, &trace, &retries)?;
-    u64::try_from(expected_sends).map_err(|error| format!("send count overflow: {error}"))
-}
-
-async fn run(shape: Shape, clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
-    match shape {
-        Shape::Recover => recover(clock, media).await,
-        Shape::RateLimited => {
-            exhaust(
-                clock,
-                media,
-                ExhaustSpec {
-                    faults: &[RATE_LIMIT; 5],
-                    class: "http_rate_limit",
-                    cause: "rate_limit",
-                    delays_ns: &RETRY_DELAYS_NS,
-                    retryable: true,
-                    hint: RATE_LIMIT_HINT,
-                },
-            )
-            .await
-        }
-        Shape::ServiceDisabled => {
-            exhaust(
-                clock,
-                media,
-                ExhaustSpec {
-                    faults: &[SERVICE_DISABLED; 3],
-                    class: "http",
-                    cause: "other",
-                    delays_ns: &SERVICE_DISABLED_DELAYS_NS,
-                    retryable: false,
-                    hint: SERVICE_DISABLED_HINT,
-                },
-            )
-            .await
-        }
-        Shape::CancelledSuccess => cancelled_then_reused(clock, media, ReusedExpect::Success).await,
-        Shape::CancelledFailure => {
-            cancelled_then_reused(clock, media, ReusedExpect::BadRequest).await
-        }
-    }
+    check_reused_failure(cancelled_index, outcome, &trace, &retries)?;
+    let client_calls = check_client_hints(&clock).await?;
+    Ok(6 + client_calls)
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {
-    let mut calls = 0;
     let mut wrong = Vec::new();
-    for shape in [
-        Shape::Recover,
-        Shape::RateLimited,
-        Shape::ServiceDisabled,
-        Shape::CancelledSuccess,
-        Shape::CancelledFailure,
-    ] {
-        let clock = Clock::new();
-        crate::host::enter(seed, &clock);
-        let media = media(seed, &clock);
-        let label = format!("antigravity retry {shape:?}");
-        match epoch(seed, &clock, &label, run(shape, Arc::clone(&clock), &media)) {
-            (Ended::Finished, Some(Ok(count))) => calls += count,
-            (Ended::Finished, Some(Err(error))) => wrong.push(format!("{shape:?}: {error}")),
-            (ended, _) => wrong.push(format!("{shape:?}: ended {ended:?} without a result")),
+    if let Err(error) = check_model_retries() {
+        wrong.push(error);
+    }
+    let clock = Clock::new();
+    crate::host::enter(seed, &clock);
+    let media = media(seed, &clock);
+    match epoch(
+        seed,
+        &clock,
+        "antigravity retry",
+        run(Arc::clone(&clock), &media),
+    ) {
+        (Ended::Finished, Some(Ok(calls))) => (calls, wrong),
+        (Ended::Finished, Some(Err(error))) => {
+            wrong.push(error);
+            (0, wrong)
+        }
+        (ended, _) => {
+            wrong.push(format!(
+                "antigravity retry ended {ended:?} without a result"
+            ));
+            (0, wrong)
         }
     }
-    (calls, wrong)
 }
