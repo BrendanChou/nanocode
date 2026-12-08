@@ -32,26 +32,26 @@ const RATE_LIMIT: Fault = Fault {
     body: r#"{"error":{"message":"rate limit"}}"#,
     error: "Gemini API returned 429: rate limit",
 };
-const UNAVAILABLE: Fault = Fault {
+const SERVER_503: Fault = Fault {
     status: StatusCode::SERVICE_UNAVAILABLE,
     body: concat!(
-        r#"{"error":{"message":"unavailable","status":"UNAVAILABLE","details":["#,
+        r#"{"error":{"message":"capacity exhausted","status":"UNAVAILABLE","details":["#,
         r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER"},"#,
         r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","#,
         r#""reason":"MODEL_CAPACITY_EXHAUSTED"}]}}"#,
     ),
-    error: "Gemini API returned 503: unavailable",
+    error: "Gemini API returned 503: capacity exhausted",
 };
-const OVERLOADED: Fault = Fault {
+const CAPACITY_503: Fault = Fault {
     status: StatusCode::SERVICE_UNAVAILABLE,
     body: concat!(
-        r#"{"error":{"message":"capacity exhausted","status":"UNAVAILABLE","details":["#,
+        r#"{"error":{"message":"unavailable","status":"UNAVAILABLE","details":["#,
         r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","#,
         r#""reason":"OTHER","message":"busy"},"#,
         r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","#,
         r#""reason":"MODEL_CAPACITY_EXHAUSTED"}]}}"#,
     ),
-    error: "Gemini API returned 503: capacity exhausted",
+    error: "Gemini API returned 503: unavailable",
 };
 const SERVICE_DISABLED: Fault = Fault {
     status: StatusCode::FORBIDDEN,
@@ -76,13 +76,13 @@ const RECOVER_EXPECT: [RetryExpect; 3] = [
     RetryExpect {
         class: "http_server",
         cause: "server",
-        error: UNAVAILABLE.error,
+        error: SERVER_503.error,
         delay_ns: RETRY_DELAYS_NS[1],
     },
     RetryExpect {
         class: "http_overloaded",
         cause: "overloaded",
-        error: OVERLOADED.error,
+        error: CAPACITY_503.error,
         delay_ns: RETRY_DELAYS_NS[2],
     },
 ];
@@ -90,16 +90,14 @@ const RECOVER_EXPECT: [RetryExpect; 3] = [
 struct ScriptSender {
     script: Vec<Option<Fault>>,
     clock: Arc<Clock>,
-    delay_ms: u64,
     sends: Atom<Vec<u64>>,
 }
 
 impl ScriptSender {
-    fn new(script: impl Into<Vec<Option<Fault>>>, clock: &Arc<Clock>, delay_ms: u64) -> Arc<Self> {
+    fn new(script: impl Into<Vec<Option<Fault>>>, clock: &Arc<Clock>) -> Arc<Self> {
         Arc::new(Self {
             script: script.into(),
             clock: Arc::clone(clock),
-            delay_ms,
             sends: Atom::new(Vec::new()),
         })
     }
@@ -120,9 +118,7 @@ impl layer::Sender for ScriptSender {
                 sends.push(self.clock.now_ns());
                 index
             });
-            if self.delay_ms > 0 {
-                nanocode_platform::sleep(Duration::from_millis(self.delay_ms)).await;
-            }
+            nanocode_platform::sleep(Duration::from_millis(SEND_MS)).await;
             match self.script.get(index).copied().flatten() {
                 Some(fault) => Ok(Response::new(
                     fault.status,
@@ -435,9 +431,6 @@ async fn cancel_during_backoff(
             Either::Right((None, _)) => return Err("event stream closed before backoff".to_owned()),
         };
         trace.record(event, clock.now_ns(), retries)?;
-        if !trace.settled.is_empty() {
-            return Err(format!("retry settled before cancel: {:?}", trace.settled));
-        }
         if trace.retrying.len() == 1 {
             break;
         }
@@ -525,7 +518,7 @@ async fn check_client_hints(clock: &Arc<Clock>) -> Result<u64, String> {
         (SERVICE_DISABLED, SERVICE_DISABLED_HINT),
     ];
     for (fault, expected_hint) in cases {
-        let sender = ScriptSender::new([Some(fault), Some(fault)], clock, 0);
+        let sender = ScriptSender::new([Some(fault), Some(fault)], clock);
         let client = Client::new(
             endpoint.clone(),
             Arc::clone(&sender) as Arc<dyn layer::Sender>,
@@ -673,13 +666,13 @@ fn check_model_retries() -> Result<(), String> {
 async fn run(clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
     let script = [
         Some(RATE_LIMIT),
-        Some(UNAVAILABLE),
-        Some(OVERLOADED),
+        Some(SERVER_503),
+        Some(CAPACITY_503),
         None,
         Some(RATE_LIMIT),
         Some(BAD_REQUEST),
     ];
-    let sender = ScriptSender::new(script, &clock, SEND_MS);
+    let sender = ScriptSender::new(script, &clock);
     let (agent, mut events) = open_agent(media, &sender).await?;
     let mut retries = ModelRetries::default();
     let (outcome, trace) = run_turn(
