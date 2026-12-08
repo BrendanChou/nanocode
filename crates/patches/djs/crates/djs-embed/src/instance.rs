@@ -365,6 +365,16 @@ impl Instance {
         name: &str,
         body: &str,
     ) -> Result<(), Error> {
+        self.start_export_with_checked_async_body(module, name, body, false)
+    }
+
+    pub fn start_export_with_checked_async_body(
+        &mut self,
+        module: &str,
+        name: &str,
+        body: &str,
+        check_unbound_globals: bool,
+    ) -> Result<(), Error> {
         if self.call.as_ref().is_some_and(|c| !c.over) {
             return Err(Error::Usage("a call is in progress".into()));
         }
@@ -423,12 +433,23 @@ impl Instance {
                         .ok_or_else(|| {
                             Error::Usage("compiled async function missing child template".into())
                         })?;
-                    let proto = realm::intrinsic_obj(vm.heap(), Intrinsic::AsyncFunctionProto);
-                    let closure = vm
-                        .heap_mut()
-                        .alloc_closure(Some(proto), child.0, 0)
-                        .map_err(|_| Error::OutOfMemory)?;
-                    Raw::object(closure)
+                    if check_unbound_globals
+                        && let Some(unbound) =
+                            crate::unbound::first_unbound_global(vm.heap_mut(), child.0)
+                    {
+                        vm.new_error(
+                            djs_core::vm::ErrorKind::ReferenceError,
+                            &format!("'{unbound}' is not defined"),
+                        )
+                        .map_err(|_| Error::OutOfMemory)?
+                    } else {
+                        let proto = realm::intrinsic_obj(vm.heap(), Intrinsic::AsyncFunctionProto);
+                        let closure = vm
+                            .heap_mut()
+                            .alloc_closure(Some(proto), child.0, 0)
+                            .map_err(|_| Error::OutOfMemory)?;
+                        Raw::object(closure)
+                    }
                 }
                 Err(e) => match e.kind {
                     djs_core::compiler::CompileErrorKind::Syntax => vm

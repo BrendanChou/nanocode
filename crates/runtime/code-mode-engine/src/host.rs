@@ -642,7 +642,12 @@ impl EmbeddedHost {
             }
         }
         instance
-            .start_export_with_async_body(BOOTSTRAP_MODULE, RUN_CELL, source)
+            .start_export_with_checked_async_body(
+                BOOTSTRAP_MODULE,
+                RUN_CELL,
+                source,
+                prepared.check_unbound_globals(),
+            )
             .map_err(failure)?;
         self.machine = Some(Machine {
             body: Body::Awake(instance),
@@ -877,3 +882,265 @@ impl EmbeddedHost {
         self.state.take_written()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nanocode_tool_contracts::ToolOutputContent;
+
+    fn poll_ready<F: std::future::Future>(fut: F) -> F::Output {
+        let mut fut = std::pin::pin!(fut);
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        loop {
+            match fut.as_mut().poll(&mut cx) {
+                std::task::Poll::Ready(out) => return out,
+                std::task::Poll::Pending => std::thread::yield_now(),
+            }
+        }
+    }
+
+    fn run_cell(source: &str, prelude: Option<&str>) -> (Vec<String>, Vec<String>, Option<String>) {
+        let mut host = EmbeddedHost::spawn().expect("spawn host");
+        let tools = Arc::new(
+            CellTools::encode(&[serde_json::json!({
+                "name": "Ping",
+                "description": "ping",
+                "input_schema": {
+                    "type": "object",
+                    "properties": {
+                        "cmd": { "type": "string" }
+                    },
+                    "additionalProperties": false
+                }
+            })])
+            .expect("encode tools"),
+        );
+        let interrupt = Interrupt::default();
+        host.start_cell(
+            1,
+            source,
+            HashMap::new(),
+            tools,
+            prelude.map(Arc::from),
+            None,
+            interrupt,
+        )
+        .expect("start_cell");
+
+        let mut called = Vec::new();
+        let mut texts = Vec::new();
+        let error = poll_ready(async {
+            loop {
+                match host.read_event().await.expect("read_event") {
+                    RuntimeEvent::ToolCall { id, name, .. } => {
+                        called.push(name);
+                        host.send_tool_result(1, id, r#""ok""#.into(), true)
+                            .expect("send_tool_result");
+                    }
+                    RuntimeEvent::Content {
+                        content: ToolOutputContent::InputText { text },
+                        ..
+                    } => texts.push(text),
+                    RuntimeEvent::Content { .. }
+                    | RuntimeEvent::Notify { .. }
+                    | RuntimeEvent::Yielded { .. }
+                    | RuntimeEvent::Held { .. }
+                    | RuntimeEvent::Waiting { .. }
+                    | RuntimeEvent::Replayed { .. } => {}
+                    RuntimeEvent::Done { .. } => break None,
+                    RuntimeEvent::Error { message, .. } => break Some(message),
+                    RuntimeEvent::Diverged { reason, .. } => break Some(reason),
+                }
+            }
+        });
+        (called, texts, error)
+    }
+
+    #[test]
+    fn unbound_identifiers_fail_before_side_effects() {
+        let cases = [
+            (
+                "await tools.Ping({}); sh('ls');",
+                "ReferenceError: 'sh' is not defined",
+            ),
+            (
+                "await tools.Ping({}); text(W);",
+                "ReferenceError: 'W' is not defined",
+            ),
+            (
+                "await tools.Ping({}); [1, 2].map(x => dt + x);",
+                "ReferenceError: 'dt' is not defined",
+            ),
+            (
+                "await tools.Ping({ cmd: `echo ${BASH_SOURCE}` });",
+                "ReferenceError: 'BASH_SOURCE' is not defined",
+            ),
+            (
+                "await tools.Ping({ cmd: `echo ${PIPESTATUS}` });",
+                "ReferenceError: 'PIPESTATUS' is not defined",
+            ),
+            (
+                "await tools.Ping({ cmd: `echo ${ALL_CHAINS}` });",
+                "ReferenceError: 'ALL_CHAINS' is not defined",
+            ),
+            (
+                "await tools.Ping({}); undeclaredVar = 1;",
+                "ReferenceError: 'undeclaredVar' is not defined",
+            ),
+            (
+                "const c = globalThis.crypto; await tools.Ping({}); text(missingAfterGlobalRead);",
+                "ReferenceError: 'missingAfterGlobalRead' is not defined",
+            ),
+        ];
+
+        for (source, expected) in cases {
+            let (called, _, error) = run_cell(source, None);
+            assert!(
+                called.is_empty(),
+                "tool side effect ran despite unbound global in: {source}"
+            );
+            assert_eq!(
+                error.as_deref(),
+                Some(expected),
+                "unexpected error for: {source}"
+            );
+        }
+    }
+
+    #[test]
+    fn valid_js_ts_globals_scopes_and_guards_pass() {
+        let source = r#"
+            const globalsOk = [
+                typeof tools,
+                typeof text,
+                typeof image,
+                typeof audio,
+                typeof generatedImage,
+                typeof ALL_TOOLS,
+                typeof Buffer,
+                typeof process,
+                typeof require,
+                typeof URL,
+                typeof crypto,
+                typeof structuredClone,
+                typeof setTimeout,
+                typeof clearTimeout,
+                typeof Math,
+                typeof JSON,
+                typeof Promise,
+                typeof Object,
+                typeof toString,
+                typeof valueOf,
+                typeof hasOwnProperty,
+                typeof store,
+                typeof load,
+                typeof notify,
+                typeof yield_control,
+                typeof exit,
+                typeof globalThis,
+                typeof global,
+            ].every(t => t !== "undefined");
+
+            const res = hoisted(1);
+            function hoisted(x: number): number { return x + 1; }
+
+            type Pair = { a: number; b?: string };
+            interface Box<T> { value: T }
+            enum Kind { A = 1, B = 2 }
+            namespace Ns { export const v = 3; }
+
+            const { a: renamed, b = "def", ...restObj } = { a: 1, c: 2 } as Pair & { c: number };
+            const [first, ...restArr] = [10, 20, 30] satisfies number[];
+            let total = renamed + first + restArr.length + Object.keys(restObj).length + Kind.A + Ns.v + res;
+            var legacy = b.length;
+            const fnExpr = function namedFn(n: number): number { return n > 0 ? namedFn(n - 1) : 0; };
+            const Cls = class NamedCls { get id() { return NamedCls.name.length; } };
+            total += legacy + fnExpr(2) + new Cls().id;
+
+            outer: for (const item of [1, 2]) {
+                for (const key in { propKey: item }) {
+                    if (key === "propKey") break outer;
+                }
+            }
+
+            const t = typeof totallyUndeclaredTypeofTarget;
+            if (typeof window !== "undefined") {
+                total += window.innerWidth;
+            }
+
+            const obj: Box<number> = { value: total };
+            text(JSON.stringify({ globalsOk, t, value: obj.value }));
+        "#;
+
+        let (_, texts, error) = run_cell(source, None);
+        assert_eq!(error, None);
+        assert_eq!(texts.len(), 1);
+        assert!(texts[0].contains(r#""globalsOk":true"#), "got {}", texts[0]);
+        assert!(texts[0].contains(r#""t":"undefined""#), "got {}", texts[0]);
+    }
+
+    #[test]
+    fn try_blocks_and_dynamic_global_mutations_do_not_false_positive() {
+        let cases = [
+            "try { missingInTry(); } catch (e) { text(e.name); }",
+            "function helper() { return missingInHelper; } try { helper(); } catch (e) { text(e.name); }",
+            "globalThis.dynX = 42; text(String(dynX));",
+            "global.dynY = 43; text(String(dynY));",
+            "Object.assign(globalThis, { dynZ: 44 }); text(String(dynZ));",
+            "eval('globalThis.dynE = 45'); text(String(dynE));",
+            "Function('globalThis.dynF = 46')(); text(String(dynF));",
+        ];
+
+        for source in cases {
+            let (_, texts, error) = run_cell(source, None);
+            assert_eq!(error, None, "false positive on: {source}");
+            assert_eq!(texts.len(), 1, "missing output on: {source}");
+        }
+    }
+
+    #[test]
+    fn prelude_globals_and_lexical_preludes_work_without_false_positives() {
+        let (_, texts, error) = run_cell(
+            "text(PRELUDE_FN());",
+            Some("globalThis.PRELUDE_FN = () => 'from-prelude';"),
+        );
+        assert_eq!(error, None);
+        assert_eq!(texts, vec!["from-prelude"]);
+
+        let (called, _, error) = run_cell(
+            "await tools.Ping({}); text(missingAfterPrelude);",
+            Some("globalThis.PRELUDE_FN = () => 'from-prelude';"),
+        );
+        assert!(called.is_empty());
+        assert_eq!(
+            error.as_deref(),
+            Some("ReferenceError: 'missingAfterPrelude' is not defined")
+        );
+
+        let (_, texts, error) = run_cell(
+            "text(String(PRELUDE_CONST));",
+            Some("globalThis.PRELUDE_CONST = 7;"),
+        );
+        assert_eq!(error, None);
+        assert_eq!(texts, vec!["7"]);
+
+        let (called, _, error) = run_cell(
+            "await tools.Ping({}); text(String(LOCAL_ONLY));",
+            Some("const LOCAL_ONLY = 7;"),
+        );
+        assert!(called.is_empty());
+        assert_eq!(
+            error.as_deref(),
+            Some("ReferenceError: 'LOCAL_ONLY' is not defined")
+        );
+
+        let (_, texts, error) = run_cell(
+            "text(String(IN_CELL_PRELUDE));",
+            Some("globalThis.IN_CELL_PRELUDE = load('k') ?? 9;"),
+        );
+        assert_eq!(error, None);
+        assert_eq!(texts, vec!["9"]);
+    }
+}
+

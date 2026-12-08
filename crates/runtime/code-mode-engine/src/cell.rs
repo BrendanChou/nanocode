@@ -226,6 +226,7 @@ pub(crate) struct Prepared {
     tools: Weak<CellTools>,
     definitions: Box<str>,
     prelude: Option<Arc<str>>,
+    prelude_in_cell: bool,
     snapshot: Snapshot,
     spares: Box<[Slot<Instance>]>,
 }
@@ -254,6 +255,10 @@ pub fn cell_memory() -> usize {
 }
 
 impl Prepared {
+    pub(crate) fn check_unbound_globals(&self) -> bool {
+        !self.prelude_in_cell
+    }
+
     pub(crate) fn instance(&self) -> Result<Instance, djs_embed::Error> {
         let memory = CELL_MEMORY.load(Ordering::Relaxed);
         match self.spare().filter(|spare| spare.limits().memory == memory) {
@@ -288,10 +293,13 @@ impl Prepared {
     }
 }
 
-fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapshot, Unprepared> {
+fn with_prelude(
+    tools: &CellTools,
+    prelude: Option<&Arc<str>>,
+) -> Result<(Snapshot, bool), Unprepared> {
     static IN_CELL: OnceLock<Atom<Vec<Weak<str>>>> = OnceLock::new();
     let Some(prelude) = prelude else {
-        return build(tools, None, PreludeRuns::InCell);
+        return build(tools, None, PreludeRuns::InCell).map(|snapshot| (snapshot, false));
     };
     let in_cell = IN_CELL.get_or_init(Atom::default);
     let known = in_cell.read(|preludes| {
@@ -302,7 +310,7 @@ fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapsho
     });
     if !known {
         match build(tools, Some(prelude), PreludeRuns::AtSetup) {
-            Ok(snapshot) => return Ok(snapshot),
+            Ok(snapshot) => return Ok((snapshot, false)),
             Err(Unprepared::Prelude(message)) => return Err(Unprepared::Prelude(message)),
             Err(Unprepared::Bootstrap(_)) => in_cell.update(|preludes| {
                 preludes.retain(|known| known.strong_count() > 0);
@@ -310,7 +318,7 @@ fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapsho
             }),
         }
     }
-    build(tools, Some(prelude), PreludeRuns::InCell)
+    build(tools, Some(prelude), PreludeRuns::InCell).map(|snapshot| (snapshot, true))
 }
 
 pub(crate) fn prepared(
@@ -332,6 +340,7 @@ pub(crate) fn prepared(
             tools: Weak::new(),
             definitions: Box::from(""),
             prelude: None,
+            prelude_in_cell: false,
             snapshot,
             spares: (0..spares).map(|_| Slot::default()).collect(),
         });
@@ -366,7 +375,7 @@ pub(crate) fn prepared(
         }
         None => {}
     }
-    let snapshot = with_prelude(tools, prelude)?;
+    let (snapshot, prelude_in_cell) = with_prelude(tools, prelude)?;
     let spares = if snapshot.is_stored() {
         0
     } else {
@@ -376,6 +385,7 @@ pub(crate) fn prepared(
         tools: Arc::downgrade(tools),
         definitions: defs.to_owned().into_boxed_str(),
         prelude: prelude.cloned(),
+        prelude_in_cell,
         snapshot,
         spares: (0..spares).map(|_| Slot::default()).collect(),
     });
