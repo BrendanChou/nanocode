@@ -79,6 +79,7 @@ impl ModelRun {
         conversation: &ConversationState,
         factory: &ResponsesAttemptFactory,
         admitted: Option<crate::agent::ExecutionStep<RecordedModelResult>>,
+        refusal_nudged: &mut bool,
     ) -> Result<ModelCallOutcome> {
         let step_id = model_step_id(call_index);
         let model = self.model;
@@ -253,6 +254,31 @@ impl ModelRun {
             {
                 cuts += 1;
                 append_cut_output(&mut current, &mut cut, items);
+                let request = build(&inline_images(&self.images, current.clone()).await?)
+                    .with_input_trace(trace.clone());
+                outcome = self.client.execute(request).instrument(span.clone()).await;
+            }
+            if self.config.headless_tuning()
+                && !*refusal_nudged
+                && outcome.as_ref().is_err_and(|error| {
+                    error
+                        .responses_error()
+                        .is_some_and(ResponsesError::is_content_filter)
+                })
+            {
+                *refusal_nudged = true;
+                nanocode_trace::info!(
+                    target: "nanocode",
+                    model_call_index = call_index,
+                    "headless model call ended with content_filter in an authorized sandbox; continuing once"
+                );
+                current.clear_continuation();
+                current.push(ResponseItem::message(
+                    crate::client::responses::MessageRole::User,
+                    [crate::client::responses::ContentItem::input_text(
+                        nanocode_tool_host::deadline::REFUSAL_RECOVERY_NUDGE,
+                    )],
+                ));
                 let request = build(&inline_images(&self.images, current.clone()).await?)
                     .with_input_trace(trace.clone());
                 outcome = self.client.execute(request).instrument(span.clone()).await;

@@ -608,22 +608,55 @@
       nativeNotify(notification);
     }
 
-    function image(value, detail) {
-      const imgReader = getReader();
-      if (imgReader && typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
-        const readerArgs = { [imgReader.image_reader]: value };
-        if (imgReader.tool_name === "view_image" && typeof detail === "string") {
-          const normalized = detail.toLowerCase();
-          if (normalized === "high" || normalized === "original") {
-            readerArgs.detail = normalized;
+    function readImagePath(imgReader, path, detail) {
+      const readerArgs = { [imgReader.image_reader]: path };
+      if (imgReader.tool_name === "view_image" && typeof detail === "string") {
+        const normalized = detail.toLowerCase();
+        if (normalized === "high" || normalized === "original") {
+          readerArgs.detail = normalized;
+        }
+      }
+      return invokeToolSync(imgReader.tool_name, readerArgs, false);
+    }
+
+    function expandImageInput(value, detail, imgReader) {
+      if (Array.isArray(value?.content)) value = value.content;
+      if (Array.isArray(value)) {
+        const items = [];
+        for (let i = 0; i < value.length; i++) {
+          const expanded = expandImageInput(value[i], detail, imgReader);
+          for (let j = 0; j < expanded.length; j++) items.push(expanded[j]);
+        }
+        return items;
+      }
+      if (imgReader) {
+        if (typeof value === "string" && value && !/^(data|https?):/i.test(value)) {
+          return expandImageInput(readImagePath(imgReader, value, detail), detail, null);
+        }
+        if (value && typeof value === "object") {
+          const candidate =
+            typeof value.path === "string"
+              ? value.path
+              : typeof value.file_path === "string"
+                ? value.file_path
+                : typeof value.image_url === "string" && !/^(data|https?):/i.test(value.image_url)
+                  ? value.image_url
+                  : null;
+          if (candidate) {
+            const effectiveDetail = detail ?? value.detail;
+            return expandImageInput(readImagePath(imgReader, candidate, effectiveDetail), effectiveDetail, null);
           }
         }
-        value = invokeToolSync(imgReader.tool_name, readerArgs, false);
       }
-      if (Array.isArray(value?.content)) value = value.content;
-      if (!Array.isArray(value)) return nativeContent(jsonStringify(normalizeImage(value, detail)));
-      if (!value.length) throw "image expects at least one image item in an array";
-      for (const item of value.map((entry) => normalizeImage(entry, detail))) nativeContent(jsonStringify(item));
+      return [normalizeImage(value, detail)];
+    }
+
+    function image(value, detail) {
+      const imgReader = getReader();
+      if (Array.isArray(value) && !value.length) throw "image expects at least one image item in an array";
+      const items = expandImageInput(value, detail, imgReader);
+      if (!items.length) throw "image expects at least one image item in an array";
+      for (let i = 0; i < items.length; i++) nativeContent(jsonStringify(items[i]));
     }
 
     function audio(value) {

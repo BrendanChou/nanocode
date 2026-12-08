@@ -2569,6 +2569,108 @@ async fn check_codex_anthropic_first_party_refused(
     Ok(digest)
 }
 
+async fn check_codex_anthropic_headless_refusal_recovery(
+    seed: u64,
+    clock: &Arc<Clock>,
+) -> Result<u64, String> {
+    let model = "claude-opus-5-5";
+    let parsed: Model = model
+        .parse()
+        .map_err(|error| format!("parse model {model}: {error}"))?;
+    let refusal_start = serde_json::json!({
+        "type": "message_start",
+        "message": {
+            "id": format!("msg_ref_{seed}"),
+            "type": "message",
+            "role": "assistant",
+            "model": model,
+            "content": [],
+            "stop_reason": serde_json::Value::Null,
+            "usage": {"input_tokens": 10, "output_tokens": 0}
+        }
+    });
+    let refusal_delta = serde_json::json!({
+        "type": "message_delta",
+        "delta": {"stop_reason": "refusal", "stop_sequence": serde_json::Value::Null},
+        "usage": {"output_tokens": 2}
+    });
+    let refusal_sse = format!(
+        "event: message_start\ndata: {refusal_start}\n\nevent: message_delta\ndata: {refusal_delta}\n\nevent: message_stop\ndata: {{\"type\":\"message_stop\"}}\n\n"
+    );
+    let recovered_reply = format!("recovered-after-refusal-{seed}");
+    let sender = Arc::new(ScriptedCodexSender::new(vec![
+        refusal_sse,
+        make_anthropic_final_sse(model, &recovered_reply),
+    ]));
+    let openai = OpenAi::builder(OpenAiAuth::api_key("sk-sim-anth"))
+        .api_base_url("https://api.anthropic.com/v1")
+        .transport(ResponsesTransport::Https)
+        .host_transport(ScriptedCodexHostTransport(Arc::clone(&sender)))
+        .model(parsed)
+        .thinking(Thinking::Max)
+        .build()
+        .map_err(|error| format!("openai client: {error}"))?;
+    let store = nanocode::session_store(SimSql::open(seed.wrapping_add(59), clock).store())
+        .map_err(|error| format!("session store: {error}"))?;
+    let runtime = Nanocode::builder()
+        .tools(build_probe_tools("codex-refusal-probe")?)
+        .runner_management(false)
+        .thinking(Thinking::Max)
+        .workspace(std::env::temp_dir())
+        .openai(
+            CodexHarness::new(openai)
+                .headless(true)
+                .direct_tools_for(|_| true),
+        )
+        .durability(store)
+        .build()
+        .map_err(|error| format!("codex runtime build: {error}"))?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+        .build()
+        .await
+        .map_err(|error| format!("spawn codex refusal agent: {error}"))?;
+    drop(events);
+    let turn = agent
+        .prompt(PromptRequest::new("Analyze binary in sandbox"))
+        .await
+        .map_err(|error| format!("prompt refusal agent: {error}"))?;
+    let result = turn.result().await.map_err(|error| {
+        format!("headless codex failed to recover from Anthropic refusal: {error}")
+    })?;
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex refusal agent shutdown: {error}"))?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| format!("codex refusal runtime shutdown: {error}"))?;
+    if result.final_message != recovered_reply {
+        return Err(format!(
+            "headless codex refusal recovery expected {recovered_reply:?}, got {:?}",
+            result.final_message
+        ));
+    }
+    let calls = sender.captured();
+    if calls.len() != 2 {
+        return Err(format!(
+            "headless codex refusal recovery expected 2 model calls, got {}",
+            calls.len()
+        ));
+    }
+    let second_body = calls[1].body.to_string();
+    if !second_body.contains("authorized") {
+        return Err(format!(
+            "second model call after refusal did not carry refusal recovery notice: {second_body}"
+        ));
+    }
+    let mut digest = 0xcbf29ce484222325_u64;
+    digest = fnv(digest, result.final_message.as_bytes());
+    Ok(digest)
+}
+
 async fn run_codex_anthropic_e2e_one(
     seed: u64,
     clock: &Arc<Clock>,
@@ -2893,6 +2995,8 @@ fn run_checks_mutated(
                 inner_digest = fnv(inner_digest, &d6.to_le_bytes());
                 let d8 = check_codex_anthropic_first_party_refused(seed, &clock, mutation).await?;
                 inner_digest = fnv(inner_digest, &d8.to_le_bytes());
+                let d9 = check_codex_anthropic_headless_refusal_recovery(seed, &clock).await?;
+                inner_digest = fnv(inner_digest, &d9.to_le_bytes());
 
                 let d7 = check_pi_pinned_hand_adapter_and_breaker(seed, &clock).await?;
                 inner_digest = fnv(inner_digest, &d7.to_le_bytes());

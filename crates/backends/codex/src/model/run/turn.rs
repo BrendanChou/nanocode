@@ -1015,6 +1015,7 @@ impl ModelRun {
                     &session.conversation,
                     &session.factory,
                     admitted,
+                    &mut refusal_nudged,
                 )
                 .await
             {

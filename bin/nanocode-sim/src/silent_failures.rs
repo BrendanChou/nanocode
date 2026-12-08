@@ -1065,7 +1065,116 @@ pub fn verify(
     run_async(seed, "silent_failures claude_subagent_policy", |_| {
         check_claude_subagent_policy(mutation)
     })?;
-    stats.prefix_checks += 16;
-    *digest = fnv(*digest, b"silent_failures_v2");
+    run_async(seed, "silent_failures code_mode_image_and_wait", |_| {
+        check_code_mode_image_paths_and_wait_guidance()
+    })?;
+    stats.prefix_checks += 18;
+    *digest = fnv(*digest, b"silent_failures_v3");
+    Ok(())
+}
+
+struct MockViewImageToolset;
+
+impl nanocode_code_mode::CodeModeToolset for MockViewImageToolset {
+    fn nested_tool_metadata(&self) -> Vec<Value> {
+        vec![json!({
+            "kind": "function",
+            "name": "view_image",
+            "tool_name": "view_image",
+            "image_reader": "path"
+        })]
+    }
+
+    fn execute_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        _context: ToolContext<'a>,
+    ) -> nanocode_code_mode::embedded::HostFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            if name != "view_image" {
+                return ToolOutput::error(format!("unexpected tool {name}"));
+            }
+            let path = input
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if path.is_empty() {
+                return ToolOutput::error("missing path");
+            }
+            let image_url = "data:image/png;base64,iVBORw0KGgo=".to_owned();
+            ToolOutput::content(vec![ToolOutputContent::InputImage {
+                image_url: image_url.clone(),
+                detail: ImageDetail::High,
+            }])
+            .with_structured_result(json!({
+                "image_url": image_url,
+                "detail": "high"
+            }))
+        })
+    }
+}
+
+async fn check_code_mode_image_paths_and_wait_guidance() -> Result<(), String> {
+    use nanocode_code_mode::code_mode::CodeModeRuntime;
+    use nanocode_code_mode::embedded::OwnedToolContext;
+
+    let tools = Arc::new(MockViewImageToolset);
+    let runtime = CodeModeRuntime::new_with_turn(Arc::new(std::sync::atomic::AtomicU64::new(1)));
+    let context = OwnedToolContext::new("sim", "sess", "img-call", Arc::default(), 1000)
+        .with_turn_id(Some(Arc::from("turn-1")));
+    let source = r#"
+image(["/tmp/a.png", "/tmp/b.png"]);
+image({ path: "/tmp/c.png", detail: "high" });
+image({ image_url: "/tmp/d.png" });
+"#;
+    let exec_result = runtime.execute(source, tools, context).await;
+    if !exec_result.success {
+        return Err(format!(
+            "image() failed on path array or path object inputs: {:?}",
+            exec_result.output
+        ));
+    }
+    let image_count = match &exec_result.output {
+        ToolOutputBody::Content(items) => items
+            .iter()
+            .filter(|item| matches!(item, ToolOutputContent::InputImage { .. }))
+            .count(),
+        ToolOutputBody::Text(_) => 0,
+    };
+    if image_count != 4 {
+        return Err(format!(
+            "expected 4 InputImage items from image() path array + path objects, got {image_count}: {:?}",
+            exec_result.output
+        ));
+    }
+
+    let wait_context =
+        ToolContext::new("sim", "sess", "wait-call", &[], 1000).with_turn_id(Some("turn-1"));
+    let wait_result = runtime
+        .wait(r#"{"cell_id":42,"yield_time_ms":50}"#, wait_context)
+        .await;
+    if wait_result.success {
+        return Err("wait on nonexistent cell_id 42 unexpectedly succeeded".to_owned());
+    }
+    let wait_text = match &wait_result.output {
+        ToolOutputBody::Text(text) => text.clone(),
+        ToolOutputBody::Content(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                ToolOutputContent::InputText { text } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n"),
+    };
+    if !wait_text.contains("exec cell 42 not found")
+        || !wait_text.contains("tools.write_stdin")
+        || !wait_text.contains("tools.job_wait")
+    {
+        return Err(format!(
+            "wait missing cell error lacked actionable write_stdin/job_wait guidance: {wait_text}"
+        ));
+    }
     Ok(())
 }

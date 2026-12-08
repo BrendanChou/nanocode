@@ -1263,7 +1263,9 @@ impl CodeModeRuntime {
         else {
             return failed_execution(
                 started_at,
-                &format!("exec cell {cell_id} not found"),
+                &format!(
+                    "exec cell {cell_id} not found (`wait` only resumes a yielded `exec` cell from `Script running with cell ID ...`; for a running shell or job `session_id`, call `tools.write_stdin` or `tools.job_wait` inside `exec`)"
+                ),
                 Vec::new(),
             );
         };
@@ -3082,7 +3084,11 @@ impl CellCalls<'_, '_> {
             _ => Nested::Run,
         };
         let external = matches!(how, Nested::Run)
-            && self.context.cell_gate.as_ref().is_some_and(|gate| gate.needs_row(&name));
+            && self
+                .context
+                .cell_gate
+                .as_ref()
+                .is_some_and(|gate| gate.needs_row(&name));
         let gate = self
             .context
             .cell_gate
@@ -3120,23 +3126,25 @@ impl CellCalls<'_, '_> {
             journaled,
             Arc::clone(self.unstarted),
             (gate, external),
-            move |refused| execute_nested_call(
-                tools,
-                id,
-                name,
-                host,
-                input,
-                context,
-                actor_started_at,
-                how,
-                refused,
-                NestedTrace {
-                    traced: logged,
-                    queued_ns: queued_at.map_or(0, |at| {
-                        u64::try_from(started.duration_since(at).as_nanos()).unwrap_or(u64::MAX)
-                    }),
-                },
-            ),
+            move |refused| {
+                execute_nested_call(
+                    tools,
+                    id,
+                    name,
+                    host,
+                    input,
+                    context,
+                    actor_started_at,
+                    how,
+                    refused,
+                    NestedTrace {
+                        traced: logged,
+                        queued_ns: queued_at.map_or(0, |at| {
+                            u64::try_from(started.duration_since(at).as_nanos()).unwrap_or(u64::MAX)
+                        }),
+                    },
+                )
+            },
         )));
     }
 
