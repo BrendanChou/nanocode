@@ -38,6 +38,7 @@ pub enum Mutation {
     SettledRoundUnreplayed,
     TokensAnchorUnrestored,
     ResumeForgetsUsage,
+    ResumeDropsUsage,
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
     FactsPlacedSteerCarried,

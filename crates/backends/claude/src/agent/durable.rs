@@ -35,6 +35,8 @@ impl ClaudeBuilder {
             effort,
             summary,
             tokens,
+            open_usage,
+            answer_usage,
             settled,
             answer,
             wire_seed,
@@ -95,14 +97,12 @@ impl ClaudeBuilder {
                 content: assistant.message().content,
                 stop_reason: Some(stop_reason),
                 stop_details,
-                usage: Usage {
-                    input_tokens: match crate::sim::mutated(
-                        crate::sim::Mutation::ResumeForgetsUsage,
-                    ) {
-                        true => 0,
-                        false => tokens,
-                    },
-                    ..Usage::default()
+                usage: match crate::sim::mutated(crate::sim::Mutation::ResumeForgetsUsage) {
+                    true => Usage::default(),
+                    false => answer_usage.unwrap_or_else(|| Usage {
+                        input_tokens: tokens,
+                        ..Usage::default()
+                    }),
                 },
                 container: container.as_ref().map(|id| serde_json::json!({ "id": id })),
             })),
@@ -152,6 +152,7 @@ impl ClaudeBuilder {
                 previous_message_id,
                 container,
                 unresolved,
+                resumed_usage: open_usage.map(Box::new),
                 ..Conversation::default()
             },
             ..Snapshot::default()
@@ -1316,12 +1317,17 @@ impl State {
         if self.policy.is_some() && self.task_board.is_some() {
             cursor.parallel = false;
         }
+        let resumed_usage = conversation
+            .resumed_usage
+            .take()
+            .filter(|resumed| operation == Some(resumed.0.as_str()));
         if let (Some(policy), Some(operation)) = (&self.policy, operation)
             && let Some(calls) = policy.resumed(operation)
             && !crate::sim::mutated(crate::sim::Mutation::FoldResumeReadmits)
         {
             cursor.prepared = true;
             cursor.index = calls;
+            let mut usage = resumed_usage.as_deref().map(|(_, total, _)| total.clone());
             if let Some(round) = conversation.unresolved.take()
                 && let Some(index) = calls.checked_sub(1)
                 && !crate::sim::mutated(crate::sim::Mutation::UnresolvedReadReportedUnknown)
@@ -1342,9 +1348,19 @@ impl State {
                 );
                 cursor.index = index;
                 cursor.unresolved = Some((index, *round));
+                usage = resumed_usage.as_deref().map(|(_, _, prior)| prior.clone());
+            }
+            if let Some(usage) = usage
+                && !crate::sim::mutated(crate::sim::Mutation::ResumeDropsUsage)
+            {
+                cursor.usage = usage;
             }
             cursor.pending = conversation.packed_messages();
             journal.operation.clone_from(&cursor.operation);
+        } else if let Some((_, total, _)) = resumed_usage.as_deref()
+            && !crate::sim::mutated(crate::sim::Mutation::ResumeDropsUsage)
+        {
+            cursor.usage = total.clone();
         }
         Ok(cursor)
     }

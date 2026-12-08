@@ -121,6 +121,7 @@ pub enum Mutation {
     AckSkipped,
     ResumeEstimatesContext,
     ResumeForgetsUsage,
+    ResumeDropsUsage,
     JournalOnStore,
     ReconcileIgnored,
     FinalAnswerAsked,
@@ -132,7 +133,7 @@ pub enum Mutation {
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 21] = [
+pub const ALL: [Mutation; 22] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -145,6 +146,7 @@ pub const ALL: [Mutation; 21] = [
     Mutation::AckSkipped,
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
+    Mutation::ResumeDropsUsage,
     Mutation::JournalOnStore,
     Mutation::ReconcileIgnored,
     Mutation::FinalAnswerAsked,
@@ -163,6 +165,7 @@ impl Mutation {
             Self::FoldResumeReadmits => "runtime_fold_resume_readmits",
             Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
+            Self::ResumeDropsUsage => "runtime_resume_drops_usage",
             Self::JournalOnStore => "runtime_journal_on_store",
             Self::ReconcileIgnored => "runtime_reconcile_ignored",
             Self::FinalAnswerAsked => "runtime_final_answer_asked",
@@ -191,9 +194,10 @@ impl Mutation {
             | Self::ExecUngated
             | Self::ResumeEstimatesContext
             | Self::ReconcileIgnored => Invariant::D3,
-            Self::FoldResumeReadmits | Self::ResumeForgetsUsage | Self::FinalAnswerAsked => {
-                Invariant::D5
-            }
+            Self::FoldResumeReadmits
+            | Self::ResumeForgetsUsage
+            | Self::ResumeDropsUsage
+            | Self::FinalAnswerAsked => Invariant::D5,
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
             Self::PromptsDropped => Invariant::D2,
@@ -221,6 +225,7 @@ impl Mutation {
             | Self::FoldResumeReadmits
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
+            | Self::ResumeDropsUsage
             | Self::JournalOnStore
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
@@ -238,6 +243,7 @@ impl Mutation {
             Self::FoldResumeReadmits => nanocode::claude::sim::Mutation::FoldResumeReadmits,
             Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
+            Self::ResumeDropsUsage => nanocode::claude::sim::Mutation::ResumeDropsUsage,
             Self::ReconcileIgnored => nanocode::claude::sim::Mutation::FactsReconcileIgnored,
             Self::FinalAnswerAsked => nanocode::claude::sim::Mutation::FinalAnswerAsked,
             Self::ClaudePromptTwice => nanocode::claude::sim::Mutation::FactsAdmittedStale,
@@ -274,6 +280,7 @@ impl Mutation {
             | Self::AckSkipped
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
+            | Self::ResumeDropsUsage
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
@@ -322,6 +329,7 @@ const SEEN_FILLER: u64 = 40 * 1024;
 const SEEN_SMALL: u64 = 3;
 
 type Bodies = Vec<(u64, u64, String)>;
+type Usages = BTreeMap<u64, nanocode::TurnUsage>;
 
 #[derive(Default)]
 struct Shared {
@@ -330,6 +338,7 @@ struct Shared {
     bodies: Atom<Bodies>,
     runs: Atom<BTreeMap<(u64, u64), u64>>,
     published: Atom<BTreeSet<u64>>,
+    usages: Atom<Usages>,
     receipts: Atom<BTreeMap<nanocode_gatelog::Key, String>>,
     recovered: AtomicU64,
     undispatched: AtomicU64,
@@ -777,16 +786,20 @@ async fn session(
                 .await
                 .map_err(|error| format!("acknowledge turn {turn}: {error}"))?;
         }
-        let text = agent
+        let result = agent
             .prompt(PromptRequest::new(prompt(turn)).request_id(&id))
             .await
             .map_err(|error| format!("prompt turn {turn}: {error}"))?
             .result()
             .await
-            .map(|result| result.final_message().to_owned())
             .map_err(|error| format!("turn {turn} result: {error}"))?;
-        if text != DONE {
-            return Err(format!("turn {turn} answered {text:?}"));
+        if result.final_message() != DONE {
+            return Err(format!("turn {turn} answered {:?}", result.final_message()));
+        }
+        if let Some(usage) = result.usage() {
+            shared.usages.update(|usages| {
+                usages.insert(turn, usage.clone());
+            });
         }
         match log
             .finish(&id, TurnState::Completed, &serde_json::Map::new())
@@ -1053,7 +1066,7 @@ fn reference(
     run: &mut Run,
     plan: &Plan,
     clock: &Arc<Clock>,
-) -> Result<(u64, Bodies, Vec<u64>), String> {
+) -> Result<(u64, Bodies, Vec<u64>, Usages), String> {
     let seed = run.seed;
     let shared = plan.shared();
     let live = CrashGates::new(Arc::new(MemoryGates::new()), Crash::Never, &shared);
@@ -1145,6 +1158,7 @@ fn reference(
         live.appends.load(Ordering::Acquire),
         shared.bodies.read(Clone::clone),
         carried,
+        shared.usages.read(Clone::clone),
     ))
 }
 
@@ -1700,7 +1714,7 @@ fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String
         },
     };
     let clock = Clock::new();
-    let (total, live, carried) = reference(run, &plan, &clock)?;
+    let (total, live, carried, live_usages) = reference(run, &plan, &clock)?;
     for at in 0..total {
         for after in [false, true] {
             let plan = Plan {
@@ -1711,7 +1725,7 @@ fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String
             if !after && carried.contains(&at) {
                 run.cover(backend.point("runtime_crash_after_run"));
             }
-            if let Err(error) = trial(run, &plan, &clock, (total, &live), at, after) {
+            if let Err(error) = trial(run, &plan, &clock, (total, &live, &live_usages), at, after) {
                 run.fail(Invariant::D1, format!("runtime: {error}"));
             }
         }
@@ -1723,7 +1737,7 @@ fn trial(
     run: &mut Run,
     plan: &Plan,
     clock: &Arc<Clock>,
-    (total, live): (u64, &Bodies),
+    (total, live, live_usages): (u64, &Bodies, &Usages),
     at: u64,
     after: bool,
 ) -> Result<(), String> {
@@ -1882,6 +1896,22 @@ fn trial(
         (unknown, rerun),
         redecided,
     );
+    if plan.backend == Backend::Claude && !unknown && redecided.is_none() {
+        let reopened_usages = shared.usages.read(Clone::clone);
+        for turn in 0..turns {
+            run.checked(Invariant::D5);
+            if reopened_usages.get(&turn) != live_usages.get(&turn) {
+                run.fail(
+                    Invariant::D5,
+                    format!(
+                        "runtime: turn {turn} reported usage {:?} after reopen, expected {:?}",
+                        reopened_usages.get(&turn),
+                        live_usages.get(&turn),
+                    ),
+                );
+            }
+        }
+    }
     let read = memory.reads().gate_bytes - reads.gate_bytes;
     run.checked(Invariant::D8);
     if read > stored {

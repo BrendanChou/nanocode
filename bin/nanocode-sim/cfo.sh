@@ -756,6 +756,7 @@ default_table='
 1 canary_write_set_runtime_ack_skipped canary:16 --scenario write_set --subject runtime --mutation runtime_ack_skipped
 1 canary_write_set_runtime_resume_estimates_context canary:16 --scenario write_set --subject runtime --mutation runtime_resume_estimates_context
 1 canary_write_set_runtime_resume_forgets_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_forgets_usage
+1 canary_write_set_runtime_resume_drops_usage canary:16 --scenario write_set --subject runtime --mutation runtime_resume_drops_usage
 1 canary_write_set_runtime_journal_on_store canary:16 --scenario write_set --subject runtime --mutation runtime_journal_on_store
 1 canary_write_set_runtime_reconcile_ignored canary:16 --scenario write_set --subject runtime --mutation runtime_reconcile_ignored
 1 canary_write_set_runtime_final_answer_asked canary:16 --scenario write_set --subject runtime --mutation runtime_final_answer_asked

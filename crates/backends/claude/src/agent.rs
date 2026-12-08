@@ -247,7 +247,7 @@ pub(crate) fn bound_tool_result(
     }
 }
 
-fn add_usage(total: &mut Usage, usage: &Usage) {
+pub(crate) fn add_usage(total: &mut Usage, usage: &Usage) {
     let first = total.input_tokens == 0
         && total.cache_read_input_tokens == 0
         && total.cache_creation_input_tokens == 0
@@ -3282,6 +3282,8 @@ struct Conversation {
     deferred: Option<durable::Deferred>,
     #[serde(skip)]
     unresolved: Option<Box<crate::MessageResponse>>,
+    #[serde(skip)]
+    resumed_usage: Option<Box<(String, Usage, Usage)>>,
     #[serde(skip)]
     summary_refused: bool,
 }
@@ -8766,6 +8768,8 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         effort: Some(crate::Effort::Max),
         summary: None,
         tokens: 0,
+        open_usage: None,
+        answer_usage: None,
         settled: false,
         answer: None,
         wire_seed: None,

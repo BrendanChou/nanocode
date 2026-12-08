@@ -744,9 +744,10 @@ impl State {
             return Ok(());
         };
         let tasks = self.standing_tasks()?;
-        let lasting = facts
+        let mut lasting = facts
             .read(move |fold| fold.lasting(rapid, course, tasks))
             .await?;
+        lasting.turn = (!turn.is_empty()).then(|| turn.to_owned());
         let decision = ClaudeDecision::Compacted {
             messages: self.typed_messages(replacement).await?,
             container: container.map(str::to_owned),

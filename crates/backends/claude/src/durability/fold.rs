@@ -21,7 +21,7 @@ mod wire_text;
 use crate::agent::RenderPolicy;
 use crate::{
     ContentBlock, FrozenWireProfile, Message, MessageResponse, MessagesRequest, Role, StopReason,
-    ToolResultContent,
+    ToolResultContent, Usage,
 };
 pub(crate) use cold_section::FoldCold;
 
@@ -2271,6 +2271,8 @@ pub struct ClaudeFold {
     phase: Phase,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<Open>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_usage: Option<(String, Usage)>,
     #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
     course: ClaudeCourse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2314,11 +2316,25 @@ pub(crate) struct PendingSteer {
     pub(crate) after: u32,
 }
 
+const fn usage_is_empty(usage: &Usage) -> bool {
+    usage.input_tokens == 0
+        && usage.cache_read_input_tokens == 0
+        && usage.cache_creation_input_tokens == 0
+        && usage.output_tokens == 0
+        && usage.cache_creation.is_none()
+        && usage.cost.is_none()
+        && usage.estimated_cost.is_none()
+        && usage.iterations.is_empty()
+        && usage.hedge_input_tokens == 0
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct Answered {
     at: usize,
     tools: bool,
     tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<Usage>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     coursed: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2338,6 +2354,10 @@ struct Open {
     calls: u32,
     #[serde(default, skip_serializing_if = "is_zero")]
     anchor: u64,
+    #[serde(default, skip_serializing_if = "usage_is_empty")]
+    usage: Usage,
+    #[serde(default, skip_serializing_if = "usage_is_empty")]
+    prior_usage: Usage,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
@@ -2350,6 +2370,10 @@ pub struct Lasting {
     abandoned: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     open: Option<Open>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prepared_usage: Option<(String, Usage)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) turn: Option<String>,
     #[serde(default, skip_serializing_if = "ClaudeCourse::is_initial")]
     course: ClaudeCourse,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2373,6 +2397,8 @@ pub(crate) struct Restored {
     pub(crate) effort: Option<crate::Effort>,
     pub(crate) summary: Option<String>,
     pub(crate) tokens: u64,
+    pub(crate) open_usage: Option<(String, Usage, Usage)>,
+    pub(crate) answer_usage: Option<Usage>,
     pub(crate) settled: bool,
     pub(crate) answer: Option<(StopReason, Option<Value>)>,
     pub(crate) wire_seed: Option<Arc<[u8]>>,
@@ -2554,6 +2580,13 @@ impl DurableFold for ClaudeFold {
                 if self.open.as_ref().is_some_and(|open| open.turn == turn) {
                     self.open = None;
                 }
+                if self
+                    .prepared_usage
+                    .as_ref()
+                    .is_some_and(|(prepared, _)| prepared == &turn)
+                {
+                    self.prepared_usage = None;
+                }
                 Ok(())
             }
             Fact::Marker(_) => Ok(()),
@@ -2717,6 +2750,7 @@ impl ClaudeFold {
             abandoned: self.abandoned.clone(),
             phase: self.phase.clone(),
             open: self.open.clone(),
+            prepared_usage: self.prepared_usage.clone(),
             course: self.course.clone(),
             tasks: self.tasks.clone(),
             code_calls: self.code_calls.clone(),
@@ -3514,6 +3548,23 @@ impl ClaudeFold {
                 .and_then(|config| config.effort),
             summary: self.summary(),
             tokens: self.answered.as_ref().map_or(0, |answered| answered.tokens),
+            open_usage: self
+                .prepared_usage
+                .as_ref()
+                .map(|(turn, usage)| (turn.clone(), usage.clone(), usage.clone()))
+                .or_else(|| {
+                    self.open.as_ref().map(|open| {
+                        (
+                            open.turn.clone(),
+                            open.usage.clone(),
+                            open.prior_usage.clone(),
+                        )
+                    })
+                }),
+            answer_usage: self
+                .answered
+                .as_ref()
+                .and_then(|answered| answered.usage.clone()),
             settled: self.settled(),
             answer: self
                 .final_answer()
@@ -3592,6 +3643,8 @@ impl ClaudeFold {
             nested: self.nested.clone(),
             abandoned: self.abandoned.clone(),
             open: self.open.clone(),
+            prepared_usage: self.prepared_usage.clone(),
+            turn: None,
             course,
             tasks,
             code_calls: self.code_calls.clone(),
@@ -3604,6 +3657,8 @@ impl ClaudeFold {
             nested,
             abandoned,
             open,
+            prepared_usage,
+            turn: _,
             course,
             tasks,
             code_calls,
@@ -3615,6 +3670,7 @@ impl ClaudeFold {
         self.nested = nested;
         self.abandoned = abandoned;
         self.open = open;
+        self.prepared_usage = prepared_usage;
         self.course = course;
         self.tasks = tasks;
         self.code_calls = code_calls;
@@ -3819,10 +3875,18 @@ impl ClaudeFold {
                 .as_ref()
                 .is_none_or(|open| open.turn != input.turn)
             {
+                let initial = self
+                    .prepared_usage
+                    .take()
+                    .filter(|(turn, _)| turn == &input.turn)
+                    .map(|(_, usage)| usage)
+                    .unwrap_or_default();
                 self.open = Some(Open {
                     turn: input.turn.clone(),
                     calls: 0,
                     anchor: self.context(),
+                    prior_usage: initial.clone(),
+                    usage: initial,
                 });
             }
             return self.backend(seq, &decision);
@@ -3889,6 +3953,55 @@ impl ClaudeFold {
         }
     }
 
+    fn priced(&self, response: &MessageResponse) -> Usage {
+        let mut usage = response.usage.clone();
+        if usage.estimated_cost.is_none() {
+            let (template_model, speed, ttl) =
+                self.template
+                    .as_ref()
+                    .map_or((None, None, None), |template| {
+                        (
+                            Some(template.request.model.as_str()),
+                            template.request.speed,
+                            template
+                                .request
+                                .cache_control
+                                .as_ref()
+                                .and_then(|control| control.ttl),
+                        )
+                    });
+            let model = response
+                .model
+                .parse::<nanocode_agent_core::ClaudeModel>()
+                .ok()
+                .or_else(|| template_model.and_then(|model| model.parse().ok()));
+            usage.estimated_cost = model.and_then(|model| {
+                model.estimate_cost(usage.tokens(ttl), speed == Some(crate::Speed::Fast))
+            });
+        }
+        usage
+    }
+
+    fn record_compaction_usage(&mut self, turn: &str, usage: &Usage) {
+        if let Some(open) = &mut self.open
+            && open.turn == turn
+        {
+            crate::agent::add_usage(&mut open.usage, usage);
+            open.prior_usage = open.usage.clone();
+        } else if !turn.is_empty() {
+            match &mut self.prepared_usage {
+                Some((prepared, total)) if prepared == turn => {
+                    crate::agent::add_usage(total, usage);
+                }
+                slot => {
+                    let mut total = Usage::default();
+                    crate::agent::add_usage(&mut total, usage);
+                    *slot = Some((turn.to_owned(), total));
+                }
+            }
+        }
+    }
+
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
         if let Some(content) = &out.content {
             return self.referred(seq, out.response, content);
@@ -3898,11 +4011,11 @@ impl ClaudeFold {
             return Err(rejected(seq, "a Claude response role is not assistant"));
         }
         self.carried(&response.id, response.container.as_ref());
+        let usage = self.priced(&response);
         match std::mem::take(&mut self.phase) {
             Phase::Ready => {
                 self.continuing = false;
                 self.rounds = self.rounds.saturating_add(1);
-                let usage = &response.usage;
                 self.answered = Some(Answered {
                     at: self.messages.len(),
                     tools: response
@@ -3914,6 +4027,7 @@ impl ClaudeFold {
                         .saturating_add(usage.cache_read_input_tokens)
                         .saturating_add(usage.cache_creation_input_tokens)
                         .saturating_add(usage.output_tokens),
+                    usage: Some(usage.clone()),
                     coursed: false,
                     stop: response.stop_reason,
                     stop_details: response.stop_details,
@@ -3922,11 +4036,17 @@ impl ClaudeFold {
                     && open.turn == out.turn
                 {
                     open.calls += 1;
+                    open.prior_usage = open.usage.clone();
+                    crate::agent::add_usage(&mut open.usage, &usage);
                 }
                 self.answer(seq, response.content);
                 Ok(())
             }
-            Phase::Compacting { retained } => self.compacted(seq, retained, &response.content),
+            Phase::Compacting { retained } => {
+                self.compacted(seq, retained, &response.content)?;
+                self.record_compaction_usage(&out.turn, &usage);
+                Ok(())
+            }
             Phase::Replacing {
                 messages,
                 container,
@@ -3938,9 +4058,16 @@ impl ClaudeFold {
                         .map(|message| self.kept(message))
                         .collect(),
                 );
+                let compaction_turn = lasting.turn.clone();
                 self.reset_cold();
                 self.container = container;
                 self.last(*lasting);
+                let turn = if out.turn.is_empty() {
+                    compaction_turn.as_deref().unwrap_or("")
+                } else {
+                    out.turn.as_str()
+                };
+                self.record_compaction_usage(turn, &usage);
                 Ok(())
             }
             phase @ Phase::Tools { .. } => {
