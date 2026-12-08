@@ -49,6 +49,7 @@ enum Shape {
 }
 
 const SEND_MS: u64 = 50;
+const SEND_NS: u64 = SEND_MS * 1_000_000;
 const RATE_LIMIT: Fault = Fault {
     status: StatusCode::TOO_MANY_REQUESTS,
     body: r#"{"error":{"message":"rate limit"}}"#,
@@ -56,17 +57,22 @@ const RATE_LIMIT: Fault = Fault {
 };
 const UNAVAILABLE: Fault = Fault {
     status: StatusCode::SERVICE_UNAVAILABLE,
-    body: r#"{"error":{"message":"unavailable","status":"UNAVAILABLE"}}"#,
+    body: concat!(
+        r#"{"error":{"message":"unavailable","status":"UNAVAILABLE","details":["#,
+        r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","reason":"OTHER"},"#,
+        r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","#,
+        r#""reason":"MODEL_CAPACITY_EXHAUSTED"}]}}"#,
+    ),
     error: "Gemini API returned 503: unavailable",
 };
 const OVERLOADED: Fault = Fault {
     status: StatusCode::SERVICE_UNAVAILABLE,
     body: concat!(
         r#"{"error":{"message":"capacity exhausted","status":"UNAVAILABLE","details":["#,
-        r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","message":"busy"},"#,
+        r#"{"@type":"type.googleapis.com/google.rpc.LocalizedMessage","#,
+        r#""reason":"OTHER","message":"busy"},"#,
         r#"{"@type":"type.googleapis.com/google.rpc.ErrorInfo","#,
-        r#""reason":"MODEL_CAPACITY_EXHAUSTED"}"#,
-        r#"]}}"#,
+        r#""reason":"MODEL_CAPACITY_EXHAUSTED"}]}}"#,
     ),
     error: "Gemini API returned 503: capacity exhausted",
 };
@@ -82,30 +88,31 @@ const BAD_REQUEST: Fault = Fault {
 };
 const RATE_LIMIT_HINT: &str = "after nanocode's retries";
 const SERVICE_DISABLED_HINT: &str = "generativelanguage.googleapis.com";
-const RATE_LIMIT_DELAYS_NS: [u64; 4] = [1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000];
+const RETRY_DELAYS_NS: [u64; 4] = [1_000_000_000, 2_000_000_000, 4_000_000_000, 8_000_000_000];
 const SERVICE_DISABLED_DELAYS_NS: [u64; 2] = [5_000_000_000, 15_000_000_000];
 const RECOVER_EXPECT: [RetryExpect; 3] = [
     RetryExpect {
         class: "http_rate_limit",
         cause: "rate_limit",
         error: RATE_LIMIT.error,
-        delay_ns: RATE_LIMIT_DELAYS_NS[0],
+        delay_ns: RETRY_DELAYS_NS[0],
     },
     RetryExpect {
         class: "http_server",
         cause: "server",
         error: UNAVAILABLE.error,
-        delay_ns: RATE_LIMIT_DELAYS_NS[1],
+        delay_ns: RETRY_DELAYS_NS[1],
     },
     RetryExpect {
         class: "http_overloaded",
         cause: "overloaded",
         error: OVERLOADED.error,
-        delay_ns: RATE_LIMIT_DELAYS_NS[2],
+        delay_ns: RETRY_DELAYS_NS[2],
     },
 ];
 
 struct RetrySender {
+    lead_ok: usize,
     faults: &'static [Fault],
     clock: Arc<Clock>,
     sends: Atom<Vec<u64>>,
@@ -113,7 +120,12 @@ struct RetrySender {
 
 impl RetrySender {
     fn new(faults: &'static [Fault], clock: &Arc<Clock>) -> Arc<Self> {
+        Self::with_lead_ok(0, faults, clock)
+    }
+
+    fn with_lead_ok(lead_ok: usize, faults: &'static [Fault], clock: &Arc<Clock>) -> Arc<Self> {
         Arc::new(Self {
+            lead_ok,
             faults,
             clock: Arc::clone(clock),
             sends: Atom::new(Vec::new()),
@@ -137,7 +149,10 @@ impl layer::Sender for RetrySender {
                 index
             });
             nanocode_platform::sleep(Duration::from_millis(SEND_MS)).await;
-            match self.faults.get(index).copied() {
+            match index
+                .checked_sub(self.lead_ok)
+                .and_then(|offset| self.faults.get(offset).copied())
+            {
                 Some(fault) => Ok(Response::new(
                     fault.status,
                     HeaderMap::new(),
@@ -307,11 +322,12 @@ fn check_retry_event(
     index: usize,
     observed: &ObservedRetry,
     expect: RetryExpect,
+    prev_send: u64,
     next_send: u64,
 ) -> Result<(), String> {
     if observed.cause != expect.cause {
         return Err(format!(
-            "antigravity_overload_as_server: retry {index} expected cause {}, got {}",
+            "retry {index}: expected cause {}, got {}",
             expect.cause, observed.cause
         ));
     }
@@ -319,6 +335,13 @@ fn check_retry_event(
         return Err(format!(
             "retry {index}: next send at {next_send}ns did not wait {}ns after {}ns",
             expect.delay_ns, observed.observed_ns
+        ));
+    }
+    let expected_interval = SEND_NS.saturating_add(expect.delay_ns);
+    let actual_interval = next_send.saturating_sub(prev_send);
+    if actual_interval != expected_interval {
+        return Err(format!(
+            "retry {index}: send interval {actual_interval}ns != expected {expected_interval}ns"
         ));
     }
     let value: Value = serde_json::from_str(observed.payload.get())
@@ -331,7 +354,7 @@ fn check_retry_event(
     }
     if value["error"].as_str() != Some(expect.error) {
         return Err(format!(
-            "antigravity_retry_hint_kept: retry {index}: expected error {:?}, got {:?}",
+            "retry {index}: expected error {:?}, got {:?}",
             expect.error, value["error"]
         ));
     }
@@ -356,10 +379,13 @@ fn check_retry_events(
     if retry_sends.len() != count {
         return Err(format!("expected {} sends, got {}", count + 1, sends.len()));
     }
-    for (index, ((expect, observed), &next_send)) in
-        expected.zip(retrying).zip(retry_sends).enumerate()
+    for (index, ((expect, observed), pair)) in
+        expected.zip(retrying).zip(sends.windows(2)).enumerate()
     {
-        check_retry_event(index, observed, expect, next_send)?;
+        let [prev_send, next_send] = *pair else {
+            return Err(format!("retry {index}: missing send pair"));
+        };
+        check_retry_event(index, observed, expect, prev_send, next_send)?;
     }
     Ok(())
 }
@@ -417,8 +443,7 @@ fn check_recover(
     ];
     if trace.steps != expected_steps {
         return Err(format!(
-            "antigravity_retry_attempt_lost: expected steps {expected_steps:?}, \
-             got {:?}",
+            "expected steps {expected_steps:?}, got {:?}",
             trace.steps
         ));
     }
@@ -436,7 +461,7 @@ fn check_recover(
     }
     check_recover_timing(
         trace.timing.as_ref(),
-        RATE_LIMIT_DELAYS_NS[0] + RATE_LIMIT_DELAYS_NS[1] + RATE_LIMIT_DELAYS_NS[2],
+        RETRY_DELAYS_NS[0] + RETRY_DELAYS_NS[1] + RETRY_DELAYS_NS[2],
     )
 }
 
@@ -550,6 +575,34 @@ async fn exhaust(clock: Arc<Clock>, media: &Media, spec: ExhaustSpec) -> Result<
     u64::try_from(spec.faults.len()).map_err(|error| format!("send count overflow: {error}"))
 }
 
+async fn warmup_call(
+    agent: &nanocode::Agent,
+    events: &mut nanocode::AgentEvents,
+    clock: &Clock,
+    retries: &mut ModelRetries,
+) -> Result<(), String> {
+    let (outcome, trace) =
+        run_turn(agent, events, clock, "antigravity-retry-warmup", retries).await?;
+    let done = outcome.map_err(|error| format!("warmup result: {error}"))?;
+    if done.final_message != DONE {
+        return Err(format!(
+            "warmup expected {DONE:?}, got {:?}",
+            done.final_message
+        ));
+    }
+    let expected = [
+        CallStep::Started(0),
+        CallStep::Completed {
+            index: 0,
+            attempt: 1,
+        },
+    ];
+    if trace.steps != expected || !trace.retrying.is_empty() || !trace.settled.is_empty() {
+        return Err(format!("unexpected warmup trace: steps={:?}", trace.steps));
+    }
+    Ok(())
+}
+
 async fn cancel_during_backoff(
     agent: &nanocode::Agent,
     events: &mut nanocode::AgentEvents,
@@ -557,6 +610,7 @@ async fn cancel_during_backoff(
     sender: &RetrySender,
     retries: &mut ModelRetries,
 ) -> Result<u32, String> {
+    let sends_before = sender.count();
     let handle = agent
         .prompt(PromptRequest::new(PROMPT).request_id("antigravity-retry-cancel"))
         .await
@@ -597,7 +651,7 @@ async fn cancel_during_backoff(
             trace.settled
         ));
     }
-    if sender.count() != 1 {
+    if sender.count() != sends_before + 1 {
         return Err(format!(
             "cancel did not land in backoff: sends={}",
             sender.count()
@@ -609,38 +663,13 @@ async fn cancel_during_backoff(
     }
 }
 
-async fn cancelled_then_reused(
-    clock: Arc<Clock>,
-    media: &Media,
+fn check_reused(
     expect: ReusedExpect,
-) -> Result<u64, String> {
-    let faults: &'static [Fault] = match expect {
-        ReusedExpect::Success => &[RATE_LIMIT],
-        ReusedExpect::BadRequest => &[RATE_LIMIT, BAD_REQUEST],
-    };
-    let sender = RetrySender::new(faults, &clock);
-    let (agent, mut events) = open_agent(media, &sender).await?;
-    let mut retries = ModelRetries::default();
-    let first_index =
-        cancel_during_backoff(&agent, &mut events, &clock, &sender, &mut retries).await?;
-    let (outcome, trace) = run_turn(
-        &agent,
-        &mut events,
-        &clock,
-        "antigravity-retry-reused",
-        &mut retries,
-    )
-    .await?;
-    agent
-        .shutdown()
-        .await
-        .map_err(|error| format!("shutdown: {error}"))?;
-    if sender.count() != 2 {
-        return Err(format!(
-            "expected 2 total sends across cancel + reuse, got {}",
-            sender.count()
-        ));
-    }
+    first_index: u32,
+    outcome: nanocode_agent_core::Result<nanocode::TurnResult>,
+    trace: &TurnTrace,
+    retries: &ModelRetries,
+) -> Result<(), String> {
     let expected_terminal = match (expect, outcome) {
         (ReusedExpect::Success, Ok(done)) if done.final_message == DONE => CallStep::Completed {
             index: first_index,
@@ -672,7 +701,53 @@ async fn cancelled_then_reused(
             retries.exhausted()
         ));
     }
-    Ok(2)
+    Ok(())
+}
+
+async fn cancelled_then_reused(
+    clock: Arc<Clock>,
+    media: &Media,
+    expect: ReusedExpect,
+) -> Result<u64, String> {
+    let (expected_index, faults): (u32, &'static [Fault]) = match expect {
+        ReusedExpect::Success => (0, &[RATE_LIMIT]),
+        ReusedExpect::BadRequest => (1, &[RATE_LIMIT, BAD_REQUEST]),
+    };
+    let lead_ok = usize::try_from(expected_index).map_err(|error| error.to_string())?;
+    let sender = RetrySender::with_lead_ok(lead_ok, faults, &clock);
+    let (agent, mut events) = open_agent(media, &sender).await?;
+    let mut retries = ModelRetries::default();
+    if lead_ok > 0 {
+        warmup_call(&agent, &mut events, &clock, &mut retries).await?;
+    }
+    let first_index =
+        cancel_during_backoff(&agent, &mut events, &clock, &sender, &mut retries).await?;
+    if first_index != expected_index {
+        return Err(format!(
+            "expected cancelled call_index {expected_index}, got {first_index}"
+        ));
+    }
+    let (outcome, trace) = run_turn(
+        &agent,
+        &mut events,
+        &clock,
+        "antigravity-retry-reused",
+        &mut retries,
+    )
+    .await?;
+    agent
+        .shutdown()
+        .await
+        .map_err(|error| format!("shutdown: {error}"))?;
+    let expected_sends = lead_ok + 2;
+    if sender.count() != expected_sends {
+        return Err(format!(
+            "expected {expected_sends} total sends, got {}",
+            sender.count()
+        ));
+    }
+    check_reused(expect, first_index, outcome, &trace, &retries)?;
+    u64::try_from(expected_sends).map_err(|error| format!("send count overflow: {error}"))
 }
 
 async fn run(shape: Shape, clock: Arc<Clock>, media: &Media) -> Result<u64, String> {
@@ -686,7 +761,7 @@ async fn run(shape: Shape, clock: Arc<Clock>, media: &Media) -> Result<u64, Stri
                     faults: &[RATE_LIMIT; 5],
                     class: "http_rate_limit",
                     cause: "rate_limit",
-                    delays_ns: &RATE_LIMIT_DELAYS_NS,
+                    delays_ns: &RETRY_DELAYS_NS,
                     retryable: true,
                     hint: RATE_LIMIT_HINT,
                 },
