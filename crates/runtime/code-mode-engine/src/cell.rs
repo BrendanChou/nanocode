@@ -846,6 +846,13 @@ impl ExecutionState {
                     None if meta.is_function => Value::Object(serde_json::Map::new()),
                     None => Value::Null,
                 };
+                if let Some(schema) = meta.schema(&tools.tools)
+                    && let Err(reason) = schema.validate_root(&input)
+                {
+                    return Err(Throw::type_error(format!(
+                        "Invalid arguments for tool {name}: {reason}"
+                    )));
+                }
                 (meta.tool_name.clone(), input)
             } else if let Some((prefix, method)) = split_mcp_deferred(name)
                 && let Some(caller) = tools.mcp_callers.get(prefix)
@@ -1201,6 +1208,26 @@ fn divergence(position: usize, found: Option<&JournalEntry>, wanted: &JournalEnt
 struct ToolMeta {
     tool_name: String,
     is_function: bool,
+    raw_index: usize,
+    input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
+}
+
+impl ToolMeta {
+    #[inline]
+    fn schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
+        if !self.is_function {
+            return None;
+        }
+        self.input_schema
+            .get_or_init(|| {
+                tools
+                    .get(self.raw_index)
+                    .and_then(|tool| tool.get("input_schema"))
+                    .and_then(crate::schema::CompiledSchema::compile)
+                    .map(Box::new)
+            })
+            .as_deref()
+    }
 }
 
 fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
@@ -1231,7 +1258,7 @@ impl CellTools {
     pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
         let mut by_name = HashMap::with_capacity(tools.len());
         let mut mcp_callers = HashMap::new();
-        for tool in tools.iter() {
+        for (raw_index, tool) in tools.iter().enumerate() {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -1253,6 +1280,8 @@ impl CellTools {
                 ToolMeta {
                     tool_name,
                     is_function,
+                    raw_index,
+                    input_schema: OnceLock::new(),
                 },
             );
         }
@@ -1262,6 +1291,12 @@ impl CellTools {
             by_name,
             mcp_callers,
         })
+    }
+
+    pub(crate) fn schema_for(&self, name: &str) -> Option<(&crate::schema::CompiledSchema, bool)> {
+        let meta = self.by_name.get(name)?;
+        let schema = meta.schema(&self.tools)?;
+        Some((schema, meta.is_function))
     }
 
     fn definitions(&self) -> Result<&str, String> {

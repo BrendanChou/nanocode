@@ -607,6 +607,15 @@ impl EmbeddedHost {
         interrupt: Interrupt,
     ) -> Result<(), String> {
         self.machine = None;
+        if let Err(message) = crate::precheck::precheck_source(source, &tools) {
+            self.state.begin(execution_id, stored, tools, journaling);
+            self.state.send(RuntimeEvent::Error {
+                cell_id: execution_id,
+                message,
+                stored: HashMap::new(),
+            });
+            return Ok(());
+        }
         let prepared = prepared(&tools, prelude.as_ref());
         self.state.begin(execution_id, stored, tools, journaling);
         let prepared = match prepared {
