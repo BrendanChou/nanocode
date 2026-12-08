@@ -6,6 +6,8 @@ mod host;
 mod image;
 mod journal;
 mod memory;
+mod precheck;
+mod schema;
 mod setup;
 pub mod sim;
 

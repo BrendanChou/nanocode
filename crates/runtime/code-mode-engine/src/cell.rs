@@ -226,6 +226,7 @@ pub(crate) struct Prepared {
     tools: Weak<CellTools>,
     definitions: Box<str>,
     prelude: Option<Arc<str>>,
+    prelude_in_cell: bool,
     snapshot: Snapshot,
     spares: Box<[Slot<Instance>]>,
 }
@@ -254,6 +255,10 @@ pub fn cell_memory() -> usize {
 }
 
 impl Prepared {
+    pub(crate) fn check_unbound_globals(&self) -> bool {
+        !self.prelude_in_cell
+    }
+
     pub(crate) fn instance(&self) -> Result<Instance, djs_embed::Error> {
         let memory = CELL_MEMORY.load(Ordering::Relaxed);
         match self.spare().filter(|spare| spare.limits().memory == memory) {
@@ -288,10 +293,13 @@ impl Prepared {
     }
 }
 
-fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapshot, Unprepared> {
+fn with_prelude(
+    tools: &CellTools,
+    prelude: Option<&Arc<str>>,
+) -> Result<(Snapshot, bool), Unprepared> {
     static IN_CELL: OnceLock<Atom<Vec<Weak<str>>>> = OnceLock::new();
     let Some(prelude) = prelude else {
-        return build(tools, None, PreludeRuns::InCell);
+        return build(tools, None, PreludeRuns::InCell).map(|snapshot| (snapshot, false));
     };
     let in_cell = IN_CELL.get_or_init(Atom::default);
     let known = in_cell.read(|preludes| {
@@ -302,7 +310,7 @@ fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapsho
     });
     if !known {
         match build(tools, Some(prelude), PreludeRuns::AtSetup) {
-            Ok(snapshot) => return Ok(snapshot),
+            Ok(snapshot) => return Ok((snapshot, false)),
             Err(Unprepared::Prelude(message)) => return Err(Unprepared::Prelude(message)),
             Err(Unprepared::Bootstrap(_)) => in_cell.update(|preludes| {
                 preludes.retain(|known| known.strong_count() > 0);
@@ -310,7 +318,7 @@ fn with_prelude(tools: &CellTools, prelude: Option<&Arc<str>>) -> Result<Snapsho
             }),
         }
     }
-    build(tools, Some(prelude), PreludeRuns::InCell)
+    build(tools, Some(prelude), PreludeRuns::InCell).map(|snapshot| (snapshot, true))
 }
 
 pub(crate) fn prepared(
@@ -332,6 +340,7 @@ pub(crate) fn prepared(
             tools: Weak::new(),
             definitions: Box::from(""),
             prelude: None,
+            prelude_in_cell: false,
             snapshot,
             spares: (0..spares).map(|_| Slot::default()).collect(),
         });
@@ -366,7 +375,7 @@ pub(crate) fn prepared(
         }
         None => {}
     }
-    let snapshot = with_prelude(tools, prelude)?;
+    let (snapshot, prelude_in_cell) = with_prelude(tools, prelude)?;
     let spares = if snapshot.is_stored() {
         0
     } else {
@@ -376,6 +385,7 @@ pub(crate) fn prepared(
         tools: Arc::downgrade(tools),
         definitions: defs.to_owned().into_boxed_str(),
         prelude: prelude.cloned(),
+        prelude_in_cell,
         snapshot,
         spares: (0..spares).map(|_| Slot::default()).collect(),
     });
@@ -846,6 +856,13 @@ impl ExecutionState {
                     None if meta.is_function => Value::Object(serde_json::Map::new()),
                     None => Value::Null,
                 };
+                if let Some(schema) = meta.schema(&tools.tools)
+                    && let Err(reason) = schema.validate_root(&input)
+                {
+                    return Err(Throw::type_error(format!(
+                        "Invalid arguments for tool {name}: {reason}"
+                    )));
+                }
                 (meta.tool_name.clone(), input)
             } else if let Some((prefix, method)) = split_mcp_deferred(name)
                 && let Some(caller) = tools.mcp_callers.get(prefix)
@@ -1201,6 +1218,26 @@ fn divergence(position: usize, found: Option<&JournalEntry>, wanted: &JournalEnt
 struct ToolMeta {
     tool_name: String,
     is_function: bool,
+    raw_index: usize,
+    input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
+}
+
+impl ToolMeta {
+    #[inline]
+    fn schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
+        if !self.is_function {
+            return None;
+        }
+        self.input_schema
+            .get_or_init(|| {
+                tools
+                    .get(self.raw_index)
+                    .and_then(|tool| tool.get("input_schema"))
+                    .and_then(crate::schema::CompiledSchema::compile)
+                    .map(Box::new)
+            })
+            .as_deref()
+    }
 }
 
 fn split_mcp_deferred(name: &str) -> Option<(&str, &str)> {
@@ -1231,7 +1268,7 @@ impl CellTools {
     pub fn shared(tools: Arc<[Arc<Value>]>) -> Result<Self, String> {
         let mut by_name = HashMap::with_capacity(tools.len());
         let mut mcp_callers = HashMap::new();
-        for tool in tools.iter() {
+        for (raw_index, tool) in tools.iter().enumerate() {
             let Some(name) = tool.get("name").and_then(Value::as_str) else {
                 continue;
             };
@@ -1253,6 +1290,8 @@ impl CellTools {
                 ToolMeta {
                     tool_name,
                     is_function,
+                    raw_index,
+                    input_schema: OnceLock::new(),
                 },
             );
         }
@@ -1262,6 +1301,12 @@ impl CellTools {
             by_name,
             mcp_callers,
         })
+    }
+
+    pub(crate) fn schema_for(&self, name: &str) -> Option<(&crate::schema::CompiledSchema, bool)> {
+        let meta = self.by_name.get(name)?;
+        let schema = meta.schema(&self.tools)?;
+        Some((schema, meta.is_function))
     }
 
     fn definitions(&self) -> Result<&str, String> {

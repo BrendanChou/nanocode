@@ -259,6 +259,7 @@ mod instance;
 mod module;
 mod park;
 mod snapshot;
+mod unbound;
 mod value;
 
 pub use data::Data;
