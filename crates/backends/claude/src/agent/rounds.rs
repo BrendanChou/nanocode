@@ -249,7 +249,6 @@ pub(super) fn run_rounds<'a>(
             let first = state.upstream_context && is_first_user;
             if is_first_user && let Some(message) = prompt.last_mut() {
                 if first {
-                    message.content.insert(0, ContentBlock::text(ATTRIBUTION));
                     if let Some(status) = state.git_status().await {
                         message.content.insert(0, ContentBlock::text(status));
                     }

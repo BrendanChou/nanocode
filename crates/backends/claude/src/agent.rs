@@ -5271,7 +5271,6 @@ struct ResponseContext<'a> {
     stamp: Option<crate::WireStamp>,
 }
 const DEVELOPER_NOTICE_OPEN: &str = "<system-reminder>\n";
-const ATTRIBUTION: &str = "<system-reminder>\nAttribution for git commits and pull requests you create from here on (this replaces Claude Code's own earlier attribution guidance, such as a previous copy of this reminder; the user's own instructions about these lines, such as a CLAUDE.md or memory rule, take precedence over this reminder, but do not add attribution lines this reminder leaves out):\n- End git commit messages with:\nCo-Authored-By: Claude Code <noreply@anthropic.com>\n- End pull request descriptions with:\n\u{1f916} Generated with [Claude Code](https://claude.com/claude-code)\n</system-reminder>\n";
 const REFUSAL_RECOVERY: &str = "Your response above was stopped by a safety classifier \u{2014} this is not a tool or API error. The rest of it was withheld, and tool calls in it that had not finished did not run. Do not produce that content again, even reworded.";
 const REFUSAL_CONTINUATION: &str = "Your previous response was also stopped by a safety classifier. Continue the task: do the parts of it that you can do, take a different approach where one exists, and state plainly any part that you will not do.";
 const OUTPUT_LIMIT_CONTINUATION: &str = "Output token limit hit. Resume directly \u{2014} no apology, no recap of what you were doing. Pick up mid-thought if that is where the cut happened. Break remaining work into smaller pieces.";
