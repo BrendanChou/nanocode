@@ -12,6 +12,18 @@ use crate::{
 
 const BILLING_HEADER_PREFIX: &str = "x-anthropic-billing-header:";
 const REASONING_SIGNATURE_PREFIX: &str = "nc_openai_reasoning:";
+const OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH: usize = 64;
+
+fn clamp_prompt_cache_key(session_id: &str) -> &str {
+    if session_id.len() <= OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH {
+        return session_id;
+    }
+    let mut end = OPENAI_PROMPT_CACHE_KEY_MAX_LENGTH;
+    while !session_id.is_char_boundary(end) {
+        end -= 1;
+    }
+    &session_id[..end]
+}
 const SERVER_TOOL_PREFIXES: [&str; 6] = [
     "web_search_",
     "web_fetch_",
@@ -130,7 +142,7 @@ pub fn build_request_body(
     if !session_id.is_empty() {
         body.insert(
             "prompt_cache_key".to_owned(),
-            Value::String(session_id.to_owned()),
+            Value::String(clamp_prompt_cache_key(session_id).to_owned()),
         );
     }
     apply_reasoning_fields(&mut body, &req, model, thinking_disabled);
@@ -1529,5 +1541,27 @@ mod tests {
                 assert_eq!(body["include"], json!(["reasoning.encrypted_content"]));
             }
         }
+    }
+
+    #[test]
+    fn prompt_cache_key_clamps_to_64_bytes_on_utf8_boundary() {
+        let req = json!({
+            "model": "gpt-6.2-astra",
+            "max_tokens": 16_384,
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let raw = serde_json::to_vec(&req).expect("serialize request");
+        let long_ascii = "a".repeat(90);
+        let built = build_request_body(&raw, &long_ascii, false).expect("request body builds");
+        let body: Value = serde_json::from_slice(&built).expect("parse built body");
+        assert_eq!(body["prompt_cache_key"].as_str().map(str::len), Some(64));
+
+        let mut utf8_boundary = "x".repeat(63);
+        utf8_boundary.push('é');
+        utf8_boundary.push_str("tail");
+        let built_utf8 =
+            build_request_body(&raw, &utf8_boundary, false).expect("utf8 request body builds");
+        let body_utf8: Value = serde_json::from_slice(&built_utf8).expect("parse utf8 body");
+        assert_eq!(body_utf8["prompt_cache_key"], "x".repeat(63));
     }
 }
