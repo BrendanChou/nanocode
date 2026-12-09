@@ -78,6 +78,9 @@ const EFFORT_UPDATES_BETA: &str = "per-turn-control-2026-07-01";
 const COMPACTION_BETA: &str = "compact-2026-09-04";
 const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 const STRUCTURED_OUTPUTS_BETA: &str = "structured-outputs-2025-12-15";
+pub const ASYNC_WAIT_TOOL_TYPE: &str = "wait_20261101";
+pub const ASYNC_WAIT_TOOL_NAME: &str = "wait";
+const TOOL_RESULT_STATUS: &str = "status";
 const FIRST_PARTY_HOST: &str = "api.anthropic.com";
 const GZIP_MIN_BODY_BYTES: usize = 4096;
 const INVALID_JSON_MESSAGES: [&str; 2] = [
@@ -946,6 +949,55 @@ impl ContentBlock {
             extra: BTreeMap::new(),
         }
     }
+
+    pub fn tool_result_with_status(
+        id: impl Into<String>,
+        content: ToolResultContent,
+        status: ToolResultStatus,
+    ) -> Self {
+        Self::ToolResult {
+            tool_use_id: id.into(),
+            content,
+            is_error: None,
+            extra: BTreeMap::from([(TOOL_RESULT_STATUS.into(), Value::from(status.as_str()))]),
+        }
+    }
+
+    pub fn tool_result_status(&self) -> Option<ToolResultStatus> {
+        match self {
+            Self::ToolResult { extra, .. } => extra
+                .get(TOOL_RESULT_STATUS)
+                .and_then(Value::as_str)
+                .and_then(ToolResultStatus::parse),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ToolResultStatus {
+    Running,
+    Completed,
+    Failed,
+}
+
+impl ToolResultStatus {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "running" => Some(Self::Running),
+            "completed" => Some(Self::Completed),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -1046,6 +1098,16 @@ impl ServerToolDefinition {
             kind: "web_fetch_20260318".into(),
             name: "web_fetch".into(),
             options: BTreeMap::from([("max_uses".into(), Value::from(max_uses))]),
+        }
+    }
+
+    pub fn async_wait(max_wait_seconds: Option<u32>) -> Self {
+        Self {
+            kind: ASYNC_WAIT_TOOL_TYPE.into(),
+            name: ASYNC_WAIT_TOOL_NAME.into(),
+            options: max_wait_seconds
+                .map(|seconds| BTreeMap::from([("max_wait_seconds".into(), Value::from(seconds))]))
+                .unwrap_or_default(),
         }
     }
 

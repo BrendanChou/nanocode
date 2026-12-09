@@ -22,6 +22,7 @@ use nanocode_sync::{FutureExt as _, StreamExt};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 mod assemble;
+mod async_tools;
 pub(crate) mod clearing;
 mod context;
 mod driver;
@@ -1050,6 +1051,7 @@ pub struct ClaudeBuilder {
     child_journal: Option<nanocode_agent_core::backend::ChildJournal>,
     host_context: Option<Arc<str>>,
     server_tools: Vec<ServerToolDefinition>,
+    async_tools: bool,
     parallel_tools: bool,
     parallel_safe_tools: HashSet<String>,
     client_tool_search: bool,
@@ -1167,6 +1169,7 @@ impl ClaudeBuilder {
             child_journal: None,
             host_context: None,
             server_tools: Vec::new(),
+            async_tools: false,
             parallel_tools: false,
             parallel_safe_tools: HashSet::new(),
             client_tool_search: false,
@@ -1198,6 +1201,11 @@ impl ClaudeBuilder {
 
     pub const fn code_only(mut self, enabled: bool) -> Self {
         self.code_only = enabled;
+        self
+    }
+
+    pub const fn async_tools(mut self, enabled: bool) -> Self {
+        self.async_tools = enabled;
         self
     }
 
@@ -4172,6 +4180,7 @@ struct State {
     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     server_tools: Vec<ServerToolDefinition>,
+    async_cells: Option<async_tools::Cells>,
     handlers: HashMap<String, Handler>,
     discovered: Arc<Atom<HashSet<String>>>,
     client_tool_search: bool,

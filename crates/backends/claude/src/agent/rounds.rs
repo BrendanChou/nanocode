@@ -1008,7 +1008,8 @@ pub(super) fn run_rounds<'a>(
                                     "Claude used deferred tool before discovery",
                                 ));
                             }
-                            let handler = if definition.is_none()
+                            let handler = if (definition.is_none()
+                                && !super::async_tools::is_wait(state, name))
                                 || (state.code_only && name != "exec" && name != "wait")
                             {
                                 None
@@ -1255,7 +1256,8 @@ pub(super) fn run_rounds<'a>(
             }
             pending.push(assistant.clone());
             if has_tool_calls {
-                let results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
+                let mut results: Vec<_> = results.into_iter().map(Option::unwrap).collect();
+                super::async_tools::expand(&mut results);
                 if state.escalation.is_some() && !conversation.escalated && !skips {
                     for result in &results {
                         conversation.tool_error_streak = match result {
@@ -1570,6 +1572,47 @@ pub(super) fn run_rounds<'a>(
             }
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
+            }
+            let mut resumed = false;
+            while let Some(held) =
+                super::async_tools::hold(state, &cursor, &request.events, cancel).await
+            {
+                if cancel.is_cancelled() {
+                    return Err(NanocodeError::TurnCancelled);
+                }
+                if let super::async_tools::Held::Late(late) = held {
+                    pending.push(Message::tool_results(vec![late]).into());
+                    resumed = true;
+                }
+                let mut steered = Vec::new();
+                state
+                    .steers_between(
+                        request,
+                        index
+                            .saturating_add(1)
+                            .saturating_add(cursor.model_step_offset),
+                        &mut steered,
+                    )
+                    .await?;
+                for steer in steered {
+                    State::read_steers(&mut cursor, &mut pending, steer);
+                    resumed = true;
+                }
+                if resumed {
+                    break;
+                }
+            }
+            if resumed {
+                conversation.messages.clone_from(&pending);
+                conversation.summary.clear();
+                conversation.advance_boundary();
+                cursor.index = index + 1;
+                state.retain_pending(&mut cursor, &pending);
+                cursor.usage = usage.clone();
+                state
+                    .defer_cursor(&mut cursor, conversation, journal)
+                    .await?;
+                continue;
             }
             let fresh_attempt_left = state
                 .finish_retries

@@ -409,6 +409,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             }
         }
     }
+    let async_cells = if builder.async_tools {
+        super::async_tools::install(&mut definitions, &mut handlers)
+    } else {
+        None
+    };
     let mut names = handlers.keys().map(String::as_str).collect::<HashSet<_>>();
     for tool in &builder.server_tools {
         if tool.kind.is_empty() || tool.name.is_empty() || !names.insert(&tool.name) {
@@ -416,6 +421,11 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 "duplicate or empty Claude server tool name/type",
             ));
         }
+    }
+    if async_cells.is_some() {
+        builder
+            .server_tools
+            .push(ServerToolDefinition::async_wait(None));
     }
     if builder
         .session_id
@@ -681,6 +691,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         tools_ready: builder.tools_ready,
         tool_hooks: builder.tool_hooks,
         server_tools: builder.server_tools,
+        async_cells,
         handlers,
         discovered,
         client_tool_search: builder.client_tool_search,
