@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
 pub struct AssistantText {
-    streaming: HashMap<String, String>,
+    streaming: HashMap<String, (u32, String)>,
     calls: HashMap<u32, Attempts>,
 }
 
@@ -35,7 +35,7 @@ impl AssistantText {
 
     #[must_use]
     pub fn text(&self, key: &str) -> Option<&str> {
-        self.streaming.get(key).map(String::as_str)
+        self.streaming.get(key).map(|(_, text)| text.as_str())
     }
 
     fn shown(&mut self, item_id: Option<&str>, model_call_index: u32) -> (String, bool) {
@@ -82,18 +82,18 @@ impl AssistantText {
     }
 
     fn clear_call(&mut self, call_index: u32) {
-        if let Some(attempts) = self.calls.remove(&call_index) {
-            for key in attempts.shown.into_iter().chain(attempts.replaced) {
-                self.streaming.remove(&key);
-            }
-        }
+        self.calls.remove(&call_index);
+        self.streaming.retain(|_, (owner, _)| *owner != call_index);
     }
 
     pub fn observe<'a>(&'a mut self, data: &'a AgentEventData) -> Option<AssistantTextUpdate<'a>> {
         match data {
             AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
                 let (key, restarted) = self.shown(delta.item_id.as_deref(), delta.model_call_index);
-                let text = self.streaming.entry(key.clone()).or_default();
+                let (_, text) = self
+                    .streaming
+                    .entry(key.clone())
+                    .or_insert_with(|| (delta.model_call_index, String::new()));
                 text.push_str(&delta.text);
                 Some(AssistantTextUpdate {
                     key,

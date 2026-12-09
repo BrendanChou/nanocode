@@ -14,8 +14,9 @@ use nanocode::pi::{
 use nanocode_agent_core::{
     ClaudeModel, Thinking,
     events::{
-        AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantText,
-        EventPayload, ModelCallFailed, ModelCallStarted, ModelEvent, TransportEvent,
+        AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantMessage,
+        AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed, ModelCallStarted,
+        ModelEvent, TransportEvent,
     },
 };
 use nanocode_backend_claude_client::{
@@ -365,12 +366,36 @@ fn call_started_event(call_index: u32) -> AgentEventData {
     }))
 }
 
+fn call_completed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallCompleted(ModelCallCompleted {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        attempt: 1,
+        connection_generation: 0,
+        status: "max_tokens".to_owned(),
+        duration_ns: 1,
+        time_to_first_event_ns: 1,
+        time_to_first_output_ns: None,
+        tool_calls: 0,
+        usage: None,
+    }))
+}
+
 fn call_failed_event(call_index: u32) -> AgentEventData {
     AgentEventData::Model(ModelEvent::CallFailed(ModelCallFailed {
         call_index,
         model: "gemini-4-neon".to_owned(),
         duration_ns: 1,
         error: "stream failed".to_owned(),
+    }))
+}
+
+fn message_event(call_index: u32, item_id: &str, text: &str) -> AgentEventData {
+    AgentEventData::Assistant(AssistantEvent::Message(AssistantMessage {
+        model_call_index: call_index,
+        item_id: Some(item_id.to_owned()),
+        phase: None,
+        text: text.to_owned(),
     }))
 }
 
@@ -427,8 +452,47 @@ fn check_assistant_text_reset(
     if sibling.text != "Keep!" || sibling.delta != Some("!") {
         return Err(format!("sibling call 2 corrupted: {sibling:?}"));
     }
-    stats.runtime_checks += 4;
-    *digest = fnv(*digest, b"assistant_text_reset_v1");
+    check_assistant_text_completion_paths(&mut text)?;
+    stats.runtime_checks += 6;
+    *digest = fnv(*digest, b"assistant_text_reset_v2");
+    Ok(())
+}
+
+fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(), String> {
+    let d4 = delta_event(4, "call-4", "Hi");
+    let _ = text.observe(&d4);
+    let _ = text.observe(&call_completed_event(4));
+    if text.text("call-4") != Some("Hi") {
+        return Err(format!(
+            "CallCompleted(4) dropped readable text before trailing message: {:?}",
+            text.text("call-4")
+        ));
+    }
+    let m4 = message_event(4, "call-4", "Hi");
+    let done = text
+        .observe(&m4)
+        .ok_or("missing AssistantMessage update for call 4")?;
+    if !done.complete {
+        return Err(format!(
+            "trailing message did not complete call 4: {done:?}"
+        ));
+    }
+    if text.text("call-4").is_some() {
+        return Err("trailing message left buffered text for call 4".to_owned());
+    }
+    let d5 = delta_event(5, "call-5", "cut");
+    let _ = text.observe(&d5);
+    let _ = text.observe(&call_completed_event(5));
+    let _ = text.observe(&call_started_event(5));
+    let fresh_5 = delta_event(5, "call-5", "fresh");
+    let update = text
+        .observe(&fresh_5)
+        .ok_or("missing update after CallCompleted(5) -> CallStarted(5)")?;
+    if update.text != "fresh" || update.delta != Some("fresh") {
+        return Err(format!(
+            "completed-without-message buffer leaked on reuse: {update:?}"
+        ));
+    }
     Ok(())
 }
 
