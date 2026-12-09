@@ -2054,6 +2054,7 @@ pub struct ImageCache {
     ids: Vec<usize>,
     len: usize,
     non_zero: Vec<(usize, u32)>,
+    sizes: Vec<usize>,
     total: usize,
     stamp: Option<WireStamp>,
 }
@@ -2089,6 +2090,7 @@ impl ImageCache {
             .map(|&(_, count)| count as usize)
             .sum();
         self.total -= removed;
+        self.sizes.truncate(self.total);
         self.ids.truncate(at);
         self.len = self.len.min(at);
         self.non_zero.truncate(kept);
@@ -2103,8 +2105,32 @@ impl ImageCache {
         if count > 0 {
             self.non_zero
                 .push((index, u32::try_from(count).unwrap_or(u32::MAX)));
+            self.sizes.resize(self.sizes.len() + count, 0);
             self.total += count;
         }
+    }
+
+    pub fn push_sizes(&mut self, id: Option<u64>, sizes: &[usize]) {
+        let index = self.len;
+        if self.stamp.is_none() {
+            self.ids.push(pack_id(id));
+        }
+        self.len += 1;
+        let count = sizes.len();
+        if count > 0 {
+            self.non_zero
+                .push((index, u32::try_from(count).unwrap_or(u32::MAX)));
+            self.sizes.extend_from_slice(sizes);
+            self.total += count;
+        }
+    }
+
+    pub fn sizes(&self) -> &[usize] {
+        &self.sizes
+    }
+
+    pub fn stamp(&self) -> Option<WireStamp> {
+        self.stamp
     }
 
     pub fn last_non_zero(&self) -> usize {

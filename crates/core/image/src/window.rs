@@ -5,8 +5,15 @@ pub struct ImageWindow {
 }
 
 impl ImageWindow {
-    pub const CLAUDE: Self = Self::images(100);
-    pub const CLAUDE_LONG_CONTEXT: Self = Self::images(600);
+    pub const CLAUDE_MAX_BYTES: usize = 20 * 1024 * 1024;
+    pub const CLAUDE: Self = Self {
+        images: Some(100),
+        bytes: Some(Self::CLAUDE_MAX_BYTES),
+    };
+    pub const CLAUDE_LONG_CONTEXT: Self = Self {
+        images: Some(600),
+        bytes: Some(Self::CLAUDE_MAX_BYTES),
+    };
     pub const CODEX: Self = Self::images(500);
     pub const WORKERS_AI: Self = Self::images(8);
     pub const GATEWAY: Self = Self {
@@ -73,5 +80,38 @@ impl ImageWindow {
                 "[image omitted from this request, which keeps only the newest images that fit its size budget: {reference}]"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ImageWindow;
+
+    #[test]
+    fn claude_windows_do_not_evict_at_or_below_byte_ceiling() {
+        let sizes = vec![1024 * 1024; 20];
+        assert_eq!(sizes.iter().sum::<usize>(), ImageWindow::CLAUDE_MAX_BYTES);
+        assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&sizes), 0);
+        assert_eq!(ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes), 0);
+    }
+
+    #[test]
+    fn claude_windows_evict_in_half_budget_batches_for_cache_stability() {
+        let one_mib = 1024 * 1024;
+        let sizes_21 = vec![one_mib; 21];
+        assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&sizes_21), 11);
+        assert_eq!(ImageWindow::CLAUDE_LONG_CONTEXT.evicted_sizes(&sizes_21), 11);
+
+        for count in 22..=31 {
+            let sizes = vec![one_mib; count];
+            assert_eq!(
+                ImageWindow::CLAUDE.evicted_sizes(&sizes),
+                11,
+                "expected stable eviction count for {count} images"
+            );
+        }
+
+        let sizes_32 = vec![one_mib; 32];
+        assert_eq!(ImageWindow::CLAUDE.evicted_sizes(&sizes_32), 22);
     }
 }
