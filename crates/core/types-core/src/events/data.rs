@@ -211,6 +211,7 @@ pub struct RunSteered {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunError {
+    #[serde(alias = "error")]
     pub message: String,
 }
 
@@ -226,7 +227,6 @@ pub enum RunStatus {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
-#[serde(default)]
 pub struct EventUsage {
     pub input_tokens: u64,
 
@@ -274,43 +274,83 @@ pub struct RunMetrics {
 
     pub tool_wall_duration_ns: u64,
 
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(deserialize_with = "null_as_default")]
     pub usage: EventUsage,
 
-    #[serde(default, deserialize_with = "null_as_default")]
+    #[serde(deserialize_with = "null_as_default")]
     pub warmup_usage: EventUsage,
 }
 
+#[derive(Deserialize)]
+struct RawRunTerminal {
+    status: RunStatus,
+    model: String,
+    #[serde(default)]
+    reasoning_mode: String,
+    #[serde(default)]
+    effort: String,
+    transport: String,
+    orchestration: String,
+    duration_ms: Option<u64>,
+    duration_ns: u64,
+    #[serde(flatten)]
+    metrics: RunMetrics,
+    estimated_cost: Option<EstimatedUsdCost>,
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    cost_status: CostStatus,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(from = "RawRunTerminal")]
 pub struct RunTerminal {
     pub status: RunStatus,
 
     pub model: String,
 
-    #[serde(default)]
     pub reasoning_mode: String,
 
-    #[serde(default)]
     pub effort: String,
 
     pub transport: String,
 
     pub orchestration: String,
 
-    #[serde(default)]
     pub duration_ms: u64,
 
     pub duration_ns: u64,
 
-    #[serde(flatten)]
     pub metrics: RunMetrics,
 
     pub estimated_cost: Option<EstimatedUsdCost>,
 
     pub cost_usd: Option<f64>,
 
-    #[serde(default)]
     pub cost_status: CostStatus,
+}
+
+impl From<RawRunTerminal> for RunTerminal {
+    fn from(raw: RawRunTerminal) -> Self {
+        let duration_ms = match raw.duration_ms {
+            Some(ms) => ms,
+            None if crate::sim::mutated(crate::sim::Mutation::RunTerminalDropsDurationMs) => 0,
+            None => raw.duration_ns / 1_000_000,
+        };
+        Self {
+            status: raw.status,
+            model: raw.model,
+            reasoning_mode: raw.reasoning_mode,
+            effort: raw.effort,
+            transport: raw.transport,
+            orchestration: raw.orchestration,
+            duration_ms,
+            duration_ns: raw.duration_ns,
+            metrics: raw.metrics,
+            estimated_cost: raw.estimated_cost,
+            cost_usd: raw.cost_usd,
+            cost_status: raw.cost_status,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

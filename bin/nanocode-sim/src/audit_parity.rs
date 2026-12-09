@@ -65,6 +65,7 @@ pub enum AuditParityMutation {
     ClaudeNonObjectToolJsonAndCtxTrunc,
     ClaudeFable55AndWebTrunc,
     RunTerminalRejectsNullUsage,
+    RunTerminalDropsDurationMs,
 }
 
 impl AuditParityMutation {
@@ -86,6 +87,7 @@ impl AuditParityMutation {
         Self::ClaudeNonObjectToolJsonAndCtxTrunc,
         Self::ClaudeFable55AndWebTrunc,
         Self::RunTerminalRejectsNullUsage,
+        Self::RunTerminalDropsDurationMs,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -110,6 +112,7 @@ impl AuditParityMutation {
             }
             "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
             "run_terminal_rejects_null_usage" => Some(Self::RunTerminalRejectsNullUsage),
+            "run_terminal_drops_duration_ms" => Some(Self::RunTerminalDropsDurationMs),
             _ => None,
         }
     }
@@ -134,6 +137,7 @@ impl AuditParityMutation {
             Self::ClaudeNonObjectToolJsonAndCtxTrunc => "claude_non_object_tool_json_and_ctx_trunc",
             Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
             Self::RunTerminalRejectsNullUsage => "run_terminal_rejects_null_usage",
+            Self::RunTerminalDropsDurationMs => "run_terminal_drops_duration_ms",
         }
     }
 
@@ -363,7 +367,7 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
         AgentEventKind::RunCompleted,
         json!({
             "status": "completed", "model": "gemini-4-neon", "reasoning_mode": "standard",
-            "effort": "low", "transport": "http_sse", "orchestration": "antigravity",
+            "effort": "low", "transport": "gemini_sse", "orchestration": "antigravity",
             "duration_ms": 5, "duration_ns": 5_000_000,
             "usage": {
                 "input_tokens": 120, "cached_input_tokens": 10, "cache_write_input_tokens": 0,
@@ -386,7 +390,7 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
         AgentEventKind::RunFailed,
         json!({
             "status": "cancelled", "model": "gemini-4-neon", "reasoning_mode": "standard",
-            "effort": "low", "transport": "http_sse", "orchestration": "antigravity",
+            "effort": "low", "transport": "gemini_sse", "orchestration": "antigravity",
             "duration_ms": 1, "duration_ns": 1_000_000, "usage": null,
             "estimated_cost": null, "cost_usd": null, "cost_status": "other"
         }),
@@ -396,6 +400,29 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
     };
     if agy_fail.status != RunStatus::Cancelled || agy_fail.metrics.usage.total_tokens != 0 {
         return Err(format!("unexpected antigravity failure: {agy_fail:?}"));
+    }
+    check_claude_and_error_run_events()?;
+    check_pi_and_codex_run_events()?;
+    stats.wire_checks += 9;
+    *digest = fnv(*digest, b"run_event_decoding_v2");
+    Ok(())
+}
+
+fn check_claude_and_error_run_events() -> Result<(), String> {
+    let claude_live = decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "claude-sonnet-5-5", "reasoning_mode": "adaptive",
+            "effort": "medium", "transport": "messages_sse", "orchestration": "claude",
+            "duration_ms": 7, "duration_ns": 7_000_000,
+            "estimated_cost": null, "cost_usd": 0.01, "cost_status": "estimated"
+        }),
+    )?;
+    let RunEvent::Completed(claude_live) = claude_live else {
+        return Err("claude live RunCompleted decoded to wrong variant".to_owned());
+    };
+    if claude_live.metrics.usage.total_tokens != 0 || claude_live.cost_usd != Some(0.01) {
+        return Err(format!("unexpected claude live terminal: {claude_live:?}"));
     }
     let claude_fail = decode_run_event(
         AgentEventKind::RunFailed,
@@ -412,9 +439,28 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
     if claude_fail.metrics.model_calls != 1 || !claude_fail.reasoning_mode.is_empty() {
         return Err(format!("unexpected claude failure: {claude_fail:?}"));
     }
-    check_pi_and_codex_run_events()?;
-    stats.wire_checks += 6;
-    *digest = fnv(*digest, b"run_event_decoding_v1");
+    let notice = decode_run_event(
+        AgentEventKind::RunError,
+        json!({"error": "using project demo", "source": "antigravity", "observational": true}),
+    )?;
+    let RunEvent::Error(notice) = notice else {
+        return Err("observational RunError decoded to wrong variant".to_owned());
+    };
+    if notice.message != "using project demo" {
+        return Err(format!("observational RunError lost message: {notice:?}"));
+    }
+    if decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gemini-4-neon", "transport": "gemini_sse",
+            "orchestration": "antigravity", "duration_ns": 1_000_000,
+            "usage": {"total_tokens": 75}
+        }),
+    )
+    .is_ok()
+    {
+        return Err("partial EventUsage object unexpectedly decoded".to_owned());
+    }
     Ok(())
 }
 
@@ -433,7 +479,10 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
             "orchestration": "pi", "duration_ns": 9_000_000
         }),
     )?;
-    if !matches!(pi_start, RunEvent::Started(_)) || !matches!(pi_done, RunEvent::Completed(_)) {
+    let RunEvent::Completed(pi_done) = pi_done else {
+        return Err("pi RunCompleted decoded to wrong variant".to_owned());
+    };
+    if !matches!(pi_start, RunEvent::Started(_)) || pi_done.duration_ms != 9 {
         return Err(format!("unexpected pi events: {pi_start:?} {pi_done:?}"));
     }
     let codex_done = decode_run_event(
@@ -461,7 +510,8 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
     let RunEvent::Completed(codex_done) = codex_done else {
         return Err("codex RunCompleted decoded to wrong variant".to_owned());
     };
-    if codex_done.metrics.model_calls != 2
+    if codex_done.duration_ms != 12
+        || codex_done.metrics.model_calls != 2
         || codex_done.metrics.usage.total_tokens != 70
         || codex_done.metrics.warmup_usage.input_tokens != 5
     {
@@ -475,6 +525,9 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
     let types_mutation = match mutation {
         AuditParityMutation::RunTerminalRejectsNullUsage => {
             nanocode_types_core::sim::Mutation::RunTerminalRejectsNullUsage
+        }
+        AuditParityMutation::RunTerminalDropsDurationMs => {
+            nanocode_types_core::sim::Mutation::RunTerminalDropsDurationMs
         }
         _ => nanocode_types_core::sim::Mutation::None,
     };

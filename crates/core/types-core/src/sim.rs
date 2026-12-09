@@ -6,6 +6,7 @@ pub enum Mutation {
     #[default]
     None = 0,
     RunTerminalRejectsNullUsage = 1,
+    RunTerminalDropsDurationMs = 2,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);
