@@ -439,6 +439,17 @@ impl Sched {
         true
     }
 
+    pub(crate) fn budget(&self) -> u32 {
+        self.budget.get()
+    }
+
+    pub(crate) fn charge(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        self.spent.set(self.spent.get().saturating_add(bytes));
+        self.budget
+            .set(u32::try_from(u64::from(self.budget.get()).saturating_sub(bytes)).unwrap_or(0));
+    }
+
     /// Gives back the unit the last `pass` took, for a command that will take it again.
     pub(crate) fn refund(&self) {
         self.budget.set(self.budget.get() + 1);

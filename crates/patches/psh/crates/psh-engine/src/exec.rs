@@ -200,8 +200,8 @@ async fn coproc(
     }
     let mut sub = enter(vp).await?;
     sub.loops = 0;
-    let (to_r, to_w) = pipe::pipe();
-    let (from_r, from_w) = pipe::pipe();
+    let (to_r, to_w) = pipe::pipe(&sub.core.sched);
+    let (from_r, from_w) = pipe::pipe(&sub.core.sched);
     sub.fds.set(0, Rc::new(FdObj::PipeRead(to_r)));
     sub.fds.set(1, Rc::new(FdObj::PipeWrite(from_w)));
     let mut free = (10..=63).rev().filter(|n| vp.fds.get(*n).is_none());
@@ -659,7 +659,7 @@ async fn run_pipeline_stages(vp: &mut Vp, code: &Rc<Code>, p: &Pipeline) -> R {
         }
         let mut pipes: Vec<pipe::Watch> = next_watch.take().into_iter().collect();
         if i + 1 < n {
-            let (r, w) = pipe::pipe();
+            let (r, w) = pipe::pipe(&sub.core.sched);
             pipes.push(w.watch());
             next_watch = Some(r.watch());
             let w: Fd = Rc::new(FdObj::PipeWrite(w));
@@ -3247,7 +3247,7 @@ async fn run_in_shell(
         }
     };
     let mut source = Vec::new();
-    if let Err(e) = file.read_to_end(&mut source).await {
+    if let Err(e) = file.read_to_end(&vp.core.sched, &mut source).await {
         vp.error(&format!("{shown}: {}", error_text(&e))).await;
         return Ok(126);
     }
@@ -3940,7 +3940,7 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
             .await
         {
             Ok(f) => {
-                let _ = FdObj::File(f).read_to_end(&mut out).await;
+                let _ = FdObj::File(f).read_to_end(&vp.core.sched, &mut out).await;
                 0
             }
             Err(e) => {
@@ -3973,9 +3973,10 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
     // Its programs' signal deaths are not reported (D1303).
     sub.in_subst = true;
     sub.ignores |= subst_ignores(vp, false);
-    let (r, w) = pipe::pipe();
+    let (r, w) = pipe::pipe(&sub.core.sched);
     sub.fds.set(1, Rc::new(FdObj::PipeWrite(w)));
     let reader = FdObj::PipeRead(r);
+    let sched = vp.core.sched.clone();
     let mut out = Vec::new();
     let status = match single_command(&code, list) {
         Some(id) => subst_now(&mut sub, &code, id, &reader, &mut out).await,
@@ -3984,7 +3985,7 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
     let status = match status {
         Some(status) => {
             drop(sub);
-            let _ = reader.read_to_end(&mut out).await;
+            let _ = reader.read_to_end(&sched, &mut out).await;
             status
         }
         None => {
@@ -3992,7 +3993,7 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
             // The substitution's output and status, unless a signal that ends the shell
             // comes first (D1306): the shell then ends at its next safepoint.
             let collected = crate::signals::or_signal(vp, crate::signals::Gives::Fatal, async {
-                let _ = reader.read_to_end(&mut out).await;
+                let _ = reader.read_to_end(&sched, &mut out).await;
                 drop(reader);
                 join.await
             })
@@ -4033,16 +4034,17 @@ pub(crate) async fn fun_subst(
     } else {
         None
     };
-    let (r, w) = pipe::pipe();
+    let (r, w) = pipe::pipe(&vp.core.sched);
     if !reply {
         vp.fds.set(1, Rc::new(FdObj::PipeWrite(w)));
     } else {
         drop(w);
     }
+    let sched = vp.core.sched.clone();
     let reader = vp.core.sched.spawn(async move {
         let reader = FdObj::PipeRead(r);
         let mut out = Vec::new();
-        let _ = reader.read_to_end(&mut out).await;
+        let _ = reader.read_to_end(&sched, &mut out).await;
         out
     });
     let r = run_list(vp, code, list).await;
@@ -4096,7 +4098,7 @@ pub(crate) async fn process_subst(
     if sub.traps.map.values().any(|t| !t.active) {
         Rc::make_mut(&mut sub.traps).map.retain(|_, t| t.active);
     }
-    let (r, w) = pipe::pipe();
+    let (r, w) = pipe::pipe(&sub.core.sched);
     let (theirs, ours): (Fd, Fd) = if output {
         (Rc::new(FdObj::PipeRead(r)), Rc::new(FdObj::PipeWrite(w)))
     } else {

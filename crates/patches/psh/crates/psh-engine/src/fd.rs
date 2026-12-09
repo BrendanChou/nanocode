@@ -9,6 +9,7 @@ use std::task::{Context, Poll};
 
 use crate::host::HostFile;
 use crate::pipe::{PipeReader, PipeWriter};
+use crate::sched::Sched;
 
 /// What a descriptor refers to. Shared by `Rc` between descriptors that are
 /// duplicates (`2>&1`) and between a vproc and its children; the last holder closes it.
@@ -73,13 +74,15 @@ impl FdObj {
         poll_fn(|cx| self.poll_read(cx, buf)).await
     }
 
-    pub(crate) async fn read_to_end(&self, out: &mut Vec<u8>) -> io::Result<()> {
+    pub(crate) async fn read_to_end(&self, sched: &Sched, out: &mut Vec<u8>) -> io::Result<()> {
         let mut buf = vec![0u8; 16 * 1024];
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {
                 return Ok(());
             }
+            sched.charge(n);
+            crate::sched::checkpoint(sched).await;
             out.extend_from_slice(&buf[..n]);
         }
     }

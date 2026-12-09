@@ -850,7 +850,7 @@ impl UtilCtx<'_> {
                             _ => continue,
                         };
                         let mut data = Vec::new();
-                        if fd.read_to_end(&mut data).await.is_ok() {
+                        if fd.read_to_end(&self.vp.core.sched, &mut data).await.is_ok() {
                             streams.push((n, Stream(Arc::new(data))));
                         }
                     }

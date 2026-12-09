@@ -30,6 +30,7 @@ use std::rc::Rc;
 use std::task::{Context, Poll, Waker};
 
 use crate::host::{Host, HostFile};
+use crate::sched::Sched;
 
 /// The capacity of a pipe, as on Linux.
 pub(crate) const PIPE_CAPACITY: usize = 64 * 1024;
@@ -82,9 +83,9 @@ fn wake_all(list: &mut Vec<Waker>) {
 }
 
 pub(crate) struct PipeReader(Rc<RefCell<Inner>>);
-pub(crate) struct PipeWriter(Rc<RefCell<Inner>>);
+pub(crate) struct PipeWriter(Rc<RefCell<Inner>>, Rc<Sched>);
 
-pub(crate) fn pipe() -> (PipeReader, PipeWriter) {
+pub(crate) fn pipe(sched: &Rc<Sched>) -> (PipeReader, PipeWriter) {
     let inner = Rc::new(RefCell::new(Inner {
         buf: VecDeque::new(),
         backlog: VecDeque::new(),
@@ -98,7 +99,7 @@ pub(crate) fn pipe() -> (PipeReader, PipeWriter) {
         watchers: Vec::new(),
         os: None,
     }));
-    (PipeReader(inner.clone()), PipeWriter(inner))
+    (PipeReader(inner.clone()), PipeWriter(inner, sched.clone()))
 }
 
 /// A pipe that already holds `data` and has no writer: here-documents and
@@ -359,6 +360,14 @@ impl PipeWriter {
     }
 
     pub(crate) fn poll_write(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
+        let written = self.write_now(cx, data);
+        if let Poll::Ready(Ok(n)) = written {
+            self.1.charge(n);
+        }
+        written
+    }
+
+    fn write_now(&self, cx: &mut Context<'_>, data: &[u8]) -> Poll<io::Result<usize>> {
         let p = self.0.borrow();
         if let Some((_, Some(w))) = &p.os {
             let w = w.clone();

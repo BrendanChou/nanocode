@@ -564,7 +564,7 @@ async fn load_failure(vp: &Vp, file: &[u8]) -> Option<String> {
         Ok(f) => {
             let fd = Rc::new(crate::fd::FdObj::File(f));
             let mut buf = Vec::new();
-            if let Err(e) = fd.read_to_end(&mut buf).await {
+            if let Err(e) = fd.read_to_end(&vp.core.sched, &mut buf).await {
                 return Some(format!("cannot read file data: {}", crate::host::error_text(&e)));
             }
             buf

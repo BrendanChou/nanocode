@@ -79,15 +79,35 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         pass_start: 0,
         counts: Vec::new(),
         lost: 0,
+        room: 0,
+        starved: None,
     };
     // bash reports a pass's errors as they happen and writes its output at the end of
     // each pass through the format.
+    let sched = vp.core.sched.clone();
+    let mut granted = 0;
     let mut status = 0;
     let mut write_st = 0;
     loop {
         let before = f.next;
+        let lost = f.lost;
         f.pass_start = f.out.len();
+        f.room = granted.max(sched.budget() as usize);
         f.run(format);
+        if let Some(need) = f.starved.take() {
+            f.next = before;
+            f.lost = lost;
+            f.out.truncate(f.pass_start);
+            f.errors.clear();
+            f.counts.clear();
+            f.failed = false;
+            f.stop = false;
+            sched.charge(need);
+            crate::sched::checkpoint(&sched).await;
+            granted = need;
+            continue;
+        }
+        sched.charge(f.out.len() - f.pass_start);
         status |= i32::from(std::mem::take(&mut f.failed));
         for e in std::mem::take(&mut f.errors) {
             vp.error(&format!("printf: {e}")).await;
@@ -226,6 +246,8 @@ struct Formatter<'a> {
     pass_start: usize,
     /// `%n`'s assignments: the name and the bytes this pass wrote before it.
     counts: Vec<(Vec<u8>, usize)>,
+    room: usize,
+    starved: Option<usize>,
 }
 
 #[derive(Default)]
@@ -475,6 +497,15 @@ impl Formatter<'_> {
                     continue;
                 }
                 self.huge = true;
+                self.stop = true;
+                return;
+            }
+            let need = spec
+                .width
+                .unwrap_or(0)
+                .max(spec.prec.filter(|_| numeric).unwrap_or(0));
+            if need > self.room {
+                self.starved = Some(need);
                 self.stop = true;
                 return;
             }

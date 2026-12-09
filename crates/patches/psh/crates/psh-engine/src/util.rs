@@ -488,6 +488,7 @@ impl Drop for ShellChild {
 /// `/dev/stdin`, as the engine emulates them, D1055).
 pub struct UtilFile {
     file: Fd,
+    sched: Rc<crate::sched::Sched>,
 }
 
 impl UtilFile {
@@ -526,6 +527,8 @@ impl UtilFile {
             if n == 0 {
                 return Ok(());
             }
+            self.sched.charge(n);
+            crate::sched::checkpoint(&self.sched).await;
             out.extend_from_slice(&buf[..n]);
         }
     }
@@ -651,7 +654,7 @@ impl UtilCtx<'_> {
     pub async fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
         let _ = self.flush().await;
         match self.fd(0) {
-            Some(f) => f.read_to_end(out).await,
+            Some(f) => f.read_to_end(&self.vp.core.sched, out).await,
             None => Err(bad_fd()),
         }
     }
@@ -716,7 +719,10 @@ impl UtilCtx<'_> {
         // substitutions are engine pipes no host knows.
         if let Some(n) = crate::exec::dev_fd(path) {
             return match crate::exec::open_dev_fd(self.vp, n, opts).await {
-                Some(file) => file.map(|file| UtilFile { file }),
+                Some(file) => file.map(|file| UtilFile {
+                    file,
+                    sched: self.vp.core.sched.clone(),
+                }),
                 None => Err(bad_fd()),
             };
         }
@@ -725,6 +731,7 @@ impl UtilCtx<'_> {
         let file = self.vp.host().open(&self.path(path), opts).await?;
         Ok(UtilFile {
             file: Rc::new(FdObj::File(file)),
+            sched: self.vp.core.sched.clone(),
         })
     }
 
@@ -859,7 +866,8 @@ impl UtilCtx<'_> {
             let z = if tz.is_none() && self.vp.core.utilities.unconfigured {
                 None
             } else {
-                crate::builtins::strftime::load(self.vp.host(), tz.as_deref()).await
+                crate::builtins::strftime::load(self.vp.host(), &self.vp.core.sched, tz.as_deref())
+                    .await
             };
             self.zone = Some(z);
         }
@@ -1114,17 +1122,19 @@ impl UtilCtx<'_> {
             sub.arg0 = b"sh".to_vec();
             sub.args = Vec::new();
             if stdio.stdin == ShellIo::Pipe {
-                let (r, w) = crate::pipe::pipe();
+                let (r, w) = crate::pipe::pipe(&sub.core.sched);
                 sub.fds.set(0, Rc::new(FdObj::PipeRead(r)));
                 child.stdin = Some(UtilFile {
                     file: Rc::new(FdObj::PipeWrite(w)),
+                    sched: sub.core.sched.clone(),
                 });
             }
             if stdio.stdout == ShellIo::Pipe {
-                let (r, w) = crate::pipe::pipe();
+                let (r, w) = crate::pipe::pipe(&sub.core.sched);
                 sub.fds.set(1, Rc::new(FdObj::PipeWrite(w)));
                 child.stdout = Some(UtilFile {
                     file: Rc::new(FdObj::PipeRead(r)),
+                    sched: sub.core.sched.clone(),
                 });
             }
             let script = script.to_vec();

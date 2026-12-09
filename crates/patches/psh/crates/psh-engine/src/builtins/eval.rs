@@ -342,7 +342,7 @@ async fn read_file(vp: &Vp, path: &[u8]) -> Result<Vec<u8>, Option<String>> {
         }
     };
     let mut out = Vec::new();
-    fd.read_to_end(&mut out)
+    fd.read_to_end(&vp.core.sched, &mut out)
         .await
         .map_err(|e| Some(error_text(&e)))?;
     Ok(out)

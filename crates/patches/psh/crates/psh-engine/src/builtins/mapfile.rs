@@ -219,6 +219,8 @@ pub(super) async fn mapfile(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             )
             .await?;
         }
+        vp.core.sched.charge(size_of::<(i64, Vec<u8>)>());
+        crate::sched::checkpoint(&vp.core.sched).await;
         if let Value::Indexed(m) = &mut vp.vars.entry(&name).value {
             m.insert(index, line);
         }

@@ -16,7 +16,7 @@ use psh_syntax::{
 use crate::exec;
 use crate::options::{SetOpt, Shopt};
 use crate::pattern::{self, Pattern, ReplaceMode};
-use crate::sched::LocalBoxFuture;
+use crate::sched::{LocalBoxFuture, Sched};
 use crate::state::{Code, Unwind, Vp, is_name};
 
 /// One field under construction.
@@ -42,6 +42,7 @@ enum Pending {
 
 /// The fields of the words being expanded.
 pub(crate) struct Fields {
+    sched: Rc<Sched>,
     pub out: Vec<Field>,
     cur: Field,
     pending: Pending,
@@ -103,6 +104,7 @@ impl Fields {
             ifs = single;
         }
         Fields {
+            sched: vp.core.sched.clone(),
             out: Vec::new(),
             cur: Field::default(),
             pending: Pending::None,
@@ -121,6 +123,7 @@ impl Fields {
     }
 
     fn push_cur(&mut self) {
+        self.sched.charge(size_of::<Field>());
         let f = std::mem::take(&mut self.cur);
         self.out.push(f);
     }
@@ -137,6 +140,7 @@ impl Fields {
 
     /// Quoted text: no splitting, no globbing; even empty, it makes a field.
     pub(crate) fn quoted(&mut self, s: &[u8]) {
+        self.sched.charge(s.len());
         self.begin();
         self.cur.text.extend_from_slice(s);
         if self.text_only {
@@ -155,6 +159,7 @@ impl Fields {
 
     /// Unquoted text from the source: not split, but its pattern chars are live.
     pub(crate) fn literal(&mut self, s: &[u8]) {
+        self.sched.charge(s.len());
         self.begin();
         self.cur.text.extend_from_slice(s);
         if !self.text_only {
@@ -168,6 +173,7 @@ impl Fields {
 
     /// An extglob group (D1321): its text and its pattern, never split.
     pub(crate) fn pattern(&mut self, text: &[u8], pat: &[u8]) {
+        self.sched.charge(text.len());
         self.begin();
         self.cur.text.extend_from_slice(text);
         if !self.text_only {
@@ -185,6 +191,7 @@ impl Fields {
             }
             return;
         }
+        self.sched.charge(s.len());
         let mut i = 0;
         while i < s.len() {
             let b = s[i];
@@ -334,6 +341,47 @@ fn brace_expand<'a>(code: &'a Code, parts: &'a [WordPart]) -> Vec<Vec<Piece<'a>>
         }
     }
     results
+}
+
+fn brace_size(code: &Code, parts: &[WordPart]) -> (usize, usize) {
+    let add = |(w, p): (usize, usize), (aw, ap): (usize, usize)| {
+        (w.saturating_add(aw), p.saturating_add(ap))
+    };
+    let mut words = 1usize;
+    let mut pieces = 0usize;
+    for part in parts {
+        let (w, p) = match &part.kind {
+            Part::Brace(b) => match &**b {
+                Brace::Alts(alts) => alts
+                    .iter()
+                    .map(|w| brace_size(code, &w.parts))
+                    .fold((0, 0), add),
+                Brace::Seq { start, end, step } => {
+                    let st = step.map(|sp| code.ast.text(sp));
+                    let n =
+                        seq(code.ast.text(*start), code.ast.text(*end), st).map_or(1, |s| s.len());
+                    (n, n)
+                }
+            },
+            _ => (1, 1),
+        };
+        pieces = pieces
+            .saturating_mul(w)
+            .saturating_add(words.saturating_mul(p));
+        words = words.saturating_mul(w);
+    }
+    (words, pieces)
+}
+
+async fn brace_built<'a>(vp: &Vp, code: &'a Code, parts: &'a [WordPart]) -> Vec<Vec<Piece<'a>>> {
+    if parts.iter().any(|p| matches!(p.kind, Part::Brace(_))) {
+        let (words, pieces) = brace_size(code, parts);
+        let bytes = words
+            .saturating_mul(size_of::<Vec<Piece>>())
+            .saturating_add(pieces.saturating_mul(size_of::<Piece>()));
+        built(vp, bytes).await;
+    }
+    brace_expand(code, parts)
 }
 
 fn clone_piece<'a>(p: &Piece<'a>) -> Piece<'a> {
@@ -527,7 +575,7 @@ pub(crate) async fn expand_words(
     let mut f = Fields::new(vp, true);
     for w in words {
         f.word = w.span;
-        for pieces in brace_expand(code, &w.parts) {
+        for pieces in brace_built(vp, code, &w.parts).await {
             expand_pieces(vp, code, &pieces, false, &mut f, Ctx::Word).await?;
             f.finish_word();
         }
@@ -1255,6 +1303,7 @@ pub(crate) fn single_now_after(
         return single_now(vp, code, w);
     }
     let mut f = Fields {
+        sched: vp.core.sched.clone(),
         out: Vec::new(),
         cur: Field::default(),
         pending: Pending::None,
@@ -1285,6 +1334,7 @@ pub(crate) fn single_now_after(
 
 pub(crate) fn single_now(vp: &mut Vp, code: &Rc<Code>, w: &Word) -> Result<Vec<u8>, String> {
     let mut f = Fields {
+        sched: vp.core.sched.clone(),
         out: Vec::new(),
         cur: Field::default(),
         pending: Pending::None,
@@ -2475,12 +2525,21 @@ async fn param(
             };
             // `nocasematch` applies to `${x/…}` but not to `${x#…}` (bash).
             let rep_opts = vp.match_opts(vp.opts.shopt(Shopt::Nocasematch));
-            let val = map_val(val, |s| {
-                if pat.is_empty() && mode != ReplaceMode::Prefix && mode != ReplaceMode::Suffix {
-                    s.to_vec()
-                } else {
-                    pattern::replace_with(s, &pat, &rep, mode, rep_opts)
-                }
+            let whole =
+                pat.is_empty() && mode != ReplaceMode::Prefix && mode != ReplaceMode::Suffix;
+            if !whole {
+                let grown =
+                    |s: &Vec<u8>| pattern::replace_with::<usize>(s, &pat, &rep, mode, rep_opts);
+                let need = match &val {
+                    Val::Unset => 0,
+                    Val::Str(s) => grown(s),
+                    Val::List(l, _) => l.iter().map(grown).fold(0, usize::saturating_add),
+                };
+                built(vp, need).await;
+            }
+            let val = map_val(val, |s| match whole {
+                true => s.to_vec(),
+                false => pattern::replace_with(s, &pat, &rep, mode, rep_opts),
             });
             emit_val(vp, f, val, quoted)
         }
@@ -3181,6 +3240,12 @@ fn change_case(s: &[u8], kind: CaseKind, pat: &Pattern, utf8: bool) -> Vec<u8> {
     out
 }
 
+async fn built(vp: &Vp, bytes: usize) {
+    let sched = vp.core.sched.clone();
+    sched.charge(bytes);
+    crate::sched::checkpoint(&sched).await;
+}
+
 fn map_val(val: Val, mut f: impl FnMut(&[u8]) -> Vec<u8>) -> Val {
     match val {
         Val::Unset => Val::Unset,
@@ -3685,7 +3750,7 @@ pub(crate) async fn expand_decl_args(
             // Brace expansion applies (`local a={1..3}` is `local a=1 a=2 a=3`, bash).
             // The words it makes are no longer assignments, so they expand as command
             // words do (`"${a[@]}"` splits) before each is read as an argument.
-            let expanded = brace_expand(code, &w.parts);
+            let expanded = brace_built(vp, code, &w.parts).await;
             if expanded.len() > 1 {
                 let mut f = Fields::new(vp, true);
                 f.word = w.span;

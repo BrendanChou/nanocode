@@ -687,11 +687,33 @@ pub(crate) fn replacement(pat: &[u8]) -> Vec<Rep> {
     out
 }
 
-fn put(out: &mut Vec<u8>, rep: &[Rep], matched: &[u8]) {
+pub(crate) trait Sink: Default {
+    fn put(&mut self, s: &[u8]);
+}
+
+impl Sink for Vec<u8> {
+    fn put(&mut self, s: &[u8]) {
+        self.extend_from_slice(s);
+    }
+}
+
+impl Sink for usize {
+    fn put(&mut self, s: &[u8]) {
+        *self = self.saturating_add(s.len());
+    }
+}
+
+fn whole<S: Sink>(s: &[u8]) -> S {
+    let mut out = S::default();
+    out.put(s);
+    out
+}
+
+fn put<S: Sink>(out: &mut S, rep: &[Rep], matched: &[u8]) {
     for r in rep {
         match r {
-            Rep::Lit(l) => out.extend_from_slice(l),
-            Rep::Match => out.extend_from_slice(matched),
+            Rep::Lit(l) => out.put(l),
+            Rep::Match => out.put(matched),
         }
     }
 }
@@ -736,13 +758,13 @@ fn match_len(pat: &[Unit]) -> Option<usize> {
     Some(len)
 }
 
-pub(crate) fn replace_with(
+pub(crate) fn replace_with<S: Sink>(
     text: &[u8],
     pat: &[u8],
     rep: &[Rep],
     mode: ReplaceMode,
     opts: MatchOpts,
-) -> Vec<u8> {
+) -> S {
     let utf8 = opts.utf8;
     let p = Pattern::with(pat, opts);
     let fixed = match_len(&unit_vec(pat, utf8));
@@ -753,34 +775,34 @@ pub(crate) fn replace_with(
         ReplaceMode::Prefix => {
             for k in (0..=n).rev() {
                 if fits(k) && p.matches_units(&u[..k]) {
-                    let mut out = Vec::new();
+                    let mut out = S::default();
                     put(&mut out, rep, &text[..offs[k]]);
-                    out.extend_from_slice(&text[offs[k]..]);
+                    out.put(&text[offs[k]..]);
                     return out;
                 }
             }
-            text.to_vec()
+            whole(text)
         }
         ReplaceMode::Suffix => {
             for k in 0..=n {
                 if fits(n - k) && p.matches_units(&u[k..]) {
-                    let mut out = text[..offs[k]].to_vec();
+                    let mut out: S = whole(&text[..offs[k]]);
                     put(&mut out, rep, &text[offs[k]..]);
                     return out;
                 }
             }
-            text.to_vec()
+            whole(text)
         }
         // bash: an empty value is replaced whole when the pattern matches the empty string.
         ReplaceMode::First | ReplaceMode::All if n == 0 => {
-            let mut out = Vec::new();
+            let mut out = S::default();
             if !pat.is_empty() && p.matches_units(&[]) {
                 put(&mut out, rep, b"");
             }
             out
         }
         ReplaceMode::First | ReplaceMode::All => {
-            let mut out = Vec::new();
+            let mut out = S::default();
             let mut i = 0;
             let mut last = 0;
             while i <= n {
@@ -794,7 +816,7 @@ pub(crate) fn replace_with(
                 };
                 match found {
                     Some(e) => {
-                        out.extend_from_slice(&text[offs[last]..offs[i]]);
+                        out.put(&text[offs[last]..offs[i]]);
                         put(&mut out, rep, &text[offs[i]..offs[e]]);
                         i = e;
                         last = e;
@@ -805,7 +827,7 @@ pub(crate) fn replace_with(
                     None => i += 1,
                 }
             }
-            out.extend_from_slice(&text[offs[last.min(n)]..]);
+            out.put(&text[offs[last.min(n)]..]);
             out
         }
     }

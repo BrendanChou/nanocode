@@ -340,7 +340,7 @@ pub(crate) async fn zone(vp: &Vp) -> Zone {
     if tz.is_none() && vp.core.utilities.unconfigured {
         return Zone::utc();
     }
-    load(vp.host(), tz.as_deref())
+    load(vp.host(), &vp.core.sched, tz.as_deref())
         .await
         .unwrap_or_else(Zone::utc)
 }
@@ -412,7 +412,11 @@ const ZONES: &[(&[u8], &[u8])] = &[
     (b"Asia/Tehran", b"<+0330>-3:30"),
 ];
 
-pub(crate) async fn load(host: &dyn crate::Host, tz: Option<&[u8]>) -> Option<Zone> {
+pub(crate) async fn load(
+    host: &dyn crate::Host,
+    sched: &crate::sched::Sched,
+    tz: Option<&[u8]>,
+) -> Option<Zone> {
     let files: Vec<Vec<u8>> = match tz {
         None => vec![b"/etc/localtime".to_vec()],
         Some(t) => {
@@ -444,7 +448,7 @@ pub(crate) async fn load(host: &dyn crate::Host, tz: Option<&[u8]>) -> Option<Zo
         if let Ok(file) = host.open(&f, OpenOptions::read()).await {
             let obj = crate::fd::FdObj::File(file);
             let mut data = Vec::new();
-            if obj.read_to_end(&mut data).await.is_ok()
+            if obj.read_to_end(sched, &mut data).await.is_ok()
                 && let Some(z) = parse_tzif(&data)
             {
                 return Some(z);
