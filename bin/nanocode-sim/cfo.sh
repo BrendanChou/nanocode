@@ -1018,6 +1018,7 @@ default_table='
 1 canary_audit_parity_agy_signature_only_chunk canary:8 --scenario audit_parity --mutation agy_signature_only_chunk
 1 canary_audit_parity_claude_non_object_tool_json_and_ctx_trunc canary:8 --scenario audit_parity --mutation claude_non_object_tool_json_and_ctx_trunc
 1 canary_audit_parity_claude_fable55_and_web_trunc canary:8 --scenario audit_parity --mutation claude_fable55_and_web_trunc
+1 canary_audit_parity_run_terminal_rejects_null_usage canary:8 --scenario audit_parity --mutation run_terminal_rejects_null_usage
 4 admission pass --scenario admission
 1 admission_twice pass --scenario admission --twice
 1 canary_admission_admission_unbounded canary:8 --scenario admission --mutation admission_unbounded

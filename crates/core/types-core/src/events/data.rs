@@ -150,6 +150,17 @@ where
     Option::<Borrowed<'a>>::deserialize(deserializer).map(|value| value.map(|value| value.0))
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    if crate::sim::mutated(crate::sim::Mutation::RunTerminalRejectsNullUsage) {
+        return T::deserialize(deserializer);
+    }
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RunEvent {
@@ -166,6 +177,7 @@ pub enum RunEvent {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunStarted {
+    #[serde(default)]
     pub mode: String,
 
     pub model: String,
@@ -178,10 +190,12 @@ pub struct RunStarted {
 
     pub orchestration: String,
 
+    #[serde(default)]
     pub websocket_url: String,
 
     pub workspace: Option<String>,
 
+    #[serde(default)]
     pub instruction_bytes: usize,
 }
 
@@ -212,6 +226,7 @@ pub enum RunStatus {
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct EventUsage {
     pub input_tokens: u64,
 
@@ -227,6 +242,7 @@ pub struct EventUsage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct RunMetrics {
     pub model_calls: u32,
 
@@ -258,8 +274,10 @@ pub struct RunMetrics {
 
     pub tool_wall_duration_ns: u64,
 
+    #[serde(default, deserialize_with = "null_as_default")]
     pub usage: EventUsage,
 
+    #[serde(default, deserialize_with = "null_as_default")]
     pub warmup_usage: EventUsage,
 }
 
@@ -269,14 +287,17 @@ pub struct RunTerminal {
 
     pub model: String,
 
+    #[serde(default)]
     pub reasoning_mode: String,
 
+    #[serde(default)]
     pub effort: String,
 
     pub transport: String,
 
     pub orchestration: String,
 
+    #[serde(default)]
     pub duration_ms: u64,
 
     pub duration_ns: u64,

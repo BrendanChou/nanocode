@@ -1442,6 +1442,7 @@ dependencies = [
  "nanocode-tool-runtime",
  "nanocode-trace",
  "nanocode-turnlog",
+ "nanocode-types-core",
  "nanocode-websocket",
  "nanocode-workspace",
  "nanocode-workspace-fs",
