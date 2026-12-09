@@ -357,6 +357,35 @@ impl<'a> SliceRead<'a> {
         }
     }
 
+    pub(crate) fn starts_with_ascii_token(&mut self, token: &str) -> bool {
+        let original_index = self.index;
+        let mut i = original_index;
+
+        for token_byte in token.bytes() {
+            let Some(&read_byte) = self.slice.get(i) else {
+                return false;
+            };
+            if read_byte == b'\\' {
+                if self.slice.get(i + 1) != Some(&b'u') {
+                    return false;
+                }
+                self.index = i + 2;
+                let escaped = self.decode_hex_escape();
+                self.index = original_index;
+                if escaped.ok() != Some(token_byte as u16) {
+                    return false;
+                }
+                i += 6;
+            } else if read_byte != token_byte {
+                return false;
+            } else {
+                i += 1;
+            }
+        }
+
+        self.slice.get(i) == Some(&b'"')
+    }
+
     fn skip_to_escape(&mut self, forbid_control_characters: bool) {
         if self.index == self.slice.len()
             || is_escape(self.slice[self.index], forbid_control_characters)

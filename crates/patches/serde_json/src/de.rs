@@ -980,6 +980,126 @@ impl<'de, R: Read<'de>> Deserializer<R> {
     }
 }
 
+impl<'de> Deserializer<read::SliceRead<'de>> {
+    pub(crate) fn ignore_raw_value(&mut self) -> Result<()> {
+        self.scratch.clear();
+        let mut enclosing = None;
+
+        loop {
+            let peek = match tri!(self.parse_whitespace()) {
+                Some(b) => b,
+                None => {
+                    return Err(self.peek_error(ErrorCode::EofWhileParsingValue));
+                }
+            };
+
+            let frame = match peek {
+                b'n' => {
+                    self.eat_char();
+                    tri!(self.parse_ident(b"ull"));
+                    None
+                }
+                b't' => {
+                    self.eat_char();
+                    tri!(self.parse_ident(b"rue"));
+                    None
+                }
+                b'f' => {
+                    self.eat_char();
+                    tri!(self.parse_ident(b"alse"));
+                    None
+                }
+                b'-' => {
+                    self.eat_char();
+                    tri!(self.ignore_integer());
+                    None
+                }
+                b'0'..=b'9' => {
+                    tri!(self.ignore_integer());
+                    None
+                }
+                b'"' => {
+                    self.eat_char();
+                    tri!(self.read.ignore_str());
+                    None
+                }
+                frame @ (b'[' | b'{') => {
+                    self.scratch.extend(enclosing.take());
+                    self.eat_char();
+                    Some(frame)
+                }
+                _ => return Err(self.peek_error(ErrorCode::ExpectedSomeValue)),
+            };
+
+            let (mut accept_comma, mut frame) = match frame {
+                Some(frame) => (false, frame),
+                None => match enclosing.take() {
+                    Some(frame) => (true, frame),
+                    None => return Ok(()),
+                },
+            };
+
+            loop {
+                match tri!(self.parse_whitespace()) {
+                    Some(b',') if accept_comma => {
+                        self.eat_char();
+                        break;
+                    }
+                    Some(b']') if frame == b'[' => {}
+                    Some(b'}') if frame == b'{' || frame == b':' => {}
+                    Some(_) => {
+                        if accept_comma {
+                            return Err(self.peek_error(match frame {
+                                b'[' => ErrorCode::ExpectedListCommaOrEnd,
+                                b'{' | b':' => ErrorCode::ExpectedObjectCommaOrEnd,
+                                _ => unreachable!(),
+                            }));
+                        } else {
+                            break;
+                        }
+                    }
+                    None => {
+                        return Err(self.peek_error(match frame {
+                            b'[' => ErrorCode::EofWhileParsingList,
+                            b'{' | b':' => ErrorCode::EofWhileParsingObject,
+                            _ => unreachable!(),
+                        }));
+                    }
+                }
+
+                self.eat_char();
+                frame = match self.scratch.pop() {
+                    Some(frame) => frame,
+                    None => return Ok(()),
+                };
+                accept_comma = true;
+            }
+
+            if frame == b'{' || frame == b':' {
+                match tri!(self.parse_whitespace()) {
+                    Some(b'"') => self.eat_char(),
+                    Some(_) => return Err(self.peek_error(ErrorCode::KeyMustBeAString)),
+                    None => return Err(self.peek_error(ErrorCode::EofWhileParsingObject)),
+                }
+                if frame == b'{' {
+                    if self.read.starts_with_ascii_token(crate::raw::TOKEN) {
+                        return Err(self.error(ErrorCode::NestedRawValue));
+                    }
+                    frame = b':';
+                }
+                tri!(self.read.ignore_str());
+                match tri!(self.parse_whitespace()) {
+                    Some(b':') => self.eat_char(),
+                    Some(_) => return Err(self.peek_error(ErrorCode::ExpectedColon)),
+                    None => return Err(self.peek_error(ErrorCode::EofWhileParsingObject)),
+                }
+            }
+
+            enclosing = Some(frame);
+        }
+    }
+}
+
 impl FromStr for Number {
     type Err = Error;
 
@@ -1797,7 +1917,7 @@ where
     {
         self.de.eat_char();
 
-        let peek = match tri!(self.de.next_char()) {
+        let peek = match tri!(self.de.peek()) {
             Some(b) => b,
             None => {
                 return Err(self.de.peek_error(ErrorCode::EofWhileParsingValue));
@@ -1806,10 +1926,12 @@ where
 
         let value = match peek {
             b't' => {
+                self.de.eat_char();
                 tri!(self.de.parse_ident(b"rue\""));
                 visitor.visit_bool(true)
             }
             b'f' => {
+                self.de.eat_char();
                 tri!(self.de.parse_ident(b"alse\""));
                 visitor.visit_bool(false)
             }

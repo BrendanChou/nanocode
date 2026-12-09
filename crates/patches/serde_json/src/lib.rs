@@ -1,4 +1,4 @@
-#![doc(html_root_url = "https://docs.rs/serde_json/1.0.150")]
+#![doc(html_root_url = "https://docs.rs/serde_json/1.0.157")]
 #![allow(
     clippy::collapsible_else_if,
     clippy::comparison_chain,

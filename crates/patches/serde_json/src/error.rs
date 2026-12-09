@@ -26,6 +26,7 @@ impl Error {
     pub fn classify(&self) -> Category {
         match self.err.code {
             ErrorCode::Message(_) => Category::Data,
+            ErrorCode::NestedRawValue | ErrorCode::RawValueWhitespace => Category::Data,
             ErrorCode::Io(_) => Category::Io,
             ErrorCode::EofWhileParsingList
             | ErrorCode::EofWhileParsingObject
@@ -169,6 +170,10 @@ pub(crate) enum ErrorCode {
     UnexpectedEndOfHexEscape,
 
     RecursionLimitExceeded,
+
+    NestedRawValue,
+
+    RawValueWhitespace,
 }
 
 impl Error {
@@ -240,6 +245,10 @@ impl Display for ErrorCode {
             ErrorCode::TrailingCharacters => f.write_str("trailing characters"),
             ErrorCode::UnexpectedEndOfHexEscape => f.write_str("unexpected end of hex escape"),
             ErrorCode::RecursionLimitExceeded => f.write_str("recursion limit exceeded"),
+            ErrorCode::NestedRawValue => f.write_str("unsupported nesting of RawValue"),
+            ErrorCode::RawValueWhitespace => {
+                f.write_str("RawValue has leading or trailing whitespace")
+            }
         }
     }
 }

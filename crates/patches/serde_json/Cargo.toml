@@ -2,7 +2,7 @@
 edition = "2021"
 rust-version = "1.71"
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 description = "A JSON serialization file format"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/serde-rs/json"

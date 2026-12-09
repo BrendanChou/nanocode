@@ -2219,7 +2219,7 @@ dependencies = [
 
 [[package]]
 name = "serde_json"
-version = "1.0.150"
+version = "1.0.157"
 dependencies = [
  "indexmap",
  "itoa",
