@@ -12,6 +12,8 @@ use std::{
     time::Duration,
 };
 
+const MAX_HEADLESS_BUSY_REFRESHES: u64 = 3;
+
 pub(super) struct KeptRequest {
     pub(super) request: Arc<MessagesRequest>,
     pub(super) sent: Arc<WireScratch>,
@@ -82,12 +84,15 @@ impl State {
         if !continues && !self.conversation.busy() {
             return None;
         }
-        let allowed = kept
+        let mut allowed = kept
             .request
             .model
             .parse::<ClaudeModel>()
             .ok()?
             .cache_refreshes(one_hour, kept.request.speed == Some(crate::Speed::Fast))?;
+        if !continues {
+            allowed = allowed.min(MAX_HEADLESS_BUSY_REFRESHES);
+        }
         if self.refreshes.load(Ordering::SeqCst) >= allowed {
             return None;
         }

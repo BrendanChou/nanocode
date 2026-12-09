@@ -34,7 +34,7 @@ use nanocode_durability::{
 };
 use nanocode_http::layer::Sender;
 use nanocode_sync::future::{Either, select};
-use nanocode_sync::{Atom, Signal};
+use nanocode_sync::{Atom, Signal, join_in_order};
 use nanocode_tool_contracts::{ToolContext, ToolDefinition, ToolInput};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
@@ -621,6 +621,62 @@ enum ToolRoute {
     ClaudeWrite,
     ClaudeEdit,
     CodexExecCommand,
+}
+
+fn tool_supports_parallel(
+    runtime: &ToolRuntime,
+    route: ToolRoute,
+    call: &crate::types::PiToolCall,
+) -> bool {
+    if call
+        .arguments
+        .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
+        .is_some()
+    {
+        return true;
+    }
+    match route {
+        ToolRoute::ClaudeRead => runtime.supports_parallel_tool_calls("Read"),
+        ToolRoute::Direct => runtime.supports_parallel_tool_calls(&call.name),
+        ToolRoute::ClaudeBash
+        | ToolRoute::ClaudeWrite
+        | ToolRoute::ClaudeEdit
+        | ToolRoute::CodexExecCommand => false,
+    }
+}
+
+fn tool_call_batches(
+    tool_calls: &[crate::types::PiToolCall],
+    tool_routes: &std::collections::HashMap<String, ToolRoute>,
+    runtime: &ToolRuntime,
+) -> Vec<std::ops::Range<usize>> {
+    let mut batches = Vec::new();
+    let mut index = 0;
+    while index < tool_calls.len() {
+        let route = tool_routes
+            .get(&tool_calls[index].name)
+            .copied()
+            .unwrap_or(ToolRoute::Direct);
+        if !tool_supports_parallel(runtime, route, &tool_calls[index]) {
+            batches.push(index..index + 1);
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < tool_calls.len() {
+            let next_route = tool_routes
+                .get(&tool_calls[index].name)
+                .copied()
+                .unwrap_or(ToolRoute::Direct);
+            if !tool_supports_parallel(runtime, next_route, &tool_calls[index]) {
+                break;
+            }
+            index += 1;
+        }
+        batches.push(start..index);
+    }
+    batches
 }
 
 fn pi_spec(name: &str) -> Option<PiToolSpec> {
@@ -1768,153 +1824,184 @@ impl Inner {
             let mut round_all_errors = true;
             let mut round_error_sig = String::new();
             let mut extract_block_idx: u32 = 0;
-            for (idx, call) in tool_calls.iter().enumerate() {
+            let batches = tool_call_batches(&tool_calls, &tool_routes, &self.config.runtime);
+            for batch in batches {
                 if cancel.is_fired() || self.life() != OPEN {
                     outcome = Err(NanocodeError::TurnCancelled);
-                    cancelled_at = Some(idx);
+                    cancelled_at = Some(batch.start);
                     break;
                 }
 
-                let is_extractable_tool = specs.iter().any(|spec| spec.name == call.name)
-                    || crate::tools::HAND_TOOLS.contains(&call.name.as_str());
-                if is_extractable_tool {
-                    if let Some(seq) = model_out_seq {
-                        let _ = self
-                            .commit_pi_fact(Fact::Intent(Intent {
-                                turn: prompt.request_id.clone(),
-                                call_id: call.id.clone(),
-                                tool: call.name.clone(),
-                                target: IntentTarget::ToolUse(BlockRef {
-                                    model_out: seq,
-                                    block: extract_block_idx,
-                                }),
-                                cell: false,
-                            }))
-                            .await;
+                for idx in batch.clone() {
+                    let call = &tool_calls[idx];
+                    let is_extractable_tool = specs.iter().any(|spec| spec.name == call.name)
+                        || crate::tools::HAND_TOOLS.contains(&call.name.as_str());
+                    if is_extractable_tool {
+                        if let Some(seq) = model_out_seq {
+                            let _ = self
+                                .commit_pi_fact(Fact::Intent(Intent {
+                                    turn: prompt.request_id.clone(),
+                                    call_id: call.id.clone(),
+                                    tool: call.name.clone(),
+                                    target: IntentTarget::ToolUse(BlockRef {
+                                        model_out: seq,
+                                        block: extract_block_idx,
+                                    }),
+                                    cell: false,
+                                }))
+                                .await;
+                        }
+                        extract_block_idx = extract_block_idx.saturating_add(1);
                     }
-                    extract_block_idx = extract_block_idx.saturating_add(1);
+
+                    emit_event(
+                        &events,
+                        AgentEventKind::ToolCall,
+                        json!({
+                            "call_id": call.id,
+                            "tool": call.name,
+                            "arguments": call.arguments,
+                        }),
+                    );
                 }
 
-                emit_event(
-                    &events,
-                    AgentEventKind::ToolCall,
-                    json!({
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "arguments": call.arguments,
-                    }),
-                );
-
-                let tool_started = nanocode_platform::now();
-                let (result_content, is_error) = if let Some(unparsed) = call
-                    .arguments
-                    .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
-                {
-                    let err_msg = unparsed
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("invalid JSON arguments");
-                    (
-                        vec![PiContent::Text {
-                            text: format!(
-                                "Malformed JSON arguments for tool '{}': {err_msg}. Retry with valid JSON object arguments.",
-                                call.name
-                            ),
-                        }],
-                        true,
-                    )
-                } else {
-                    let ctx = ToolContext::new(
-                        self.model_name(),
-                        &self.config.session_id,
-                        &call.id,
-                        &[],
-                        0,
-                    )
-                    .with_turn_id(Some(&turn_id))
-                    .with_root_session_id(Some(&self.config.lineage.root_session_id));
+                let model_name = self.model_name();
+                let session_id = &self.config.session_id;
+                let root_session_id = &self.config.lineage.root_session_id;
+                let runtime = &self.config.runtime;
+                let batch_results = join_in_order(batch.clone().map(|idx| {
+                    let call = &tool_calls[idx];
                     let route = tool_routes
                         .get(&call.name)
                         .copied()
                         .unwrap_or(ToolRoute::Direct);
-                    let tool_fut = execute_routed_tool(
-                        &self.config.runtime,
-                        route,
-                        &call.name,
-                        &call.arguments,
-                        ctx,
+                    let cancel = Arc::clone(&cancel);
+                    let turn_id = turn_id.as_str();
+                    async move {
+                        let tool_started = nanocode_platform::now();
+                        let outcome = if let Some(unparsed) = call
+                            .arguments
+                            .get(crate::types::UNPARSED_TOOL_ARGUMENTS_KEY)
+                        {
+                            let err_msg = unparsed
+                                .get("error")
+                                .and_then(Value::as_str)
+                                .unwrap_or("invalid JSON arguments");
+                            Some((
+                                vec![PiContent::Text {
+                                    text: format!(
+                                        "Malformed JSON arguments for tool '{}': {err_msg}. Retry with valid JSON object arguments.",
+                                        call.name
+                                    ),
+                                }],
+                                true,
+                            ))
+                        } else {
+                            let ctx = ToolContext::new(model_name, session_id, &call.id, &[], 0)
+                                .with_turn_id(Some(turn_id))
+                                .with_root_session_id(Some(root_session_id));
+                            let tool_fut = execute_routed_tool(
+                                runtime,
+                                route,
+                                &call.name,
+                                &call.arguments,
+                                ctx,
+                            );
+                            let cancel_tool = cancel.wait();
+                            match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
+                                Either::Left((Ok(result), _)) => Some(result),
+                                Either::Left((Err(error), _)) => {
+                                    Some((vec![PiContent::Text { text: error }], true))
+                                }
+                                Either::Right(((), _)) => None,
+                            }
+                        };
+                        let tool_duration_ns =
+                            u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
+                                .unwrap_or(u64::MAX);
+                        outcome.map(|(content, is_error)| (content, is_error, tool_duration_ns))
+                    }
+                }))
+                .await;
+
+                let mut batch_cancelled = false;
+                for (idx, result) in batch.clone().zip(batch_results) {
+                    let call = &tool_calls[idx];
+                    let Some((result_content, is_error, tool_duration_ns)) = result else {
+                        batch_cancelled = true;
+                        outcome = Err(NanocodeError::TurnCancelled);
+                        messages.push(PiMessage::ToolResult {
+                            tool_call_id: call.id.clone(),
+                            tool_name: call.name.clone(),
+                            content: vec![PiContent::Text {
+                                text: "Tool call cancelled before completion.".to_owned(),
+                            }],
+                            is_error: true,
+                        });
+                        continue;
+                    };
+
+                    emit_event(
+                        &events,
+                        AgentEventKind::ToolResult,
+                        json!({
+                            "call_id": call.id,
+                            "tool": call.name,
+                            "status": if is_error { "failed" } else { "completed" },
+                            "duration_ns": tool_duration_ns,
+                        }),
                     );
-                    let cancel_tool = cancel.wait();
-                    match select(Box::pin(tool_fut), Box::pin(cancel_tool)).await {
-                        Either::Left((Ok(result), _)) => result,
-                        Either::Left((Err(error), _)) => {
-                            (vec![PiContent::Text { text: error }], true)
-                        }
-                        Either::Right(((), _)) => {
-                            outcome = Err(NanocodeError::TurnCancelled);
-                            cancelled_at = Some(idx);
-                            break;
-                        }
-                    }
-                };
-                let tool_duration_ns =
-                    u64::try_from(nanocode_platform::elapsed(tool_started).as_nanos())
-                        .unwrap_or(u64::MAX);
 
-                emit_event(
-                    &events,
-                    AgentEventKind::ToolResult,
-                    json!({
-                        "call_id": call.id,
-                        "tool": call.name,
-                        "status": if is_error { "failed" } else { "completed" },
-                        "duration_ns": tool_duration_ns,
-                    }),
-                );
-
-                if is_error {
-                    let preview = result_content
-                        .iter()
-                        .filter_map(|block| match block {
-                            PiContent::Text { text } => Some(text.as_str()),
-                            _ => None,
-                        })
-                        .next()
-                        .unwrap_or_default();
-                    let cut = preview.floor_char_boundary(preview.len().min(160));
-                    if !round_error_sig.is_empty() {
-                        round_error_sig.push('|');
+                    if is_error {
+                        let preview = result_content
+                            .iter()
+                            .filter_map(|block| match block {
+                                PiContent::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .next()
+                            .unwrap_or_default();
+                        let cut = preview.floor_char_boundary(preview.len().min(160));
+                        if !round_error_sig.is_empty() {
+                            round_error_sig.push('|');
+                        }
+                        round_error_sig.push_str(&call.name);
+                        round_error_sig.push(':');
+                        round_error_sig.push_str(&preview[..cut]);
+                    } else {
+                        round_all_errors = false;
                     }
-                    round_error_sig.push_str(&call.name);
-                    round_error_sig.push(':');
-                    round_error_sig.push_str(&preview[..cut]);
-                } else {
-                    round_all_errors = false;
+                    if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+                        "tool_name": call.name,
+                        "content": result_content,
+                        "is_error": is_error,
+                        "success": !is_error,
+                    })) {
+                        let _ = self
+                            .commit_pi_fact(Fact::EffectResult(EffectResult {
+                                call_id: call.id.clone(),
+                                output: output_raw,
+                                duration_ns: Some(tool_duration_ns),
+                                status: Some(
+                                    if is_error { "failed" } else { "completed" }.to_owned(),
+                                ),
+                                tool: Some(call.name.clone()),
+                                structured_result: None,
+                            }))
+                            .await;
+                    }
+                    messages.push(PiMessage::ToolResult {
+                        tool_call_id: call.id.clone(),
+                        tool_name: call.name.clone(),
+                        content: result_content,
+                        is_error,
+                    });
                 }
-                if let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
-                    "tool_name": call.name,
-                    "content": result_content,
-                    "is_error": is_error,
-                    "success": !is_error,
-                })) {
-                    let _ = self
-                        .commit_pi_fact(Fact::EffectResult(EffectResult {
-                            call_id: call.id.clone(),
-                            output: output_raw,
-                            duration_ns: Some(tool_duration_ns),
-                            status: Some(if is_error { "failed" } else { "completed" }.to_owned()),
-                            tool: Some(call.name.clone()),
-                            structured_result: None,
-                        }))
-                        .await;
-                }
-                messages.push(PiMessage::ToolResult {
-                    tool_call_id: call.id.clone(),
-                    tool_name: call.name.clone(),
-                    content: result_content,
-                    is_error,
-                });
                 self.messages.set(messages.clone());
+                if batch_cancelled {
+                    cancelled_at = Some(batch.end);
+                    break;
+                }
             }
             let _ = self.persist_checkpoint().await;
 

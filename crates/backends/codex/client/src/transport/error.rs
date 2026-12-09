@@ -335,7 +335,7 @@ impl ResponsesError {
                 retry_after,
                 should_retry,
             } if should_retry.unwrap_or_else(|| {
-                retry::retryable_status(*status) && !api_error_is_terminal(body)
+                retry::retryable_status_with_body(*status, body) && !api_error_is_terminal(body)
             }) =>
             {
                 let class = match status {

@@ -404,7 +404,12 @@ fn push_user_message(input: &mut Vec<Value>, content: Option<&Value>, image_deta
     }
 }
 
-fn push_user_block(input: &mut Vec<Value>, pending: &mut Vec<Value>, block: &Value, image_detail: &str) {
+fn push_user_block(
+    input: &mut Vec<Value>,
+    pending: &mut Vec<Value>,
+    block: &Value,
+    image_detail: &str,
+) {
     let kind = block
         .get("type")
         .and_then(Value::as_str)
@@ -1151,7 +1156,9 @@ impl OpenAiStream {
             "response.output_item.added" => self.handle_item_added(&event),
             "response.function_call_arguments.delta" => self.handle_function_args_delta(&event),
             "response.output_item.done" => self.handle_item_done(&event)?,
-            "response.completed" | "response.done" | "response.incomplete" => self.handle_completed(&event)?,
+            "response.completed" | "response.done" | "response.incomplete" => {
+                self.handle_completed(&event)?
+            }
             "response.failed" | "error" => return Err(extract_stream_error(&event)),
             _ => {}
         }
@@ -1417,11 +1424,17 @@ fn extract_usage_delta(resp: Option<&Value>) -> UsageDelta {
         .and_then(|value| value.get("output_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
+    let reasoning_tokens = usage
+        .and_then(|value| value.get("output_tokens_details"))
+        .and_then(|details| details.get("reasoning_tokens"))
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
     UsageDelta {
         input_tokens: Some(input_tokens),
         cache_read_input_tokens: Some(cached),
         cache_creation_input_tokens: Some(0),
         output_tokens: Some(output_tokens),
+        reasoning_output_tokens: Some(reasoning_tokens),
         cost: None,
         iterations: Vec::new(),
     }
@@ -1484,7 +1497,10 @@ mod tests {
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"model\":\"gpt-6.2-sol\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":2}}}\n\n"
         );
         let mut headers = HeaderMap::new();
-        headers.insert(CONTENT_TYPE, HeaderValue::from_static("application/octet-stream"));
+        headers.insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/octet-stream"),
+        );
         let response = HttpResponse::new(
             StatusCode::OK,
             headers,

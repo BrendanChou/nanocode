@@ -69,6 +69,10 @@ pub(super) fn request_response<'a>(
                             cache_write_tokens: response.usage.cache_creation_input_tokens,
                         },
                         output_tokens: response.usage.output_tokens,
+                        output_tokens_details: (response.usage.reasoning_output_tokens > 0)
+                            .then_some(event::OutputTokensDetails {
+                                reasoning_tokens: response.usage.reasoning_output_tokens,
+                            }),
                         total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
                     },
                     speed: match speed {
@@ -456,22 +460,17 @@ pub(super) fn request_response<'a>(
                 result = opening.instrument(attempt_span.clone()) => result,
             };
             telemetry::record_hedge(&attempt_span, hedge);
+            let mut keep_reach = None;
             if opened.is_ok() {
                 response_headers_ns = Some(elapsed_ns());
-                send_ns = Some(telemetry::elapsed_ns(attempt_started));
+                let reach = nanocode_platform::elapsed(attempt_started);
+                send_ns = Some(u64::try_from(reach.as_nanos()).unwrap_or(u64::MAX));
+                keep_reach = Some(reach);
+                state.kept.set(None);
                 state.requested.set(Some(attempt_started));
                 state
                     .requested_at
                     .store(nanocode_platform::unix_millis() / 1000, Ordering::SeqCst);
-                if events.is_some() && request.cache_control.is_some() && turn.is_none() {
-                    state.keep(keep::KeptRequest {
-                        request: Arc::clone(&request),
-                        sent: Arc::clone(&sent),
-                        wire_profile: context.wire_profile.cloned(),
-                        origin: context.origin.clone(),
-                        reach: nanocode_platform::elapsed(attempt_started),
-                    });
-                }
             }
             let result = match opened {
                 Err(error) => Err(error),
@@ -484,6 +483,11 @@ pub(super) fn request_response<'a>(
                     let mut tool_blocks: HashMap<usize, (String, String)> = HashMap::new();
                     loop {
                         let receive_started = nanocode_platform::now();
+                        let idle_limit = if first_output.is_some() {
+                            nanocode_backend_claude_client::MESSAGES_STREAM_IDLE_TIMEOUT
+                        } else {
+                            nanocode_backend_claude_client::MESSAGES_HEAD_TIMEOUT
+                        };
                         let mut next = nanocode_sync::select! {
                             () = &mut cancelled => {
                                 telemetry::cancel_attempt(&attempt_span);
@@ -492,6 +496,19 @@ pub(super) fn request_response<'a>(
                             () = steered(preempt.as_deref_mut().filter(|_| preemptible(recovery.as_ref()))) => {
                                 telemetry::cancel_attempt(&attempt_span);
                                 return Err(ResponseFailure { error: NanocodeError::TurnCancelled, recovery: None });
+                            }
+                            () = sleep(idle_limit) => {
+                                break Err(ClaudeError::Transport(
+                                    crate::transport::HttpError::Transport {
+                                        detail: format!(
+                                            "Messages stream stalled without progress for {}s",
+                                            idle_limit.as_secs()
+                                        ),
+                                        retryable: true,
+                                        timeout: true,
+                                        unsent: false,
+                                    },
+                                ));
                             }
                             event = stream.next().instrument(attempt_span.clone()) => event,
                         };
@@ -674,6 +691,19 @@ pub(super) fn request_response<'a>(
             let error = match result {
                 Ok(mut response) => {
                     telemetry::complete_attempt(&attempt_span);
+                    if let Some(reach) = keep_reach
+                        && events.is_some()
+                        && request.cache_control.is_some()
+                        && turn.is_none()
+                    {
+                        state.keep(keep::KeptRequest {
+                            request: Arc::clone(&request),
+                            sent: Arc::clone(&sent),
+                            wire_profile: context.wire_profile.cloned(),
+                            origin: context.origin.clone(),
+                            reach,
+                        });
+                    }
                     let blank = |block: &ContentBlock| matches!(block, ContentBlock::Text { text, .. } if text.trim().is_empty());
                     if !response.content.iter().all(blank) {
                         response.content.retain(|block| !blank(block));
@@ -772,7 +802,7 @@ pub(super) fn request_response<'a>(
 
             let patient = !accepted
                 && !context.disable_tools
-                && matches!(&error, ClaudeError::Http { status, .. } if retry::patient_status(*status));
+                && matches!(&error, ClaudeError::Http { status, body, .. } if retry::patient_status_with_body(*status, body));
             let uncertain = !patient
                 && (accepted
                     || matches!(&error, ClaudeError::Transport(error) if !error.is_unsent())
@@ -803,14 +833,15 @@ pub(super) fn request_response<'a>(
             };
 
             let stall = accepted
-                && matches!(
+                && (matches!(
                     &error,
                     ClaudeError::Transport(crate::transport::HttpError::Transport {
                         timeout: true,
                         unsent: false,
                         ..
                     })
-                );
+                ) || (first_output.is_none()
+                    && matches!(&error, ClaudeError::IncompleteStream)));
             let stalled_again = stall && stalled;
             stalled |= stall;
             let delay = if patient {

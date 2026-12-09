@@ -270,7 +270,7 @@ pub fn default_context_window(model: &str) -> u64 {
     {
         1_000_000
     } else if lower.contains("gpt-6") || lower.contains("gpt-5") {
-        400_000
+        500_000
     } else {
         200_000
     }

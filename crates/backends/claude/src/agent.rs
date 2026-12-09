@@ -271,6 +271,9 @@ pub(crate) fn add_usage(total: &mut Usage, usage: &Usage) {
         .cache_creation_input_tokens
         .saturating_add(usage.cache_creation_input_tokens);
     total.output_tokens = total.output_tokens.saturating_add(usage.output_tokens);
+    total.reasoning_output_tokens = total
+        .reasoning_output_tokens
+        .saturating_add(usage.reasoning_output_tokens);
     total.hedge_input_tokens = total
         .hedge_input_tokens
         .saturating_add(usage.hedge_input_tokens);
@@ -316,7 +319,7 @@ fn turn_usage(usage: &Usage) -> TurnUsage {
         cached_input_tokens: usage.cache_read_input_tokens,
         cache_write_input_tokens: usage.cache_creation_input_tokens,
         output_tokens: usage.output_tokens,
-        reasoning_output_tokens: 0,
+        reasoning_output_tokens: usage.reasoning_output_tokens,
         total_tokens: input_tokens.saturating_add(usage.output_tokens),
         estimated_cost,
         cost_status,

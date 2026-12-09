@@ -90,7 +90,14 @@ pub(super) struct ModelCallUsage {
     pub(super) input_tokens: u64,
     pub(super) input_tokens_details: InputTokensDetails,
     pub(super) output_tokens: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(super) output_tokens_details: Option<OutputTokensDetails>,
     pub(super) total_tokens: u64,
+}
+
+#[derive(Serialize)]
+pub(super) struct OutputTokensDetails {
+    pub(super) reasoning_tokens: u64,
 }
 
 #[derive(Serialize)]

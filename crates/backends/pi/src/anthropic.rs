@@ -3,6 +3,7 @@ use nanocode_agent_core::events::{AgentEventKind, AgentEventPublisher};
 use nanocode_agent_core::{NanocodeError, Result, Thinking};
 use nanocode_http::Method;
 use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+use nanocode_http::layer::retry;
 use nanocode_http::layer::{Request, RequestBody, Sender};
 use nanocode_sync::StreamExt;
 use nanocode_types::events::EventPayload;
@@ -30,7 +31,9 @@ fn cache_control_value(one_hour: bool) -> Value {
         json!({ "type": "ephemeral" })
     }
 }
-const MAX_RETRIES: u32 = 4;
+const MAX_RETRIES: u32 = 6;
+const RETRY_BASE_MS: u64 = 500;
+const RETRY_CAP_MS: u64 = 30_000;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct AnthropicEndpoint {
@@ -929,8 +932,15 @@ fn publish_json(events: &AgentEventPublisher, kind: AgentEventKind, payload: Val
     }
 }
 
-fn is_retryable_status(status: u16) -> bool {
-    status == 408 || status == 429 || status == 529 || (500..=599).contains(&status)
+fn is_retryable_response(status: u16, body: &str) -> bool {
+    retry::retryable_status_with_body(status, body)
+}
+
+fn retry_delay(attempt: u32, server_delay: Option<Duration>) -> Duration {
+    let backoff = retry::jittered_backoff(RETRY_BASE_MS, attempt, RETRY_CAP_MS);
+    server_delay.map_or(backoff, |delay| {
+        delay.max(backoff).min(Duration::from_secs(60))
+    })
 }
 
 pub async fn run_stream(
@@ -1004,10 +1014,7 @@ pub async fn run_stream(
             Err(error) => {
                 if attempt < MAX_RETRIES {
                     attempt += 1;
-                    nanocode_platform::sleep(Duration::from_millis(
-                        500 * u64::from(1u32 << attempt),
-                    ))
-                    .await;
+                    nanocode_platform::sleep(retry_delay(attempt, None)).await;
                     continue;
                 }
                 return Err(NanocodeError::InvalidRequest(format!(
@@ -1018,6 +1025,8 @@ pub async fn run_stream(
 
         let status = response.status.as_u16();
         if status >= 400 {
+            let server_delay = retry::retry_after(&response.headers);
+            let should_retry = retry::should_retry(&response.headers);
             let mut err_bytes = Vec::new();
             let mut body_stream = response.body;
             while let Some(chunk) = body_stream.next().await {
@@ -1029,10 +1038,11 @@ pub async fn run_stream(
             if let Some(secret) = endpoint.api_key.as_deref().filter(|s| !s.is_empty()) {
                 err_text = err_text.replace(secret, "[REDACTED]");
             }
-            if is_retryable_status(status) && attempt < MAX_RETRIES {
+            let retryable =
+                should_retry.unwrap_or_else(|| is_retryable_response(status, &err_text));
+            if retryable && attempt < MAX_RETRIES {
                 attempt += 1;
-                nanocode_platform::sleep(Duration::from_millis(500 * u64::from(1u32 << attempt)))
-                    .await;
+                nanocode_platform::sleep(retry_delay(attempt, server_delay)).await;
                 continue;
             }
             return Err(NanocodeError::InvalidRequest(format!(

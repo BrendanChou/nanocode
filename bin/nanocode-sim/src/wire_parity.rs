@@ -1659,6 +1659,42 @@ fn check_extended_parity(
         ));
     }
 
+    let cf_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        status: 403,
+        body: "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>cf-ray</body></html>".to_owned(),
+        retry_after: None,
+        should_retry: None,
+    };
+    let auth_403 = nanocode_backend_claude_client::ClaudeError::Http {
+        status: 403,
+        body: r#"{"type":"error","error":{"type":"permission_error","message":"Forbidden"}}"#
+            .to_owned(),
+        retry_after: None,
+        should_retry: None,
+    };
+    if !cf_403.is_transient() || auth_403.is_transient() {
+        return Err("Claude Cloudflare WAF 403 retry classification failed".to_owned());
+    }
+    let reasoning_usage = nanocode_backend_claude_client::Usage {
+        input_tokens: 100,
+        output_tokens: 50,
+        reasoning_output_tokens: 30,
+        ..nanocode_backend_claude_client::Usage::default()
+    };
+    let encoded_reasoning = serde_json::to_value(&reasoning_usage).map_err(|e| e.to_string())?;
+    let zero_usage = nanocode_backend_claude_client::Usage::default();
+    let encoded_zero = serde_json::to_value(&zero_usage).map_err(|e| e.to_string())?;
+    if encoded_reasoning
+        .get("reasoning_output_tokens")
+        .and_then(Value::as_u64)
+        != Some(30)
+        || encoded_zero.get("reasoning_output_tokens").is_some()
+    {
+        return Err(format!(
+            "Claude reasoning_output_tokens serialization invariant failed: {encoded_reasoning} / {encoded_zero}"
+        ));
+    }
+
     stats.prefix_checks += 8;
     *digest = fnv(
         *digest,

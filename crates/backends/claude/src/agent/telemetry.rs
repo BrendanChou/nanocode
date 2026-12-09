@@ -114,6 +114,7 @@ pub(super) fn model_call_span(
         cached_input_tokens = Empty,
         cache_write_input_tokens = Empty,
         output_tokens = Empty,
+        reasoning_output_tokens = Empty,
         total_tokens = Empty,
         time_to_first_event_ns = Empty,
         time_to_first_output_ns = Empty,
@@ -252,6 +253,10 @@ pub(super) fn record_model_response(
         response.usage.cache_creation_input_tokens,
     );
     span.record("output_tokens", response.usage.output_tokens);
+    span.record(
+        "reasoning_output_tokens",
+        response.usage.reasoning_output_tokens,
+    );
     span.record(
         "total_tokens",
         input_tokens.saturating_add(response.usage.output_tokens),

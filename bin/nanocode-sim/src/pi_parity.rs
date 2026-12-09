@@ -1142,10 +1142,35 @@ fn run_checks_inner(
             || ProviderKind::for_model("gemini-3-flash") != ProviderKind::Google
             || nanocode_backend_pi::default_context_window("gemini-4-neon") != 1_048_576
             || nanocode_backend_pi::default_max_output_tokens("gemini-4-neon") != 65_536
+            || nanocode_backend_pi::default_context_window("gpt-5.4") != 500_000
+            || nanocode_backend_pi::default_context_window("gpt-6.2-sol") != 500_000
         {
             return Err(format!(
-                "Pi Google model routing/limits parity failed: routed={routed:?}"
+                "Pi model routing/limits parity failed: routed={routed:?}"
             ));
+        }
+        if !nanocode_http::layer::retry::retryable_status_with_body(
+            401,
+            r#"authentication failed (status=503): {"error":"Too many concurrent requests"}"#,
+        ) || !nanocode_http::layer::retry::retryable_status_with_body(401, "upstream overloaded")
+            || !nanocode_http::layer::retry::retryable_status_with_body(
+                403,
+                "<!DOCTYPE html><html><head><title>Just a moment...</title></head><body>cf-ray</body></html>",
+            )
+            || !nanocode_http::layer::retry::retryable_status_with_body(
+                403,
+                "<html><head><title>Attention Required! | Cloudflare</title></head></html>",
+            )
+            || nanocode_http::layer::retry::retryable_status_with_body(
+                401,
+                r#"{"error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+            )
+            || nanocode_http::layer::retry::retryable_status_with_body(
+                403,
+                r#"{"error":{"type":"permission_error","message":"Forbidden"}}"#,
+            )
+        {
+            return Err("HTTP transient 401/403 retry classification invariant failed".to_owned());
         }
         let google_msgs = vec![
             PiMessage::user_text("Inspect main.rs"),

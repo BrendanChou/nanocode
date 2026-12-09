@@ -183,9 +183,8 @@ impl ClaudeError {
                 should_retry,
                 ..
             } => should_retry.unwrap_or_else(|| {
-                (retry::retryable_status(*status)
-                    || (*status == 402 && transient_payment(body))
-                    || (*status == 401 && transient_auth(body)))
+                (retry::retryable_status_with_body(*status, body)
+                    || (*status == 402 && transient_payment(body)))
                     && !upstream_rejected(body)
             }),
             Self::Transport(error) => transport::is_transient(error),
@@ -260,29 +259,6 @@ fn transient_payment(body: &str) -> bool {
     })
 }
 
-fn transient_auth(body: &str) -> bool {
-    let lower = body.to_ascii_lowercase();
-    let wrapped_retryable = [
-        "status=429",
-        "status=502",
-        "status=503",
-        "status=504",
-        "status=529",
-    ]
-    .into_iter()
-    .any(|code| lower.contains(code));
-    let transient_message = [
-        "too many concurrent requests",
-        "service unavailable",
-        "temporarily unavailable",
-        "overloaded",
-        "rate limit",
-    ]
-    .into_iter()
-    .any(|phrase| lower.contains(phrase));
-    wrapped_retryable || transient_message
-}
-
 fn upstream_rejected(body: &str) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|value| {
         [&value["detail"], &value["error"]["message"]]
@@ -303,7 +279,9 @@ fn upstream_client_error(detail: &str) -> bool {
 }
 
 fn rejects_gzip(status: u16, from_anthropic: bool, body: &str) -> bool {
-    matches!(status, 400 | 403 | 415) && (!from_anthropic || (status == 400 && invalid_json(body)))
+    matches!(status, 400 | 403 | 415)
+        && !retry::is_cloudflare_waf_html(body)
+        && (!from_anthropic || (status == 400 && invalid_json(body)))
 }
 
 fn invalid_json(body: &str) -> bool {
@@ -2351,6 +2329,8 @@ pub struct Usage {
     pub cache_creation_input_tokens: u64,
     #[serde(default)]
     pub output_tokens: u64,
+    #[serde(default, skip_serializing_if = "no_tokens")]
+    pub reasoning_output_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_creation: Option<CacheCreation>,
     #[serde(
@@ -2445,6 +2425,8 @@ pub struct UsageDelta {
     pub cache_read_input_tokens: Option<u64>,
     pub cache_creation_input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_output_tokens: Option<u64>,
     #[serde(default, with = "nanocode_agent_types::usage::usd_number")]
     pub cost: Option<UsdAmount>,
     #[serde(default)]
@@ -6152,6 +6134,9 @@ impl MessageAccumulator {
                 if let Some(output) = usage.output_tokens {
                     self.message.usage.output_tokens = output;
                 }
+                if let Some(reasoning) = usage.reasoning_output_tokens {
+                    self.message.usage.reasoning_output_tokens = reasoning;
+                }
                 if let Some(cost) = usage.cost {
                     self.message.usage.cost = Some(cost);
                 }
@@ -6450,7 +6435,10 @@ mod transient_auth_tests {
         );
         assert!(astra_503.is_transient());
 
-        let wrapped_429 = http_err(401, "authentication failed (status=429): rate limit exceeded");
+        let wrapped_429 = http_err(
+            401,
+            "authentication failed (status=429): rate limit exceeded",
+        );
         assert!(wrapped_429.is_transient());
 
         let real_auth_err = http_err(
