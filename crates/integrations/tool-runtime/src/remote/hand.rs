@@ -346,7 +346,7 @@ impl Hand {
                         };
                         let mut fresh = false;
                         match dialed {
-                            Ok((socket, dialed, held)) => {
+                            Ok((socket, dialed, held, compressed)) => {
                                 let started = Instant::now();
                                 let role = if leaving.is_some() {
                                     Role::Standby
@@ -360,6 +360,7 @@ impl Hand {
                                     meter.clone(),
                                     role,
                                     held,
+                                    compressed,
                                 );
                                 let ended = loop {
                                     nanocode_sync::select! {
@@ -547,6 +548,7 @@ impl Serving {
         meter: Option<std::sync::Arc<Meter>>,
         role: Role,
         held: Option<String>,
+        compressed: bool,
     ) -> Self {
         let (notify, notes) = mpsc::unbounded_channel();
         let core = core.clone();
@@ -559,6 +561,7 @@ impl Serving {
                 meter,
                 role,
                 held,
+                compressed,
                 move || drop(notify.send(Note::Heard)),
                 move || drop(moved.send(Note::Moved)),
             )

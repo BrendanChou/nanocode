@@ -111,10 +111,22 @@ fn match_code(length: u32) -> u8 {
     }
 }
 
+const SMALL_SEQUENCE_COUNT: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum Built {
+    #[default]
+    None,
+    Predefined,
+    Committed,
+    Pending,
+}
+
 #[derive(Default)]
 pub(crate) struct SequenceCoder {
     committed: [Option<Table>; 3],
     pending: [Option<Table>; 3],
+    built: [Built; 3],
     codes: [Vec<u8>; 3],
     tables: [CTable; 3],
     spread: Vec<u8>,
@@ -125,10 +137,18 @@ impl SequenceCoder {
     pub(crate) const fn reset(&mut self) {
         self.committed = [None; 3];
         self.pending = [None; 3];
+        self.built = [Built::None; 3];
     }
 
     pub(crate) const fn commit(&mut self) {
-        self.committed = self.pending;
+        let mut index = 0;
+        while index < 3 {
+            self.committed[index] = self.pending[index];
+            if matches!(self.built[index], Built::Pending) {
+                self.built[index] = Built::Committed;
+            }
+            index += 1;
+        }
     }
 
     pub(crate) fn write(&mut self, out: &mut Vec<u8>, sequences: &[Sequence]) {
@@ -193,6 +213,7 @@ impl SequenceCoder {
             out.push(max_symbol as u8);
             self.tables[index].rle(max_symbol as u8);
             self.pending[index] = Some(Table::Rle);
+            self.built[index] = Built::Pending;
             return Mode::Rle;
         }
         let (defaults, default_log) = kind.defaults();
@@ -208,6 +229,19 @@ impl SequenceCoder {
             }
             _ => None,
         };
+        let best_reused = match (repeat, predefined) {
+            (Some(repeat), Some(predefined)) if predefined < repeat => {
+                Some((Mode::Predefined, predefined))
+            }
+            (Some(repeat), _) => Some((Mode::Repeat, repeat)),
+            (None, Some(predefined)) => Some((Mode::Predefined, predefined)),
+            (None, None) => None,
+        };
+        if total <= SMALL_SEQUENCE_COUNT
+            && let Some((mode, _)) = best_reused
+        {
+            return self.apply_reused(index, kind, mode);
+        }
         let table_log = fse::optimal_table_log(kind.table_log_max(), total, max_symbol);
         let mut norm = [0_i16; MATCH_LENGTH_BASELINES.len()];
         fse::normalize(
@@ -223,44 +257,8 @@ impl SequenceCoder {
         let compressed = fse::cost_bits(counts, max_symbol, &norm, table_log)
             .expect("a distribution covers its own symbols")
             + 8.0 * self.description.len() as f64;
-        let best_reused = match (repeat, predefined) {
-            (Some(repeat), Some(predefined)) if predefined < repeat => {
-                Some((Mode::Predefined, predefined))
-            }
-            (Some(repeat), _) => Some((Mode::Repeat, repeat)),
-            (None, Some(predefined)) => Some((Mode::Predefined, predefined)),
-            (None, None) => None,
-        };
         match best_reused {
-            Some((Mode::Repeat, cost)) if cost <= compressed => {
-                let Some(Table::Compressed {
-                    norm,
-                    max_symbol,
-                    table_log,
-                }) = self.committed[index]
-                else {
-                    let (defaults, default_log) = kind.defaults();
-                    self.tables[index].build(
-                        defaults,
-                        defaults.len() - 1,
-                        default_log,
-                        &mut self.spread,
-                    );
-                    return Mode::Repeat;
-                };
-                self.tables[index].build(&norm, max_symbol, table_log, &mut self.spread);
-                Mode::Repeat
-            }
-            Some((Mode::Predefined, cost)) if cost <= compressed => {
-                self.tables[index].build(
-                    defaults,
-                    defaults.len() - 1,
-                    default_log,
-                    &mut self.spread,
-                );
-                self.pending[index] = Some(Table::Predefined);
-                Mode::Predefined
-            }
+            Some((mode, cost)) if cost <= compressed => self.apply_reused(index, kind, mode),
             _ => {
                 out.extend_from_slice(&self.description);
                 self.tables[index].build(&norm, max_symbol, table_log, &mut self.spread);
@@ -269,8 +267,60 @@ impl SequenceCoder {
                     max_symbol,
                     table_log,
                 });
+                self.built[index] = Built::Pending;
                 Mode::Compressed
             }
+        }
+    }
+
+    fn apply_reused(&mut self, index: usize, kind: Kind, mode: Mode) -> Mode {
+        let (defaults, default_log) = kind.defaults();
+        match mode {
+            Mode::Repeat => {
+                match self.committed[index] {
+                    Some(Table::Compressed {
+                        norm,
+                        max_symbol,
+                        table_log,
+                    }) => {
+                        if self.built[index] != Built::Committed {
+                            self.tables[index].build(
+                                &norm,
+                                max_symbol,
+                                table_log,
+                                &mut self.spread,
+                            );
+                            self.built[index] = Built::Committed;
+                        }
+                    }
+                    _ => {
+                        if self.built[index] != Built::Predefined {
+                            self.tables[index].build(
+                                defaults,
+                                defaults.len() - 1,
+                                default_log,
+                                &mut self.spread,
+                            );
+                            self.built[index] = Built::Predefined;
+                        }
+                    }
+                }
+                Mode::Repeat
+            }
+            Mode::Predefined => {
+                if self.built[index] != Built::Predefined {
+                    self.tables[index].build(
+                        defaults,
+                        defaults.len() - 1,
+                        default_log,
+                        &mut self.spread,
+                    );
+                    self.built[index] = Built::Predefined;
+                }
+                self.pending[index] = Some(Table::Predefined);
+                Mode::Predefined
+            }
+            other => other,
         }
     }
 

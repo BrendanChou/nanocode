@@ -8,6 +8,7 @@ mod hand;
 mod message;
 #[cfg(not(target_family = "wasm"))]
 mod queue;
+pub mod wire;
 
 use std::{collections::HashMap, sync::Arc};
 
@@ -36,9 +37,10 @@ pub use hand::{
     HandActivity, HandBrain, HandCapabilities, HandConnection, HandCore, HandHost, HandSession,
     HostInfoSource, cut_output_for_sim,
 };
-#[cfg(not(target_family = "wasm"))]
-pub use message::websocket;
 pub use message::{MessageLink, MessageWriter, SocketMessage};
+#[cfg(not(target_family = "wasm"))]
+pub use message::{websocket, websocket_with_decoder};
+pub use wire::{WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
 
 #[cfg(not(target_family = "wasm"))]
 pub use queue::{
@@ -493,6 +495,19 @@ pub trait RemoteTransport: Send + Sync + 'static {
         Box::pin(async move {
             barrier.settle().await.map_err(unsaved)?;
             self.call(operation).await
+        })
+    }
+    fn call_output(
+        &self,
+        operation: RemoteOperation,
+        barrier: Option<Arc<dyn RemoteBarrier>>,
+    ) -> HostFuture<'_, Result<ToolOutput, CodeModeHostError>> {
+        Box::pin(async move {
+            let value = match barrier {
+                Some(barrier) => self.call_after(operation, barrier).await?,
+                None => self.call(operation).await?,
+            };
+            output_from_wire(value)
         })
     }
     fn recover<'a>(

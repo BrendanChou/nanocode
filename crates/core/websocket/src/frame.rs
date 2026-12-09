@@ -304,7 +304,15 @@ pub(crate) fn apply_mask(buffer: &mut [u8], mask: [u8; MASK_BYTES]) {
     let word = u64::from_ne_bytes([
         mask[0], mask[1], mask[2], mask[3], mask[0], mask[1], mask[2], mask[3],
     ]);
-    let (words, remainder) = buffer.as_chunks_mut::<MASK_WORD_BYTES>();
+    let (wide, rest) = buffer.as_chunks_mut::<32>();
+    for chunk in wide {
+        for i in 0..4 {
+            let slot = &mut chunk[i * 8..i * 8 + 8];
+            let val = u64::from_ne_bytes(slot.try_into().expect("eight bytes")) ^ word;
+            slot.copy_from_slice(&val.to_ne_bytes());
+        }
+    }
+    let (words, remainder) = rest.as_chunks_mut::<MASK_WORD_BYTES>();
     for bytes in words {
         *bytes = (u64::from_ne_bytes(*bytes) ^ word).to_ne_bytes();
     }

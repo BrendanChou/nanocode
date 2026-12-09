@@ -1,15 +1,17 @@
 use std::{
+    borrow::Cow,
     collections::{HashMap, HashSet},
     sync::Arc,
 };
 
 use nanocode_sync::Atom;
-use serde_json::{Map, Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value, json, value::RawValue};
 
 use super::nested;
 use crate::{
     ToolOutput, ToolOutputBody,
-    contract::ToolOutputWire,
+    contract::{ToolOutputWire, ToolProcessTraceWire},
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeNotification, CodeModeObserver,
         CodeModeUpdate, NestedToolCall,
@@ -30,11 +32,260 @@ fn has_float(value: &Value) -> bool {
 }
 
 fn encodes(text: &str, value: &Value) -> bool {
+    let first = text.as_bytes().first().copied();
+    let plausible = match value {
+        Value::Null => return text == "null",
+        Value::Bool(true) => return text == "true",
+        Value::Bool(false) => return text == "false",
+        Value::Number(_) => matches!(first, Some(b'-' | b'0'..=b'9')),
+        Value::String(_) => first == Some(b'"') && text.ends_with('"'),
+        Value::Array(_) => first == Some(b'[') && text.ends_with(']'),
+        Value::Object(_) => first == Some(b'{') && text.ends_with('}'),
+    };
+    if !plausible {
+        return false;
+    }
     serde_json::to_string(value).is_ok_and(|encoded| encoded == text)
         && (!has_float(value)
             || serde_json::from_str::<Value>(text)
                 .and_then(|parsed| serde_json::to_string(&parsed))
                 .is_ok_and(|encoded| encoded == text))
+}
+
+#[derive(Deserialize)]
+struct OutputField<'a> {
+    #[serde(borrow, default)]
+    output: Option<Cow<'a, str>>,
+}
+
+fn extract_raw_output(raw: &str) -> Option<Cow<'_, str>> {
+    if !raw.starts_with('{') {
+        return None;
+    }
+    serde_json::from_str::<OutputField<'_>>(raw)
+        .ok()
+        .and_then(|field| field.output)
+        .filter(|output| !output.is_empty())
+}
+
+#[derive(Serialize)]
+struct DirectReplyFrame<'a> {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    id: u64,
+    result: DirectReplyResult<'a>,
+}
+
+#[derive(Serialize)]
+enum DirectReplyResult<'a> {
+    Ok(DirectOutputPayload<'a>),
+}
+
+#[derive(Serialize)]
+struct DirectOutputPayload<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_prefix: Option<&'a str>,
+    success: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    structured_result: Option<DirectRawOrNull<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    metadata: Option<&'a RawValue>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_trace: Option<&'a ToolProcessTraceWire>,
+}
+
+enum DirectRawOrNull<'a> {
+    Raw(&'a RawValue),
+    Null,
+}
+
+impl Serialize for DirectRawOrNull<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Raw(raw) => raw.serialize(serializer),
+            Self::Null => serializer.serialize_unit(),
+        }
+    }
+}
+
+pub(crate) enum FastCallEncode {
+    Direct {
+        text: String,
+        full_wire: Option<Box<ToolOutputWire>>,
+    },
+    Fallback(Box<ToolOutput>),
+}
+
+pub(crate) fn encode_wire_reply_direct(
+    id: u64,
+    wire: &ToolOutputWire,
+    compact: bool,
+    output_prefix: bool,
+    max_frame_bytes: usize,
+) -> Result<Option<(String, bool)>, CodeModeHostError> {
+    let ToolOutputBody::Text(ref text) = wire.output else {
+        return Ok(None);
+    };
+    let raw_opt = wire.structured_result.as_deref();
+    let null_result = raw_opt
+        .is_some_and(|raw| raw.get() == "null" || serde_json::from_str::<()>(raw.get()).is_ok());
+    let mut out_text: Option<&str> = Some(text.as_str());
+    let mut out_prefix: Option<&str> = None;
+    let mut structured = raw_opt.map(DirectRawOrNull::Raw);
+    let mut used_prefix = false;
+    if compact && null_result && text == "null" {
+        out_text = None;
+        structured = Some(DirectRawOrNull::Null);
+    } else if raw_opt.is_some_and(|raw| {
+        let s = raw.get();
+        s.starts_with('"')
+            && serde_json::from_str::<Cow<'_, str>>(s).is_ok_and(|decoded| decoded == text.as_str())
+    }) {
+        structured = Some(DirectRawOrNull::Null);
+    } else if compact
+        && let Some(raw) = raw_opt
+        && !null_result
+    {
+        let raw_str = raw.get();
+        if text.as_str() == raw_str
+            && (!raw_str
+                .as_bytes()
+                .iter()
+                .any(|&b| b == b'.' || b == b'e' || b == b'E')
+                || serde_json::from_str::<Value>(raw_str)
+                    .is_ok_and(|parsed| encodes(text.as_str(), &parsed)))
+        {
+            out_text = None;
+        } else if output_prefix
+            && let Some(inner) = extract_raw_output(raw_str)
+            && let Some(head) = text.strip_suffix(inner.as_ref())
+        {
+            out_text = None;
+            out_prefix = Some(head);
+            used_prefix = true;
+        } else {
+            let first = text.as_bytes().first().copied();
+            let raw_first = raw_str.as_bytes().first().copied();
+            if first == raw_first
+                && let Ok(parsed) = serde_json::from_str::<Value>(raw_str)
+                && encodes(text.as_str(), &parsed)
+            {
+                out_text = None;
+            }
+        }
+    }
+    let frame = DirectReplyFrame {
+        kind: "reply",
+        id,
+        result: DirectReplyResult::Ok(DirectOutputPayload {
+            output: out_text,
+            output_prefix: out_prefix,
+            success: wire.success,
+            structured_result: structured,
+            metadata: wire.metadata.as_deref(),
+            process_trace: wire.process_trace.as_ref(),
+        }),
+    };
+    let encoded = serde_json::to_string(&frame).map_err(error)?;
+    if encoded.len() > max_frame_bytes {
+        return Ok(None);
+    }
+    Ok(Some((encoded, used_prefix)))
+}
+
+pub(crate) fn encode_call_reply_fast(
+    id: u64,
+    output: ToolOutput,
+    compact: bool,
+    output_prefix: bool,
+    resumable: bool,
+    max_frame_bytes: usize,
+) -> Result<FastCallEncode, CodeModeHostError> {
+    if !matches!(output.output, ToolOutputBody::Text(_)) {
+        return Ok(FastCallEncode::Fallback(Box::new(output)));
+    }
+    let wire = output.into_wire().map_err(error)?;
+    if let Some((text, used_prefix)) =
+        encode_wire_reply_direct(id, &wire, compact, output_prefix, max_frame_bytes)?
+    {
+        return Ok(FastCallEncode::Direct {
+            text,
+            full_wire: (resumable && used_prefix).then(|| Box::new(wire)),
+        });
+    }
+    let output = ToolOutput::from_wire(wire).map_err(error)?;
+    Ok(FastCallEncode::Fallback(Box::new(output)))
+}
+
+#[derive(Deserialize)]
+struct RawOutputWire {
+    #[serde(default)]
+    output: Option<ToolOutputBody>,
+    #[serde(default)]
+    output_prefix: Option<String>,
+    #[serde(default)]
+    output_images: Option<Box<RawValue>>,
+    #[serde(default = "default_true")]
+    success: bool,
+    #[serde(default)]
+    structured_result: Option<Box<RawValue>>,
+    #[serde(default)]
+    metadata: Option<Box<RawValue>>,
+    #[serde(default)]
+    process_trace: Option<ToolProcessTraceWire>,
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+pub fn output_from_raw(raw: &str) -> Result<ToolOutput, CodeModeHostError> {
+    let parsed: RawOutputWire = serde_json::from_str(raw).map_err(error)?;
+    if parsed.output_images.is_some() {
+        let value: Value = serde_json::from_str(raw).map_err(error)?;
+        return output_from_wire(value);
+    }
+    let null_result = parsed.output.is_none()
+        && parsed.output_prefix.is_none()
+        && parsed
+            .structured_result
+            .as_deref()
+            .is_some_and(|r| r.get() == "null");
+    let output = match parsed.output {
+        Some(body) => body,
+        None => {
+            if let Some(mut head) = parsed.output_prefix {
+                let inner = parsed
+                    .structured_result
+                    .as_deref()
+                    .and_then(|r| extract_raw_output(r.get()))
+                    .ok_or_else(|| {
+                        error("output_prefix needs a string prefix and a structured result with a string output")
+                    })?;
+                head.push_str(inner.as_ref());
+                ToolOutputBody::Text(head)
+            } else if let Some(ref structured) = parsed.structured_result {
+                ToolOutputBody::Text(structured.get().to_owned())
+            } else {
+                return Err(error("missing field output"));
+            }
+        }
+    };
+    let wire = ToolOutputWire {
+        output,
+        success: parsed.success,
+        structured_result: parsed.structured_result,
+        metadata: parsed.metadata,
+        process_trace: parsed.process_trace,
+    };
+    let out = ToolOutput::from_wire(wire).map_err(error)?;
+    Ok(if null_result {
+        out.with_structured_result(Value::Null)
+    } else {
+        out
+    })
 }
 
 fn prefix<'a>(text: &'a str, structured: &Value) -> Option<&'a str> {
@@ -261,7 +512,7 @@ pub fn asked_key(call_id: &str) -> String {
 }
 
 #[derive(Default)]
-pub struct Answers(Atom<HashMap<String, Arc<Value>>>);
+pub struct Answers(Atom<nanocode_sync::Map<String, Arc<Value>>>);
 
 impl Answers {
     pub fn record(&self, key: String, output: &ToolOutput) {
@@ -423,36 +674,55 @@ impl SentCalls {
         if !self.started.contains(&call.call_id) {
             fields.insert("input".into(), call.input.clone());
         }
-        let output = serde_json::to_value(&call.output).unwrap_or(Value::Null);
-        let metadata = serde_json::to_value(&call.metadata).unwrap_or(Value::Null);
+        let metadata = match &call.metadata {
+            None => Value::Null,
+            Some(_) => serde_json::to_value(&call.metadata).unwrap_or(Value::Null),
+        };
         if let Some(answer) = self
             .answers
             .as_ref()
             .and_then(|answers| answers.take(&call.call_id))
-            && answer.get("output") == Some(&output)
-            && answer.get("structured_result") == Some(&call.structured_result)
-            && answer.get("metadata") == Some(&metadata)
         {
-            fields.insert("answered".into(), Value::Bool(true));
-            fields.insert("success".into(), Value::Bool(call.success));
-            fields.insert("started_after_ns".into(), json!(call.started_after_ns));
-            fields.insert("duration_ns".into(), json!(call.duration_ns));
-            return Value::Object(fields);
-        }
-        if output != call.structured_result {
-            let head = match &call.output {
-                ToolOutputBody::Text(text) if self.output_prefix => {
-                    prefix(text, &call.structured_result)
+            let output_matches = match (&call.output, answer.get("output")) {
+                (ToolOutputBody::Text(text), Some(Value::String(other))) => text == other,
+                _ => {
+                    answer.get("output")
+                        == Some(&serde_json::to_value(&call.output).unwrap_or(Value::Null))
                 }
-                _ => None,
             };
+            if output_matches
+                && answer.get("structured_result") == Some(&call.structured_result)
+                && answer.get("metadata") == Some(&metadata)
+            {
+                fields.insert("answered".into(), Value::Bool(true));
+                fields.insert("success".into(), Value::Bool(call.success));
+                fields.insert("started_after_ns".into(), json!(call.started_after_ns));
+                fields.insert("duration_ns".into(), json!(call.duration_ns));
+                return Value::Object(fields);
+            }
+        }
+        let same_as_structured = match (&call.output, &call.structured_result) {
+            (ToolOutputBody::Text(text), Value::String(other)) => text == other,
+            (ToolOutputBody::Text(_), _) => false,
+            _ => {
+                serde_json::to_value(&call.output).unwrap_or(Value::Null) == call.structured_result
+            }
+        };
+        if !same_as_structured {
             if matches!(&call.output, ToolOutputBody::Text(text) if encodes(text, &call.structured_result))
             {
                 fields.insert("structured_result".into(), call.structured_result.clone());
-            } else if let Some(head) = head {
+            } else if let ToolOutputBody::Text(text) = &call.output
+                && self.output_prefix
+                && let Some(head) = prefix(text, &call.structured_result)
+            {
                 fields.insert("output_prefix".into(), Value::String(head.to_owned()));
                 fields.insert("structured_result".into(), call.structured_result.clone());
             } else {
+                let output = match &call.output {
+                    ToolOutputBody::Text(text) => Value::String(text.clone()),
+                    _ => serde_json::to_value(&call.output).unwrap_or(Value::Null),
+                };
                 fields.insert("output".into(), output);
                 fields.insert("structured_result".into(), call.structured_result.clone());
                 if self.shared_images {
@@ -460,6 +730,10 @@ impl SentCalls {
                 }
             }
         } else {
+            let output = match &call.output {
+                ToolOutputBody::Text(text) => Value::String(text.clone()),
+                _ => serde_json::to_value(&call.output).unwrap_or(Value::Null),
+            };
             fields.insert("output".into(), output);
         }
         fields.insert("success".into(), Value::Bool(call.success));

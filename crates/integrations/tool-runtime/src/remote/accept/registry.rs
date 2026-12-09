@@ -149,6 +149,44 @@ impl Redial {
         }
     }
 
+    async fn receive_raw(&self) -> Result<Vec<String>, CodeModeHostError> {
+        loop {
+            let Some(wire) = self.current() else {
+                return Err(CodeModeHostError::new(PEER_CLOSED));
+            };
+            if let Some(greeting) = wire.greeting.take() {
+                let encoded = greeting.encode(wire.link.max_frame_bytes().unwrap_or(usize::MAX))?;
+                return Ok(vec![encoded]);
+            }
+            let mut ended = wire.ended.subscribe();
+            let received = match wire.link.receive_raw() {
+                Some(raw) => nanocode_sync::select! {
+                    received = raw => received,
+                    _ = ended.wait_for(|ended| *ended) => Err(CodeModeHostError::new(PEER_CLOSED)),
+                },
+                None => nanocode_sync::select! {
+                    received = wire.link.receive() => received.and_then(|frames| {
+                        let limit = wire.link.max_frame_bytes().unwrap_or(usize::MAX);
+                        frames.into_iter().map(|frame| frame.encode(limit)).collect()
+                    }),
+                    _ = ended.wait_for(|ended| *ended) => Err(CodeModeHostError::new(PEER_CLOSED)),
+                },
+            };
+            let error = match received {
+                Ok(frames) => return Ok(frames),
+                Err(error) => error,
+            };
+            wire.end();
+            let mut wires = self.wire.subscribe();
+            let moved =
+                |now: &Option<Arc<Wire>>| now.as_ref().is_none_or(|now| !Arc::ptr_eq(now, &wire));
+            let next = nanocode_platform::timeout(self.grace, wires.wait_for(moved)).await;
+            if !matches!(next, Ok(Ok(_))) && self.give_up(&wire) {
+                return Err(error);
+            }
+        }
+    }
+
     async fn send(
         &self,
         frames: Vec<(RemoteFrame, Option<String>)>,
@@ -195,6 +233,10 @@ impl RemoteLink for Shared {
 
     fn receive(&self) -> HostFuture<'_, Result<Vec<RemoteFrame>, CodeModeHostError>> {
         Box::pin(self.redial.receive())
+    }
+
+    fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
+        Some(Box::pin(self.redial.receive_raw()))
     }
 
     fn close<'a>(&'a self, _: &'a str) -> HostFuture<'a, ()> {
@@ -308,14 +350,14 @@ pub struct Acceptor {
     pub(super) authorize: Authorize,
     pub(super) admit: Admit,
     requests: Arc<dyn HandRequests>,
-    runtimes: Atom<HashMap<String, Runtime>>,
-    encoded: Atom<HashMap<String, EncodedCatalog>>,
+    runtimes: Atom<nanocode_sync::Map<String, Runtime>>,
+    encoded: Atom<nanocode_sync::Map<String, EncodedCatalog>>,
     pub(super) catalogs: RemoteCatalogs,
     sockets: AtomicU64,
     changes: Arc<Changes>,
     attached: mpsc::Sender<String>,
-    bindings: Atom<HashMap<String, Bound>>,
-    stops: Atom<HashMap<String, Stops>>,
+    bindings: Atom<nanocode_sync::Map<String, Bound>>,
+    stops: Atom<nanocode_sync::Map<String, Stops>>,
 }
 
 #[derive(Clone, Copy, Default)]
@@ -325,7 +367,7 @@ struct Stops {
 }
 
 struct Waiting<'a> {
-    stops: &'a Atom<HashMap<String, Stops>>,
+    stops: &'a Atom<nanocode_sync::Map<String, Stops>>,
     session: String,
     count: u64,
 }
@@ -990,6 +1032,19 @@ impl RemoteTransport for AcceptorRoute {
             self.attached(&operation)
                 .await?
                 .call_after(operation, barrier)
+                .await
+        })
+    }
+
+    fn call_output(
+        &self,
+        operation: RemoteOperation,
+        barrier: Option<Arc<dyn RemoteBarrier>>,
+    ) -> HostFuture<'_, Result<crate::ToolOutput, CodeModeHostError>> {
+        Box::pin(async move {
+            self.attached(&operation)
+                .await?
+                .call_output(operation, barrier)
                 .await
         })
     }

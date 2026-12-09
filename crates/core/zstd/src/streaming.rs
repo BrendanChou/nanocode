@@ -55,14 +55,28 @@ impl StreamingDecoder {
             return Err(Error::InvalidParameter("cannot push after finish"));
         }
         self.input.extend_from_slice(src);
-        self.process()
+        self.process(None)
+    }
+    pub fn push_bounded(&mut self, src: &[u8], max_pending: usize) -> Result<()> {
+        if self.finished_input {
+            return Err(Error::InvalidParameter("cannot push after finish"));
+        }
+        self.input.extend_from_slice(src);
+        self.process(Some(max_pending))
+    }
+    pub fn drain_output(&mut self, dst: &mut Vec<u8>) {
+        if self.output_pos < self.output.len() {
+            dst.extend_from_slice(&self.output[self.output_pos..]);
+            self.output_pos = self.output.len();
+            self.compact_output();
+        }
     }
     pub fn finish(&mut self) -> Result<()> {
         if self.finished_input {
             return self.finish_status();
         }
         self.finished_input = true;
-        self.process()?;
+        self.process(None)?;
         self.finish_status()
     }
     pub fn reset(&mut self) -> Result<()> {
@@ -192,7 +206,7 @@ impl StreamingDecoder {
         decoder.reset_state();
         decoder
     }
-    fn process(&mut self) -> Result<()> {
+    fn process(&mut self, max_pending: Option<usize>) -> Result<()> {
         loop {
             let progress = match self.state {
                 DecoderState::FrameHeader => self.process_frame_header()?,
@@ -210,6 +224,14 @@ impl StreamingDecoder {
                     ..
                 } => self.process_frame_checksum()?,
             };
+            if let Some(limit) = max_pending
+                && self.pending_output_len() > limit
+            {
+                return Err(Error::OutputSizeTooLarge {
+                    output_size: self.pending_output_len() as u64,
+                    max_output_size: limit,
+                });
+            }
             if !progress {
                 break;
             }

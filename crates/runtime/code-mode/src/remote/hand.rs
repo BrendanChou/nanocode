@@ -17,10 +17,13 @@ use serde_json::{Map, Value, json};
 use super::{
     Answers, HandCapability, HandEnvironment, HandHostInfo, HandPermission, LOCAL_TOOLS_UNKNOWN,
     NOT_RECEIVED, REQUEST_IN_USE, RemoteContext, RemoteFrame as Frame, RemoteOperation, SentCalls,
-    asked_key, encode_output_sharing_images, output_from_wire, output_to_wire,
+    asked_key,
+    compact::{FastCallEncode, encode_call_reply_fast, encode_wire_reply_direct},
+    encode_output_sharing_images, output_from_wire, output_to_wire,
 };
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput,
+    contract::ToolOutputWire,
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeObserver, CodeModeUpdate, HandCalls,
         HostFuture, JobNotices, OwnedToolContext,
@@ -961,13 +964,13 @@ type CallbackReply = Arc<Slot<oneshot::Sender<Result<Value, String>>>>;
 #[derive(Clone)]
 struct PendingCallback {
     reply: CallbackReply,
-    frame: String,
-    held: bool,
+    frame: Arc<str>,
+    held: Arc<AtomicBool>,
 }
 
 struct CallbackBus {
     outgoing: Outgoing,
-    pending: Atom<HashMap<u64, PendingCallback>>,
+    pending: Atom<nanocode_sync::Map<u64, PendingCallback>>,
     next: AtomicU64,
     timeout: Option<Duration>,
     holding: AtomicBool,
@@ -978,9 +981,9 @@ struct CallbackBus {
 
 impl CallbackBus {
     fn hold(&self) {
-        self.pending.update(|pending| {
-            for entry in pending.values_mut() {
-                entry.held = true;
+        self.pending.read(|pending| {
+            for entry in pending.values() {
+                entry.held.store(true, Ordering::SeqCst);
             }
         });
         self.holding.store(true, Ordering::SeqCst);
@@ -988,14 +991,11 @@ impl CallbackBus {
 
     fn take_held(&self) -> Vec<String> {
         self.holding.store(false, Ordering::SeqCst);
-        self.pending.update(|pending| {
+        self.pending.read(|pending| {
             let mut held = pending
-                .iter_mut()
-                .filter(|(_, entry)| entry.held)
-                .map(|(id, entry)| {
-                    entry.held = false;
-                    (*id, entry.frame.clone())
-                })
+                .iter()
+                .filter(|(_, entry)| entry.held.swap(false, Ordering::SeqCst))
+                .map(|(id, entry)| (*id, entry.frame.to_string()))
                 .collect::<Vec<_>>();
             held.sort_unstable_by_key(|(id, _)| *id);
             held.into_iter().map(|(_, frame)| frame).collect()
@@ -1022,7 +1022,7 @@ impl CallbackBus {
     }
 
     fn idle(&self) -> bool {
-        self.pending.read(HashMap::is_empty)
+        self.pending.read(nanocode_sync::Map::is_empty)
     }
 }
 
@@ -1061,13 +1061,15 @@ async fn callback(
     let (tx, rx) = oneshot::channel();
     let tx = Arc::new(Slot::new(Some(tx)));
     let held = !bus.outgoing.connected();
+    let shared: Arc<str> = Arc::from(text.as_str());
+    let held_flag = Arc::new(AtomicBool::new(held));
     bus.pending.update(|pending| {
         pending.insert(
             id,
             PendingCallback {
                 reply: Arc::clone(&tx),
-                frame: text.clone(),
-                held,
+                frame: Arc::clone(&shared),
+                held: Arc::clone(&held_flag),
             },
         );
     });
@@ -1201,7 +1203,7 @@ struct CallbackOrigin {
     label: String,
     activity: Arc<LastActivity>,
     turn: u64,
-    definitions: Vec<ToolDefinition>,
+    definitions: Arc<[ToolDefinition]>,
 }
 
 #[derive(Clone, Default)]
@@ -1226,6 +1228,7 @@ impl CallbackCatalog {
         definitions: Vec<ToolDefinition>,
     ) -> Result<(), CodeModeHostError> {
         let activity = Arc::new(LastActivity::new());
+        let definitions: Arc<[ToolDefinition]> = Arc::from(definitions);
         self.state.modify(|state| {
             if state.origins.iter().any(|entry| entry.id == origin) {
                 return Err(error("callback origin is already active"));
@@ -1236,7 +1239,7 @@ impl CallbackCatalog {
                 label: label.into(),
                 activity: Arc::clone(&activity),
                 turn,
-                definitions: definitions.clone(),
+                definitions: Arc::clone(&definitions),
             });
             Ok(())
         })
@@ -1411,10 +1414,79 @@ impl Drop for OriginGuard {
 
 type ReplyResult = Result<Option<Value>, String>;
 
+enum LiveReply {
+    Encoded(String),
+    Result(ReplyResult),
+}
+
+enum FullReply {
+    Execution {
+        execution: Box<CodeModeExecution>,
+        compact: bool,
+        status: Option<String>,
+    },
+    OutputWire {
+        wire: Box<ToolOutputWire>,
+        compact: bool,
+    },
+    Value {
+        value: Value,
+        status: Option<String>,
+    },
+}
+
+impl FullReply {
+    fn encode(self, outgoing: &Outgoing, id: u64) -> Result<String, CodeModeHostError> {
+        match self {
+            Self::Execution {
+                execution,
+                compact,
+                status,
+            } => {
+                let value = SentCalls::new(compact).encode(&execution);
+                reply_text(outgoing, id, Ok(Some(value)), status.as_deref())
+            }
+            Self::OutputWire { wire, compact } => {
+                let limit = outgoing.limit.load(Ordering::Relaxed);
+                if let Some((text, _)) = encode_wire_reply_direct(id, &wire, compact, false, limit)?
+                {
+                    return Ok(text);
+                }
+                let output =
+                    ToolOutput::from_wire(*wire).map_err(|issue| error(issue.to_string()))?;
+                let value = output_to_wire(output, compact)?;
+                reply_text(outgoing, id, Ok(Some(value)), None)
+            }
+            Self::Value { value, status } => {
+                reply_text(outgoing, id, Ok(Some(value)), status.as_deref())
+            }
+        }
+    }
+}
+
+enum RetainedText {
+    Ready(String),
+    Lazy(Option<FullReply>),
+}
+
+impl RetainedText {
+    fn text(&mut self, outgoing: &Outgoing, id: u64) -> Result<String, CodeModeHostError> {
+        match self {
+            Self::Ready(text) => Ok(text.clone()),
+            Self::Lazy(slot) => {
+                let full = slot.take().expect("lazy retained reply is populated");
+                let text = full.encode(outgoing, id)?;
+                *self = Self::Ready(text.clone());
+                Ok(text)
+            }
+        }
+    }
+}
+
 struct Done {
     id: u64,
-    live: ReplyResult,
-    full: Option<Value>,
+    live: LiveReply,
+    full: Option<FullReply>,
     status: Option<String>,
 }
 
@@ -1427,7 +1499,7 @@ struct Running {
 }
 
 struct Retained {
-    text: String,
+    text: RetainedText,
     work: Arc<Pending>,
     ended: Arc<AtomicBool>,
 }
@@ -2120,7 +2192,7 @@ impl State {
     fn finish(&self, id: u64, live: ReplyResult) {
         let _ = self.finished.send(Done {
             id,
-            live,
+            live: LiveReply::Result(live),
             full: None,
             status: None,
         });
@@ -2139,21 +2211,25 @@ impl State {
             .as_ref()
             .is_some_and(|running| running.connection != self.connection);
         let status = status.as_deref();
-        let refused = matches!(&live, Err(message) if message == NOT_RECEIVED);
+        let refused = matches!(&live, LiveReply::Result(Err(message)) if message == NOT_RECEIVED);
+        let encode_live = |outgoing: &Outgoing, live: LiveReply| match live {
+            LiveReply::Encoded(text) => Ok(text),
+            LiveReply::Result(result) => reply_text(outgoing, id, result, status),
+        };
         let text = match running {
             Some(running) if running.resumable && !refused => {
                 let (retained, text) = match full {
-                    Some(full) if !reconnected => (
-                        reply_text(&self.outgoing, id, Ok(Some(full)), status)?,
-                        reply_text(&self.outgoing, id, live, status)?,
-                    ),
+                    Some(full) if !reconnected => {
+                        let text = encode_live(&self.outgoing, live)?;
+                        (RetainedText::Lazy(Some(full)), text)
+                    }
                     Some(full) => {
-                        let retained = reply_text(&self.outgoing, id, Ok(Some(full)), status)?;
-                        (retained.clone(), retained)
+                        let text = full.encode(&self.outgoing, id)?;
+                        (RetainedText::Ready(text.clone()), text)
                     }
                     None => {
-                        let retained = reply_text(&self.outgoing, id, live, status)?;
-                        (retained.clone(), retained)
+                        let text = encode_live(&self.outgoing, live)?;
+                        (RetainedText::Ready(text.clone()), text)
                     }
                 };
                 let work = Arc::new(Pending {
@@ -2175,9 +2251,9 @@ impl State {
             }
             Some(running) => {
                 self.unlist(&running.ended);
-                reply_text(&self.outgoing, id, live, status)?
+                encode_live(&self.outgoing, live)?
             }
-            None => reply_text(&self.outgoing, id, live, status)?,
+            None => encode_live(&self.outgoing, live)?,
         };
         let _ = self.outgoing.push(text);
         Ok(())
@@ -2204,8 +2280,9 @@ impl State {
             }
         }
         for id in pending {
-            if let Some(retained) = self.retained.get(id) {
-                self.outgoing.push(retained.text.clone())?;
+            if let Some(retained) = self.retained.get_mut(id) {
+                let text = retained.text.text(&self.outgoing, *id)?;
+                self.outgoing.push(text)?;
             } else if !self.running.contains_key(id) {
                 self.outgoing.send(&Frame::Reply {
                     id: *id,
@@ -2227,7 +2304,7 @@ impl State {
                 host.end_turn(&session_id, &turn_id, &hook_event_name).await;
                 let _ = finished.send(Done {
                     id,
-                    live: Ok(None),
+                    live: LiveReply::Result(Ok(None)),
                     full: None,
                     status: None,
                 });
@@ -2279,7 +2356,7 @@ impl State {
                 };
                 let _ = finished.send(Done {
                     id,
-                    live,
+                    live: LiveReply::Result(live),
                     full: None,
                     status: None,
                 });
@@ -2369,8 +2446,9 @@ impl State {
                     id,
                     result: Err(REQUEST_IN_USE.into()),
                 })?;
-            } else if let Some(retained) = self.retained.get(&id) {
-                outgoing.push(retained.text.clone())?;
+            } else if let Some(retained) = self.retained.get_mut(&id) {
+                let text = retained.text.text(&outgoing, id)?;
+                outgoing.push(text)?;
             }
             return Ok(());
         }
@@ -2658,7 +2736,7 @@ impl State {
             Box::pin(async move {
                 let mut status = None;
                 let mut full = None;
-                let result = run(
+                let live = match run(
                     id,
                     operation,
                     session,
@@ -2674,10 +2752,13 @@ impl State {
                     &mut full,
                 )
                 .await
-                .map_err(|issue| issue.to_string());
+                {
+                    Ok(live) => live,
+                    Err(issue) => LiveReply::Result(Err(issue.to_string())),
+                };
                 let _ = finished.send(Done {
                     id,
-                    live: result,
+                    live,
                     full,
                     status,
                 });
@@ -2701,8 +2782,8 @@ async fn run(
     extend_yield: bool,
     cancelled: &Cancel,
     status: &mut Option<String>,
-    full: &mut Option<Value>,
-) -> Result<Option<Value>, CodeModeHostError> {
+    full: &mut Option<FullReply>,
+) -> Result<LiveReply, CodeModeHostError> {
     let Some((session, catalog, turn)) = session else {
         return match operation {
             RemoteOperation::Wait { input, .. } => {
@@ -2716,13 +2797,17 @@ async fn run(
                             Vec::new(),
                         );
                         *status = Some(status_line(&execution));
-                        Ok(Some(SentCalls::new(compact).execution(execution)))
+                        Ok(LiveReply::Result(Ok(Some(
+                            SentCalls::new(compact).execution(execution),
+                        ))))
                     }
                 }
             }
             RemoteOperation::Execute { .. } | RemoteOperation::Call { .. } => Err(error(NO_CELLS)),
-            RemoteOperation::Notices { .. } => Ok(Some(json!(JobNotices::default()))),
-            _ => Ok(None),
+            RemoteOperation::Notices { .. } => {
+                Ok(LiveReply::Result(Ok(Some(json!(JobNotices::default())))))
+            }
+            _ => Ok(LiveReply::Result(Ok(None))),
         };
     };
     let answered = answers.then(|| Arc::clone(&catalog.bus.answers));
@@ -2762,10 +2847,18 @@ async fn run(
             }
             guard.replied = true;
             result.map(|value| {
-                *status = Some(status_line(&value));
-                *full = resumable.then(|| SentCalls::new(compact).encode(&value));
+                let line = status_line(&value);
+                *status = Some(line.clone());
                 observer.calls.rebase(outgoing.epoch());
-                Some(observer.calls.execution(value))
+                let live = observer.calls.encode(&value);
+                if resumable {
+                    *full = Some(FullReply::Execution {
+                        execution: Box::new(value),
+                        compact,
+                        status: Some(line),
+                    });
+                }
+                LiveReply::Result(Ok(Some(live)))
             })
         }
         RemoteOperation::Wait { input, context } => {
@@ -2777,10 +2870,18 @@ async fn run(
                     catalog.forget(&cell.origin_call_id);
                 }
             }
-            *status = Some(status_line(&execution));
-            *full = resumable.then(|| SentCalls::new(compact).encode(&execution));
+            let line = status_line(&execution);
+            *status = Some(line.clone());
             observer.calls.rebase(outgoing.epoch());
-            Ok(Some(observer.calls.execution(execution)))
+            let live = observer.calls.encode(&execution);
+            if resumable {
+                *full = Some(FullReply::Execution {
+                    execution: Box::new(execution),
+                    compact,
+                    status: Some(line),
+                });
+            }
+            Ok(LiveReply::Result(Ok(Some(live))))
         }
         RemoteOperation::Call {
             name,
@@ -2789,33 +2890,55 @@ async fn run(
             ..
         } => {
             nanocode_sync::select! {
-                output = session.call(&name, input, context.owned()) => encode_output_sharing_images(output, compact, output_prefix, shared_images).and_then(|value| {
-                    if resumable && value.get("output_prefix").is_some() {
-                        *full = Some(output_to_wire(output_from_wire(value.clone())?, compact)?);
+                output = session.call(&name, input, context.owned()) => {
+                    match encode_call_reply_fast(
+                        id,
+                        output,
+                        compact,
+                        output_prefix,
+                        resumable,
+                        outgoing.limit.load(Ordering::Relaxed),
+                    )? {
+                        FastCallEncode::Direct { text, full_wire } => {
+                            if let Some(wire) = full_wire {
+                                *full = Some(FullReply::OutputWire { wire, compact });
+                            }
+                            Ok(LiveReply::Encoded(text))
+                        }
+                        FastCallEncode::Fallback(output) => {
+                            encode_output_sharing_images(*output, compact, output_prefix, shared_images).and_then(|value| {
+                                if resumable && value.get("output_prefix").is_some() {
+                                    *full = Some(FullReply::Value {
+                                        value: output_to_wire(output_from_wire(value.clone())?, compact)?,
+                                        status: None,
+                                    });
+                                }
+                                Ok(LiveReply::Result(Ok(Some(value))))
+                            })
+                        }
                     }
-                    Ok(Some(value))
-                }),
+                }
                 () = cancelled.cancelled() => Err(error(CALL_CANCELLED)),
             }
         }
         RemoteOperation::Notices {
             session_id,
             yield_time_ms,
-        } => Ok(Some(json!(
+        } => Ok(LiveReply::Result(Ok(Some(json!(
             session
                 .notices(&session_id, Duration::from_millis(yield_time_ms))
                 .await
-        ))),
+        ))))),
         RemoteOperation::Cancel { .. } => {
             session.cancel(&mut observer).await;
             catalog.finish_turn(None);
             session.close().await;
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::CancelTurn { .. } => {
             session.cancel_turn(&mut observer).await;
             catalog.finish_turn(Some(turn));
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::DetachTurn { session_id } => {
             session
@@ -2829,26 +2952,26 @@ async fn run(
                     })
                 })
                 .await;
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::BeginTurn { .. } => {
             session.begin_turn();
             catalog.begin_turn();
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::Preempt { .. } => {
             session.preempt().await;
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::SettlePreempt { .. } => {
             session.settle_preempt();
-            Ok(None)
+            Ok(LiveReply::Result(Ok(None)))
         }
         RemoteOperation::EndTurn { .. }
         | RemoteOperation::CancelCall { .. }
         | RemoteOperation::Capabilities
         | RemoteOperation::RequestCapability { .. }
-        | RemoteOperation::HostInfo => Ok(None),
+        | RemoteOperation::HostInfo => Ok(LiveReply::Result(Ok(None))),
     }
 }
 
