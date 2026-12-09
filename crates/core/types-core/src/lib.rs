@@ -9,6 +9,8 @@ mod fields;
 pub mod preview;
 pub mod pricing;
 pub mod responses;
+#[doc(hidden)]
+pub mod sim;
 pub mod tools;
 pub use responses::{ContentItem, FunctionOutputContent, ResponseEvent, ResponseItem};
 

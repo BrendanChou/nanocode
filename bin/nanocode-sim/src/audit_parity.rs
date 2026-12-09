@@ -1,9 +1,5 @@
 use std::{ops::Range, path::Path, process::ExitCode, sync::Arc};
 
-use nanocode::pi::{
-    PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
-    openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
-};
 use nanocode::antigravity::{
     Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
     Route as AgyRoute,
@@ -11,7 +7,17 @@ use nanocode::antigravity::{
 use nanocode::claude_tools::web::{
     ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
 };
-use nanocode_agent_core::{ClaudeModel, Thinking};
+use nanocode::pi::{
+    PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
+    openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
+};
+use nanocode_agent_core::{
+    ClaudeModel, Thinking,
+    events::{
+        AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantText,
+        EventPayload, ModelCallFailed, ModelCallStarted, ModelEvent, TransportEvent,
+    },
+};
 use nanocode_backend_claude_client::{
     ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, StopReason,
     StreamEvent,
@@ -61,6 +67,7 @@ pub enum AuditParityMutation {
     AgySignatureOnlyChunk,
     ClaudeNonObjectToolJsonAndCtxTrunc,
     ClaudeFable55AndWebTrunc,
+    AssistantTextKeepsStale,
 }
 
 impl AuditParityMutation {
@@ -81,6 +88,7 @@ impl AuditParityMutation {
         Self::AgySignatureOnlyChunk,
         Self::ClaudeNonObjectToolJsonAndCtxTrunc,
         Self::ClaudeFable55AndWebTrunc,
+        Self::AssistantTextKeepsStale,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -100,8 +108,11 @@ impl AuditParityMutation {
             "agy_plan_multimodal_and_schema" => Some(Self::AgyPlanMultimodalAndSchema),
             "agy_session_id_affinity" => Some(Self::AgySessionIdAffinity),
             "agy_signature_only_chunk" => Some(Self::AgySignatureOnlyChunk),
-            "claude_non_object_tool_json_and_ctx_trunc" => Some(Self::ClaudeNonObjectToolJsonAndCtxTrunc),
+            "claude_non_object_tool_json_and_ctx_trunc" => {
+                Some(Self::ClaudeNonObjectToolJsonAndCtxTrunc)
+            }
             "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
+            "assistant_text_keeps_stale" => Some(Self::AssistantTextKeepsStale),
             _ => None,
         }
     }
@@ -125,6 +136,7 @@ impl AuditParityMutation {
             Self::AgySignatureOnlyChunk => "agy_signature_only_chunk",
             Self::ClaudeNonObjectToolJsonAndCtxTrunc => "claude_non_object_tool_json_and_ctx_trunc",
             Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
+            Self::AssistantTextKeepsStale => "assistant_text_keeps_stale",
         }
     }
 
@@ -332,9 +344,110 @@ fn reversed_object(entries: &[(&str, Value)]) -> Value {
     Value::Object(map)
 }
 
+fn delta_event(call_index: u32, item_id: &str, text: &str) -> AgentEventData {
+    AgentEventData::Assistant(AssistantEvent::Delta(AssistantDelta {
+        model_call_index: call_index,
+        item_id: Some(item_id.to_owned()),
+        phase: None,
+        text: text.to_owned(),
+    }))
+}
+
+fn call_started_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallStarted(ModelCallStarted {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        reasoning_mode: "standard".to_owned(),
+        effort: "low".to_owned(),
+        previous_response_id: None,
+        prompt_cache_key: None,
+        cache_ttl: None,
+    }))
+}
+
+fn call_failed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallFailed(ModelCallFailed {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        duration_ns: 1,
+        error: "stream failed".to_owned(),
+    }))
+}
+
+fn check_assistant_text_reset(
+    stats: &mut AuditParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut text = AssistantText::default();
+    let d1 = delta_event(1, "msg_1", "Hel");
+    let d2 = delta_event(2, "call-2", "Keep");
+    let retry_1 = AgentEventData::Transport(TransportEvent::new(
+        AgentEventKind::ModelAttemptRetrying,
+        EventPayload::encode(&json!({"model_call_index": 1})).map_err(|e| e.to_string())?,
+    ));
+    let _ = text.observe(&d1);
+    let _ = text.observe(&d2);
+    let _ = text.observe(&retry_1);
+    let _ = text.observe(&call_started_event(1));
+    let fresh = delta_event(1, "msg_2", "Hello");
+    let update = text
+        .observe(&fresh)
+        .ok_or("missing update after CallStarted(1)")?;
+    if update.key != "msg_2" || update.text != "Hello" || update.delta != Some("Hello") {
+        return Err(format!("stale retry alias leaked: {update:?}"));
+    }
+    let stale_same = delta_event(1, "call-1", "Stale");
+    let _ = text.observe(&stale_same);
+    let _ = text.observe(&call_started_event(1));
+    let fresh_same = delta_event(1, "call-1", "Fresh");
+    let update = text
+        .observe(&fresh_same)
+        .ok_or("missing update after mid-stream CallStarted(1)")?;
+    if update.text != "Fresh" || update.delta != Some("Fresh") {
+        return Err(format!("stale buffered text leaked: {update:?}"));
+    }
+    let bad = delta_event(3, "call-3", "Bad");
+    let _ = text.observe(&bad);
+    let _ = text.observe(&call_failed_event(3));
+    if text.text("call-3").is_some() {
+        return Err("CallFailed(3) left buffered text in AssistantText".to_owned());
+    }
+    let _ = text.observe(&call_started_event(3));
+    let good = delta_event(3, "call-3", "Good");
+    let update = text
+        .observe(&good)
+        .ok_or("missing update after CallFailed(3)")?;
+    if update.text != "Good" {
+        return Err(format!("post-fail reuse leaked text: {update:?}"));
+    }
+    let d2_more = delta_event(2, "call-2", "!");
+    let sibling = text
+        .observe(&d2_more)
+        .ok_or("sibling call 2 lost after CallStarted(1)")?;
+    if sibling.text != "Keep!" || sibling.delta != Some("!") {
+        return Err(format!("sibling call 2 corrupted: {sibling:?}"));
+    }
+    stats.runtime_checks += 4;
+    *digest = fnv(*digest, b"assistant_text_reset_v1");
+    Ok(())
+}
+
 fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditParityStats), String> {
     let clock = Clock::new();
-    host::entered(seed, &clock, || run_checks_inner(seed, &clock, mutation))
+    let types_mutation = match mutation {
+        AuditParityMutation::AssistantTextKeepsStale => {
+            nanocode_types_core::sim::Mutation::AssistantTextKeepsStale
+        }
+        _ => nanocode_types_core::sim::Mutation::None,
+    };
+    nanocode_types_core::sim::mutate(types_mutation);
+    let result = host::entered(seed, &clock, || {
+        let (mut digest, mut stats) = run_checks_inner(seed, &clock, mutation)?;
+        check_assistant_text_reset(&mut stats, &mut digest)?;
+        Ok((digest, stats))
+    });
+    nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
+    result
 }
 
 fn run_checks_inner(

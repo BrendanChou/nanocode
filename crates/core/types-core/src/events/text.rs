@@ -81,6 +81,14 @@ impl AssistantText {
         attempts.replaced = replaced;
     }
 
+    fn clear_call(&mut self, call_index: u32) {
+        if let Some(attempts) = self.calls.remove(&call_index) {
+            for key in attempts.shown.into_iter().chain(attempts.replaced) {
+                self.streaming.remove(&key);
+            }
+        }
+    }
+
     pub fn observe<'a>(&'a mut self, data: &'a AgentEventData) -> Option<AssistantTextUpdate<'a>> {
         match data {
             AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
@@ -110,12 +118,22 @@ impl AssistantText {
                 self.retrying(event);
                 None
             }
+            AgentEventData::Model(ModelEvent::CallStarted(call)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::AssistantTextKeepsStale) {
+                    self.clear_call(call.call_index);
+                }
+                None
+            }
             AgentEventData::Model(ModelEvent::CallCompleted(call)) => {
                 self.calls.remove(&call.call_index);
                 None
             }
             AgentEventData::Model(ModelEvent::CallFailed(call)) => {
-                self.calls.remove(&call.call_index);
+                if crate::sim::mutated(crate::sim::Mutation::AssistantTextKeepsStale) {
+                    self.calls.remove(&call.call_index);
+                } else {
+                    self.clear_call(call.call_index);
+                }
                 None
             }
             _ => None,
