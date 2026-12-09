@@ -120,12 +120,11 @@ pub enum AntigravityMutation {
     CompactionAdvancesOnResume,
     CodeModeReminded,
     RetryHintKept,
-    OverloadAsServer,
     ModelRetriesKeepsStale,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 54] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -179,7 +178,6 @@ impl AntigravityMutation {
         Self::CompactionAdvancesOnResume,
         Self::CodeModeReminded,
         Self::RetryHintKept,
-        Self::OverloadAsServer,
         Self::ModelRetriesKeepsStale,
     ];
 
@@ -244,7 +242,6 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
-            Self::OverloadAsServer => "antigravity_overload_as_server",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
         }
     }
@@ -290,7 +287,6 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::RetryHintKept
-            | Self::OverloadAsServer
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -321,9 +317,6 @@ impl AntigravityMutation {
         match self {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
-            }
-            Self::OverloadAsServer => {
-                nanocode_backend_antigravity_client::sim::Mutation::OverloadAsServer
             }
             _ => nanocode_backend_antigravity_client::sim::Mutation::None,
         }
@@ -393,7 +386,6 @@ impl AntigravityMutation {
             | Self::CompactionAdvancesOnResume
             | Self::CodeModeReminded
             | Self::RetryHintKept
-            | Self::OverloadAsServer
             | Self::ModelRetriesKeepsStale => Types::None,
         }
     }

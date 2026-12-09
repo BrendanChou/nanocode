@@ -1006,15 +1006,14 @@ impl Client {
         let hint = self
             .endpoint
             .request_hint(status.as_u16(), &body, path, hint);
-        let class = retry.then(|| status_class(status.as_u16(), &body));
         let error = ClientError::Status {
             status: status.as_u16(),
             body,
             hint,
         };
-        Err(match class {
-            Some(class) => Attempt::Retry(error, class),
-            None => Attempt::Fatal(error),
+        Err(match retry {
+            true => Attempt::Retry(error, status_class(status.as_u16())),
+            false => Attempt::Fatal(error),
         })
     }
 
@@ -1513,32 +1512,10 @@ impl Attempt {
     }
 }
 
-fn model_capacity_exhausted(body: &str) -> bool {
-    let Ok(value) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    value
-        .pointer("/error/details")
-        .and_then(Value::as_array)
-        .is_some_and(|details| {
-            details.iter().any(|detail| {
-                detail.get("@type").and_then(Value::as_str)
-                    == Some("type.googleapis.com/google.rpc.ErrorInfo")
-                    && detail.get("reason").and_then(Value::as_str)
-                        == Some("MODEL_CAPACITY_EXHAUSTED")
-            })
-        })
-}
-
-fn status_class(status: u16, body: &str) -> &'static str {
+const fn status_class(status: u16) -> &'static str {
     match status {
         408 => "http_timeout",
         429 => "http_rate_limit",
-        503 if model_capacity_exhausted(body)
-            && !crate::sim::mutated(crate::sim::Mutation::OverloadAsServer) =>
-        {
-            "http_overloaded"
-        }
         500 | 502 | 503 | 504 => "http_server",
         _ => "http",
     }
