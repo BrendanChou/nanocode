@@ -75,12 +75,7 @@ pub fn compaction_state_for_sim(
         .collect();
     let placed = check_steers
         .iter()
-        .filter(|id| {
-            matches!(
-                fold.steer(id),
-                Some(crate::durability::SteerReceipt::Placed(_))
-            )
-        })
+        .filter(|id| matches!(fold.steer(id), Some(crate::durability::SteerReceipt::Placed(_))))
         .map(|id| (*id).to_owned())
         .collect();
     (open, unprepared, pending, placed, fold.history().len())
