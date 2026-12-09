@@ -2092,6 +2092,19 @@ fn check_codex_harness_parity(
                 .to_owned(),
         );
     }
+    for single_verification in [false, true] {
+        let mut headless_sol = ModelConfig::for_sim(Model::Sol62);
+        headless_sol.headless = true;
+        headless_sol.single_verification = single_verification;
+        let host = headless_sol.host_instructions();
+        if !host.contains("inside data or config files keep relative paths")
+            || !host.contains("emit relative paths rather than absolute filesystem paths")
+        {
+            return Err(format!(
+                "headless Codex host instructions (single_verification={single_verification}) must preserve relative schema paths inside data/config files"
+            ));
+        }
+    }
     if ModelConfig::for_sim(Model::default()).context_window_tokens != 500_000 {
         return Err(
             "default ModelConfig context_window_tokens must match Model::default() (500k)"

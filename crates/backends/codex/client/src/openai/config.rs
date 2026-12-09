@@ -137,15 +137,17 @@ const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
     "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
     "in a fresh process, on inputs that can differ from the examples. Before your final message:\n",
-    "- Run what you deliver as such a check would: a new process from an isolated working directory ",
-    "(the check may copy only the requested deliverable file without sibling relative files), with ",
-    "the output files of your own earlier runs removed first. Do not assume relative paths beside ",
-    "__file__ exist at grade time without checking absolute paths or embedded fallbacks. Prefer ",
-    "the standard library and what was installed before you started over packages you add, unless ",
-    "the task specifies a dependency manifest (such as requirements.txt or package.json) that the ",
-    "check reinstalls. Put any temporary test or verification scripts outside the deliverable ",
-    "directory (e.g. in /tmp) and remove temporary scratch files before finishing so they do not ",
-    "trip directory or static-analysis checks.\n",
+    "- Run what you deliver as such a check would: a new process from an isolated working directory, ",
+    "with the output files of your own earlier runs removed first. For a standalone script or ",
+    "program deliverable, the check may copy only that file without sibling relative files, so do ",
+    "not assume relative paths beside __file__ exist at grade time without checking absolute paths ",
+    "or embedded fallbacks; by contrast, inside data or config files keep relative paths whenever ",
+    "the task's schema, examples, or provided loader resolve paths relative to task or output ",
+    "directories. Prefer the standard library and what was installed before you started over ",
+    "packages you add, unless the task specifies a dependency manifest (such as requirements.txt ",
+    "or package.json) that the check reinstalls. Put any temporary test or verification scripts ",
+    "outside the deliverable directory (e.g. in /tmp) and remove temporary scratch files before ",
+    "finishing so they do not trip directory or static-analysis checks.\n",
     "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
     "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
     "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
@@ -153,10 +155,12 @@ const HEADLESS_TASK: &str = concat!(
     "- Leave the state the task asks for in place: each output at the exact path named, services ",
     "running in a way that outlasts your session, and repositories, branches and data not reset or ",
     "deleted after your own tests.\n",
-    "- Keep the paths, names, units and conventions the task gives. Do not infer an offset, base, ",
-    "scale or unit change from an example alone: use values as the input records them, in the ",
-    "units the task names. Call a named library through its documented mode for the job, with its ",
-    "defaults.\n",
+    "- Keep the paths, names, units and conventions the task gives: when the task's schema, ",
+    "examples, or provided loader expect relative paths, emit relative paths rather than absolute ",
+    "filesystem paths, and pass any documented directory flags the provided tool defines when ",
+    "testing. Do not infer an offset, base, scale or unit change from an example alone: use values ",
+    "as the input records them, in the units the task names. Call a named library through its ",
+    "documented mode for the job, with its defaults.\n",
     "- When you edit existing content, change only what was asked: diff the result against the ",
     "original and confirm nothing else changed, including quotes, delimiters and whitespace.\n",
     "- Check the result once by a method that does not share your assumptions, such as the tool ",
@@ -176,10 +180,12 @@ const HEADLESS_TASK_SINGLE_VERIFICATION: &str = concat!(
     "- Leave the state the task asks for in place: each output at the exact path named, services ",
     "running in a way that outlasts your session, and repositories, branches and data not reset or ",
     "deleted after your own tests.\n",
-    "- Keep the paths, names, units and conventions the task gives. Do not infer an offset, base, ",
-    "scale or unit change from an example alone: use values as the input records them, in the ",
-    "units the task names. Call a named library through its documented mode for the job, with its ",
-    "defaults.\n",
+    "- Keep the paths, names, units and conventions the task gives: when the task's schema, ",
+    "examples, or provided loader expect relative paths, emit relative paths rather than absolute ",
+    "filesystem paths, and pass any documented directory flags the provided tool defines when ",
+    "testing. Do not infer an offset, base, scale or unit change from an example alone: use values ",
+    "as the input records them, in the units the task names. Call a named library through its ",
+    "documented mode for the job, with its defaults.\n",
     "- When you edit existing content, change only what was asked, including quotes, delimiters ",
     "and whitespace.\n",
     "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
@@ -187,10 +193,11 @@ const HEADLESS_TASK_SINGLE_VERIFICATION: &str = concat!(
     "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
     "technically impossible.\n",
     "- Before your final message, verify once: run the deliverable as the check would, in a new ",
-    "process from an isolated working directory (the check may copy only the requested deliverable ",
-    "file without sibling relative files) with the outputs of your earlier runs removed, on a case ",
-    "whose right answer you know or with the tool the task names. Fix and run it again only if ",
-    "that run fails; do not repeat checks that passed.\n",
+    "process from an isolated working directory (for a standalone script or program, the check may ",
+    "copy only that file without sibling relative files; inside data or config files keep relative ",
+    "paths that the task's schema or loader resolves) with the outputs of your earlier runs ",
+    "removed, on a case whose right answer you know or with the tool the task names. Fix and run ",
+    "it again only if that run fails; do not repeat checks that passed.\n",
     "</headless_task>"
 );
 const VERIFICATION_REQUEST: &str = concat!(
@@ -441,7 +448,17 @@ mod tests {
             let headless = config.base_system_prompt();
             assert_eq!(headless.as_ref(), interactive.as_str());
             assert!(config.system_prompt().starts_with(interactive.as_str()));
-            assert!(config.host_instructions().contains("<headless_task>"));
+            for single_verification in [false, true] {
+                config.single_verification = single_verification;
+                let host = config.host_instructions();
+                assert!(host.contains("<headless_task>"));
+                assert!(host.contains("isolated working directory"));
+                assert!(host.contains("explicitly authorized"));
+                assert!(host.contains("inside data or config files keep relative paths"));
+                assert!(
+                    host.contains("emit relative paths rather than absolute filesystem paths")
+                );
+            }
         }
     }
 
