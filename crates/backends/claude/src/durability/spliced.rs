@@ -152,6 +152,13 @@ fn quoted(out: &mut Vec<u8>, text: &str) -> Option<()> {
     serde_json::to_writer(&mut *out, text).ok()
 }
 
+fn first_message_compacted(messages: &[u8]) -> bool {
+    let Some(first_end) = end(messages, 0) else {
+        return false;
+    };
+    memchr::memmem::find(&messages[..first_end], br#""type":"compaction""#).is_some()
+}
+
 struct Template<'a> {
     agent: bool,
     cache_control: Option<&'a [u8]>,
@@ -173,6 +180,7 @@ struct Template<'a> {
     tool_names: Vec<String>,
     tool_result_tokens: u64,
     tools: Option<Vec<u8>>,
+    total_tokens_reminder: bool,
 }
 
 fn template(body: &[u8]) -> Option<Template<'_>> {
@@ -281,6 +289,8 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
     }
     let thinking_kept = &body[field(&policy, "thinking")?] == b"\"session\""
         && !flag("omit_custom_model_thinking")?;
+    let total_tokens_reminder =
+        field(&policy, "total_tokens_reminder").is_some_and(|value| &body[value] == b"true");
     let profile = fields(body, field(&rendering, "wire_profile")?)?;
     if &body[field(&profile, "enabled")?] != b"false" {
         return None;
@@ -327,6 +337,7 @@ fn template(body: &[u8]) -> Option<Template<'_>> {
         tool_names,
         tool_result_tokens,
         tools,
+        total_tokens_reminder,
     })
 }
 
@@ -995,13 +1006,15 @@ async fn spliced_inner(
             )
     {
         let mut rendered = Vec::new();
-        if folded
+        if let Some(has_system) = folded
             .state()
             .render_spliced(template.thinking_kept, &mut rendered)
         {
             let route = route_bytes
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok());
+            let total_tokens = template.total_tokens_reminder
+                && route.is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
             let identity = SubscriptionIdentity {
                 install_id: template.install.clone(),
                 account_uuid: template.account.clone(),
@@ -1016,7 +1029,7 @@ async fn spliced_inner(
                 + rendered.len()
                 + instruction.len()
                 + user_id.len()
-                + 256;
+                + 384;
             let mut out = Vec::with_capacity(size);
             match route {
                 None => out.extend_from_slice(template.head),
@@ -1034,7 +1047,17 @@ async fn spliced_inner(
             out.extend_from_slice(&rendered);
             out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
             quoted(&mut out, instruction).ok_or("the prompt does not encode")?;
-            out.extend_from_slice(b"}]}],");
+            out.extend_from_slice(b"}]}");
+            if total_tokens {
+                out.extend_from_slice(
+                    format!(
+                        r#",{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
+                        crate::environment::TOKEN_BUDGET
+                    )
+                    .as_bytes(),
+                );
+            }
+            out.extend_from_slice(b"],");
             if let Some(tools) = &template.tools {
                 out.extend_from_slice(b"\"tools\":");
                 out.extend_from_slice(tools);
@@ -1048,9 +1071,10 @@ async fn spliced_inner(
                 String::new(),
                 SplicedWire {
                     agent: template.agent,
+                    compaction: first_message_compacted(&rendered),
                     context_management: template.context_management,
                     effort_updates: template.effort_updates,
-                    mid_conversation_system: false,
+                    mid_conversation_system: has_system || total_tokens,
                     structured_outputs: template.structured_outputs,
                     thinking: template.thinking,
                     thinking_binding: template.thinking_binding,
@@ -1136,6 +1160,11 @@ async fn spliced_inner(
         out.extend_from_slice(b",\"system\":");
         out.extend_from_slice(system);
     }
+    let total_tokens = template.total_tokens_reminder
+        && log
+            .route
+            .as_deref()
+            .is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
     if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
         let start = log.arena.len();
         log.arena
@@ -1143,6 +1172,17 @@ async fn spliced_inner(
         quoted(&mut log.arena, instruction).ok_or("the prompt does not encode")?;
         log.arena.extend_from_slice(b"}]}");
         log.push_known(start..log.arena.len(), Speaker::User, false);
+        if total_tokens {
+            let start = log.arena.len();
+            log.arena.extend_from_slice(
+                format!(
+                    r#"{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
+                    crate::environment::TOKEN_BUDGET
+                )
+                .as_bytes(),
+            );
+            log.push_known(start..log.arena.len(), Speaker::System, false);
+        }
     }
     out.extend_from_slice(b",\"messages\":[");
     for (index, at) in wire_order(&log.speakers).into_iter().enumerate() {
@@ -1165,6 +1205,7 @@ async fn spliced_inner(
         String::new(),
         SplicedWire {
             agent: template.agent,
+            compaction: first_message_compacted(&log.arena[log.messages[0].clone()]),
             context_management: template.context_management,
             effort_updates: template.effort_updates,
             mid_conversation_system: log.speakers.contains(&Speaker::System),

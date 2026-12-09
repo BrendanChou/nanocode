@@ -4105,6 +4105,7 @@ pub fn messages_headers(
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SplicedWire {
     pub agent: bool,
+    pub compaction: bool,
     pub context_management: bool,
     pub effort_updates: bool,
     pub mid_conversation_system: bool,
@@ -4846,7 +4847,7 @@ impl PreparedWire {
             thinking_updates: flags.thinking_updates,
             thinking_binding: flags.thinking_binding,
             context_management: flags.context_management,
-            compaction: false,
+            compaction: flags.compaction,
             tool_changes: false,
             mid_conversation_system: flags.mid_conversation_system,
             speed: false,

@@ -6664,8 +6664,11 @@ impl State {
         });
     }
     fn render_policy(&self) -> request::RenderPolicy {
+        let model = self.model();
         request::RenderPolicy {
-            model: self.model(),
+            total_tokens_reminder: self.upstream_context
+                && crate::environment::total_tokens_reminder(&model, self.codesign),
+            model,
             context_window_tokens: self.context_window_tokens,
             omit_custom_model_thinking: self.omit_custom_model_thinking,
             thinking: self.thinking_retention,

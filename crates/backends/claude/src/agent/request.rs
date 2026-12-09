@@ -941,10 +941,12 @@ pub enum ThinkingRetention {
 #[doc(hidden)]
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct RenderPolicy {
-    pub(super) model: String,
+    pub(crate) model: String,
     pub(super) context_window_tokens: u64,
     pub(super) omit_custom_model_thinking: bool,
     pub(super) thinking: ThinkingRetention,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) total_tokens_reminder: bool,
 }
 
 impl RenderPolicy {

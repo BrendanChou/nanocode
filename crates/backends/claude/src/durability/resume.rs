@@ -121,6 +121,21 @@ pub fn resumed_wire(
             Fact::Decision(nanocode_durability_core::Decision::Backend(decision));
         fold.apply(seq, decision.seen())?;
     }
+    if fold.resumes_total_tokens_reminder() {
+        seq += 1;
+        let reminder = crate::Message::text(
+            crate::Role::System,
+            format!(
+                "<total_tokens>{} tokens left</total_tokens>",
+                crate::environment::TOKEN_BUDGET
+            ),
+        );
+        let decision: OwnedFact<ClaudeDecision> =
+            Fact::Decision(nanocode_durability_core::Decision::Backend(
+                ClaudeDecision::Message(reminder),
+            ));
+        fold.apply(seq, decision.seen())?;
+    }
     fold.resumed_wire()
 }
 
