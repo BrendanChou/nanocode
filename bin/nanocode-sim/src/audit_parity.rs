@@ -512,7 +512,14 @@ fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(),
         ));
     }
     let cut_turn = delta_event(1, "call-1", "cut-turn-1");
+    let cut_retry = delta_event(6, "msg_old", "cut-6");
+    let retry_6 = AgentEventData::Transport(TransportEvent::new(
+        AgentEventKind::ModelAttemptRetrying,
+        EventPayload::encode(&json!({"model_call_index": 6})).map_err(|e| e.to_string())?,
+    ));
     let _ = text.observe(&cut_turn);
+    let _ = text.observe(&cut_retry);
+    let _ = text.observe(&retry_6);
     let _ = text.observe(&run_started_event());
     if text.text("call-1").is_some() {
         return Err("RunStarted left buffered text from previous turn".to_owned());
@@ -523,6 +530,15 @@ fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(),
         .ok_or("missing update after RunStarted")?;
     if update.text != "turn-2" || update.delta != Some("turn-2") {
         return Err(format!("stored-log turn replay leaked text: {update:?}"));
+    }
+    let fresh_6 = delta_event(6, "msg_new", "fresh-6");
+    let retried = text
+        .observe(&fresh_6)
+        .ok_or("missing call-6 update after RunStarted")?;
+    if retried.key != "msg_new" || retried.delta != Some("fresh-6") {
+        return Err(format!(
+            "RunStarted left stale call retry state: {retried:?}"
+        ));
     }
     Ok(())
 }
