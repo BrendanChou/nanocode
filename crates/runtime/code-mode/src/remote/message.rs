@@ -4,7 +4,9 @@ use nanocode_sync::{OnceCell, Slot};
 use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
 use nanocode_sync::{mpsc, oneshot};
 
-use super::wire::{WireDecoder, WireEncoder};
+#[cfg(not(target_family = "wasm"))]
+use super::wire::WireDecoder;
+use super::wire::WireEncoder;
 use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
 use crate::embedded::{CodeModeHostError, HostFuture};
 
@@ -228,6 +230,7 @@ impl<St, M> MessageLink<St, M> {
         }
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn from_channel(
         rx: mpsc::UnboundedReceiver<Received>,
         writer: MessageWriter<M>,
