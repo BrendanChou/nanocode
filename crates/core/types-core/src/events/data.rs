@@ -161,6 +161,13 @@ where
     Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
 }
 
+fn present_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RunEvent {
@@ -169,6 +176,8 @@ pub enum RunEvent {
     Steered(RunSteered),
 
     Error(RunError),
+
+    Notice(RunNotice),
 
     Completed(Box<RunTerminal>),
 
@@ -211,8 +220,17 @@ pub struct RunSteered {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunError {
+    pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct RunNotice {
     #[serde(alias = "error")]
     pub message: String,
+
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -291,6 +309,7 @@ struct RawRunTerminal {
     effort: String,
     transport: String,
     orchestration: String,
+    #[serde(default, deserialize_with = "present_u64")]
     duration_ms: Option<u64>,
     duration_ns: u64,
     #[serde(flatten)]

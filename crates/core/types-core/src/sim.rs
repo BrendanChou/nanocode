@@ -1,12 +1,12 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u8)]
 pub enum Mutation {
-    #[default]
     None = 0,
     RunTerminalRejectsNullUsage = 1,
     RunTerminalDropsDurationMs = 2,
+    RunNoticeAsError = 3,
 }
 
 static ACTIVE: AtomicU8 = AtomicU8::new(0);

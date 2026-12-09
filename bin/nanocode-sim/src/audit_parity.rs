@@ -66,6 +66,7 @@ pub enum AuditParityMutation {
     ClaudeFable55AndWebTrunc,
     RunTerminalRejectsNullUsage,
     RunTerminalDropsDurationMs,
+    RunNoticeAsError,
 }
 
 impl AuditParityMutation {
@@ -88,6 +89,7 @@ impl AuditParityMutation {
         Self::ClaudeFable55AndWebTrunc,
         Self::RunTerminalRejectsNullUsage,
         Self::RunTerminalDropsDurationMs,
+        Self::RunNoticeAsError,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -113,6 +115,7 @@ impl AuditParityMutation {
             "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
             "run_terminal_rejects_null_usage" => Some(Self::RunTerminalRejectsNullUsage),
             "run_terminal_drops_duration_ms" => Some(Self::RunTerminalDropsDurationMs),
+            "run_notice_as_error" => Some(Self::RunNoticeAsError),
             _ => None,
         }
     }
@@ -138,6 +141,7 @@ impl AuditParityMutation {
             Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
             Self::RunTerminalRejectsNullUsage => "run_terminal_rejects_null_usage",
             Self::RunTerminalDropsDurationMs => "run_terminal_drops_duration_ms",
+            Self::RunNoticeAsError => "run_notice_as_error",
         }
     }
 
@@ -401,21 +405,22 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
     if agy_fail.status != RunStatus::Cancelled || agy_fail.metrics.usage.total_tokens != 0 {
         return Err(format!("unexpected antigravity failure: {agy_fail:?}"));
     }
-    check_claude_and_error_run_events()?;
+    check_claude_run_events()?;
+    check_run_error_and_notice()?;
     check_pi_and_codex_run_events()?;
-    stats.wire_checks += 9;
-    *digest = fnv(*digest, b"run_event_decoding_v2");
+    stats.wire_checks += 12;
+    *digest = fnv(*digest, b"run_event_decoding");
     Ok(())
 }
 
-fn check_claude_and_error_run_events() -> Result<(), String> {
+fn check_claude_run_events() -> Result<(), String> {
     let claude_live = decode_run_event(
         AgentEventKind::RunCompleted,
         json!({
             "status": "completed", "model": "claude-sonnet-5-5", "reasoning_mode": "adaptive",
             "effort": "medium", "transport": "messages_sse", "orchestration": "claude",
             "duration_ms": 7, "duration_ns": 7_000_000,
-            "estimated_cost": null, "cost_usd": 0.01, "cost_status": "estimated"
+            "estimated_cost": null, "cost_usd": 0.01, "cost_status": "estimated_from_usage"
         }),
     )?;
     let RunEvent::Completed(claude_live) = claude_live else {
@@ -439,16 +444,6 @@ fn check_claude_and_error_run_events() -> Result<(), String> {
     if claude_fail.metrics.model_calls != 1 || !claude_fail.reasoning_mode.is_empty() {
         return Err(format!("unexpected claude failure: {claude_fail:?}"));
     }
-    let notice = decode_run_event(
-        AgentEventKind::RunError,
-        json!({"error": "using project demo", "source": "antigravity", "observational": true}),
-    )?;
-    let RunEvent::Error(notice) = notice else {
-        return Err("observational RunError decoded to wrong variant".to_owned());
-    };
-    if notice.message != "using project demo" {
-        return Err(format!("observational RunError lost message: {notice:?}"));
-    }
     if decode_run_event(
         AgentEventKind::RunCompleted,
         json!({
@@ -460,6 +455,30 @@ fn check_claude_and_error_run_events() -> Result<(), String> {
     .is_ok()
     {
         return Err("partial EventUsage object unexpectedly decoded".to_owned());
+    }
+    Ok(())
+}
+
+fn check_run_error_and_notice() -> Result<(), String> {
+    let fatal = decode_run_event(AgentEventKind::RunError, json!({"message": "turn failed"}))?;
+    let RunEvent::Error(fatal) = fatal else {
+        return Err("fatal RunError decoded to wrong variant".to_owned());
+    };
+    if fatal.message != "turn failed" {
+        return Err(format!("fatal RunError lost message: {fatal:?}"));
+    }
+    let notice = decode_run_event(
+        AgentEventKind::RunError,
+        json!({"error": "using project demo", "source": "antigravity", "observational": true}),
+    )?;
+    let RunEvent::Notice(notice) = notice else {
+        return Err("observational RunError decoded to wrong variant".to_owned());
+    };
+    if notice.message != "using project demo" || notice.source.as_deref() != Some("antigravity") {
+        return Err(format!("observational RunNotice lost fields: {notice:?}"));
+    }
+    if decode_run_event(AgentEventKind::RunError, json!({"error": "missing flag"})).is_ok() {
+        return Err("non-observational error key unexpectedly decoded as RunError".to_owned());
     }
     Ok(())
 }
@@ -485,12 +504,23 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
     if !matches!(pi_start, RunEvent::Started(_)) || pi_done.duration_ms != 9 {
         return Err(format!("unexpected pi events: {pi_start:?} {pi_done:?}"));
     }
+    if decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gpt-6.2-astra", "transport": "openai_responses",
+            "orchestration": "pi", "duration_ms": null, "duration_ns": 9_000_000
+        }),
+    )
+    .is_ok()
+    {
+        return Err("explicit null duration_ms unexpectedly decoded".to_owned());
+    }
     let codex_done = decode_run_event(
         AgentEventKind::RunCompleted,
         json!({
             "status": "completed", "model": "gpt-6.2-astra", "reasoning_mode": "standard",
             "effort": "high", "transport": "websocket", "orchestration": "codex",
-            "duration_ms": 12, "duration_ns": 12_000_000, "model_calls": 2, "steers": 0,
+            "duration_ms": 42, "duration_ns": 12_000_000, "model_calls": 2, "steers": 0,
             "compactions": 0, "tool_calls": 1, "connection_attempts": 1,
             "websocket_reconnects": 0, "response_attempts": 2, "response_retries": 0,
             "connection_duration_ns": 1, "retry_backoff_duration_ns": 0,
@@ -510,7 +540,7 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
     let RunEvent::Completed(codex_done) = codex_done else {
         return Err("codex RunCompleted decoded to wrong variant".to_owned());
     };
-    if codex_done.duration_ms != 12
+    if codex_done.duration_ms != 42
         || codex_done.metrics.model_calls != 2
         || codex_done.metrics.usage.total_tokens != 70
         || codex_done.metrics.warmup_usage.input_tokens != 5
@@ -528,6 +558,9 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         }
         AuditParityMutation::RunTerminalDropsDurationMs => {
             nanocode_types_core::sim::Mutation::RunTerminalDropsDurationMs
+        }
+        AuditParityMutation::RunNoticeAsError => {
+            nanocode_types_core::sim::Mutation::RunNoticeAsError
         }
         _ => nanocode_types_core::sim::Mutation::None,
     };
