@@ -408,7 +408,7 @@ fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> R
     check_claude_run_events()?;
     check_run_error_and_notice()?;
     check_pi_and_codex_run_events()?;
-    stats.wire_checks += 12;
+    stats.wire_checks += 13;
     *digest = fnv(*digest, b"run_event_decoding");
     Ok(())
 }
@@ -420,13 +420,24 @@ fn check_claude_run_events() -> Result<(), String> {
             "status": "completed", "model": "claude-sonnet-5-5", "reasoning_mode": "adaptive",
             "effort": "medium", "transport": "messages_sse", "orchestration": "claude",
             "duration_ms": 7, "duration_ns": 7_000_000,
-            "estimated_cost": null, "cost_usd": 0.01, "cost_status": "estimated_from_usage"
+            "estimated_cost": {
+                "usd": "0.01", "input_usd": "0.004", "cached_input_usd": "0",
+                "cache_write_input_usd": "0", "output_usd": "0.006"
+            },
+            "cost_usd": 0.01, "cost_status": "estimated_from_usage"
         }),
     )?;
     let RunEvent::Completed(claude_live) = claude_live else {
         return Err("claude live RunCompleted decoded to wrong variant".to_owned());
     };
-    if claude_live.metrics.usage.total_tokens != 0 || claude_live.cost_usd != Some(0.01) {
+    if claude_live.metrics.usage.total_tokens != 0
+        || claude_live.cost_usd != Some(0.01)
+        || claude_live
+            .estimated_cost
+            .as_ref()
+            .map(|cost| cost.amount().nano_usd())
+            != Some(10_000_000)
+    {
         return Err(format!("unexpected claude live terminal: {claude_live:?}"));
     }
     let claude_fail = decode_run_event(
@@ -435,13 +446,17 @@ fn check_claude_run_events() -> Result<(), String> {
             "status": "failed", "model": "claude-sonnet-5-5", "effort": "medium",
             "transport": "messages_sse", "orchestration": "claude",
             "model_calls": 1, "tool_calls": 0, "duration_ms": 2, "duration_ns": 2_000_000,
-            "usage": null, "estimated_cost": null, "cost_usd": null, "cost_status": "other"
+            "usage": null, "warmup_usage": null, "estimated_cost": null, "cost_usd": null,
+            "cost_status": "other"
         }),
     )?;
     let RunEvent::Failed(claude_fail) = claude_fail else {
         return Err("claude RunFailed decoded to wrong variant".to_owned());
     };
-    if claude_fail.metrics.model_calls != 1 || !claude_fail.reasoning_mode.is_empty() {
+    if claude_fail.metrics.model_calls != 1
+        || !claude_fail.reasoning_mode.is_empty()
+        || claude_fail.metrics.warmup_usage.total_tokens != 0
+    {
         return Err(format!("unexpected claude failure: {claude_fail:?}"));
     }
     if decode_run_event(
@@ -466,6 +481,16 @@ fn check_run_error_and_notice() -> Result<(), String> {
     };
     if fatal.message != "turn failed" {
         return Err(format!("fatal RunError lost message: {fatal:?}"));
+    }
+    let msg_notice = decode_run_event(
+        AgentEventKind::RunError,
+        json!({"observational": true, "message": "hook warning"}),
+    )?;
+    let RunEvent::Notice(msg_notice) = msg_notice else {
+        return Err("message-key observational RunError decoded to wrong variant".to_owned());
+    };
+    if msg_notice.message != "hook warning" || msg_notice.source.is_some() {
+        return Err(format!("unexpected message-key RunNotice: {msg_notice:?}"));
     }
     let notice = decode_run_event(
         AgentEventKind::RunError,

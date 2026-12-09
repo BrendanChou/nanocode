@@ -76,9 +76,9 @@ pub mod events {
         CompactionCompleted, CompactionFailed, CompactionStarted, ContextEvent, EventUsage,
         ModelCallCompleted, ModelCallFailed, ModelCallPipeline, ModelCallStarted, ModelCallTiming,
         ModelEvent, ModelWarmupCompleted, ModelWarmupFailed, ModelWarmupStarted, ReasoningEvent,
-        ReasoningSummaryDelta, RunError, RunEvent, RunMetrics, RunStarted, RunStatus, RunSteered,
-        RunTerminal, ToolCall, ToolEvent, ToolInputDelta, ToolNotification, ToolResultEvent,
-        ToolStatus, TransportEvent,
+        ReasoningSummaryDelta, RunError, RunEvent, RunMetrics, RunNotice, RunStarted, RunStatus,
+        RunSteered, RunTerminal, ToolCall, ToolEvent, ToolInputDelta, ToolNotification,
+        ToolResultEvent, ToolStatus, TransportEvent,
     };
     pub use crate::client::events::{
         AgentEvent, AgentEventKind, AgentEventPublisher, AgentEventTiming, AgentEvents, EventError,
@@ -146,7 +146,8 @@ pub mod __private {
     pub fn try_model_contract(
         runtime: &nanocode_tool_host::runtime::ToolRuntime,
         session_id: &str,
-    ) -> std::result::Result<(Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>), String> {
+    ) -> std::result::Result<(Vec<nanocode_tools::ToolDefinition>, Vec<(String, String)>), String>
+    {
         let (mut definitions, summaries) =
             nanocode_tool_host::__private::try_model_contract(runtime, session_id)?;
         sort_definitions(&mut definitions);
