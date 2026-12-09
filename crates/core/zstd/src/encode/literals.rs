@@ -3,7 +3,9 @@ use super::huffman::{Huffman, SYMBOLS};
 const RAW: u32 = 0;
 const RLE: u32 = 1;
 const COMPRESSED: u32 = 2;
+const TREELESS: u32 = 3;
 const COMPRESSED_MIN: usize = 64;
+const TREELESS_FAST_MAX: usize = 8192;
 const TABLE_LOG: u32 = 11;
 const SINGLE_STREAM_BELOW: usize = 256;
 const STREAMS: usize = 4;
@@ -15,7 +17,37 @@ const INCOMPRESSIBLE_SLACK: usize = 4;
 const GAIN_SHIFT: u32 = 6;
 const GAIN_MIN: usize = 2;
 
+fn finish_compressed_header(
+    out: &mut [u8],
+    start: usize,
+    header_size: usize,
+    kind: u32,
+    single: bool,
+    size: usize,
+    compressed: usize,
+) {
+    let size = size as u64;
+    let compressed = compressed as u64;
+    let kind = u64::from(kind);
+    let header = &mut out[start..start + header_size];
+    match header_size {
+        3 => {
+            let value = kind | (u64::from(!single) << 2) | (size << 4) | (compressed << 14);
+            header.copy_from_slice(&value.to_le_bytes()[..3]);
+        }
+        4 => {
+            let value = kind | (2 << 2) | (size << 4) | (compressed << 18);
+            header.copy_from_slice(&value.to_le_bytes()[..4]);
+        }
+        _ => {
+            let value = kind | (3 << 2) | (size << 4) | (compressed << 22);
+            header.copy_from_slice(&value.to_le_bytes()[..5]);
+        }
+    }
+}
+
 pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
+    huffman.mark_pending(false);
     let size = literals.len();
     if size < COMPRESSED_MIN {
         return write_raw(out, literals);
@@ -34,16 +66,60 @@ pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
     if most <= (size >> INCOMPRESSIBLE_SHIFT) + INCOMPRESSIBLE_SLACK {
         return write_raw(out, literals);
     }
+    let single = size < SINGLE_STREAM_BELOW;
     let start = out.len();
     let header_size =
         3 + usize::from(size >= MEDIUM_HEADER_FROM) + usize::from(size >= LARGE_HEADER_FROM);
+    if let Some(repeat_bits) = huffman.committed_bits(&counts, max_symbol) {
+        let est_bytes =
+            repeat_bits.div_ceil(8) as usize + if single { 1 } else { JUMP_TABLE_SIZE + 4 };
+        let good_enough = if size <= TREELESS_FAST_MAX {
+            est_bytes + (size >> GAIN_SHIFT) + GAIN_MIN < size
+        } else {
+            est_bytes * 100 <= size * 78
+        };
+        if good_enough {
+            out.resize(start + header_size, 0);
+            if single {
+                huffman.encode_committed(out, literals);
+            } else {
+                let jump = out.len();
+                out.resize(jump + JUMP_TABLE_SIZE, 0);
+                let segment = size.div_ceil(STREAMS);
+                for (index, part) in literals.chunks(segment).enumerate() {
+                    let before = out.len();
+                    huffman.encode_committed(out, part);
+                    if index + 1 < STREAMS {
+                        let stream = u16::try_from(out.len() - before)
+                            .expect("a Huffman stream of a block fits 16 bits");
+                        out[jump + 2 * index..jump + 2 * index + 2]
+                            .copy_from_slice(&stream.to_le_bytes());
+                    }
+                }
+                assert_eq!(literals.chunks(segment).count(), STREAMS);
+            }
+            let compressed = out.len() - start - header_size;
+            if compressed + (size >> GAIN_SHIFT) + GAIN_MIN < size {
+                finish_compressed_header(
+                    out,
+                    start,
+                    header_size,
+                    TREELESS,
+                    single,
+                    size,
+                    compressed,
+                );
+                return;
+            }
+            out.truncate(start);
+        }
+    }
     out.resize(start + header_size, 0);
     huffman.build(&counts, max_symbol, TABLE_LOG);
     if !huffman.write_description(out) {
         out.truncate(start);
         return write_raw(out, literals);
     }
-    let single = size < SINGLE_STREAM_BELOW;
     if single {
         huffman.encode(out, literals);
     } else {
@@ -66,24 +142,16 @@ pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
         out.truncate(start);
         return write_raw(out, literals);
     }
-    let size = size as u64;
-    let compressed = compressed as u64;
-    let kind = u64::from(COMPRESSED);
-    let header = &mut out[start..start + header_size];
-    match header_size {
-        3 => {
-            let value = kind | (u64::from(!single) << 2) | (size << 4) | (compressed << 14);
-            header.copy_from_slice(&value.to_le_bytes()[..3]);
-        }
-        4 => {
-            let value = kind | (2 << 2) | (size << 4) | (compressed << 18);
-            header.copy_from_slice(&value.to_le_bytes()[..4]);
-        }
-        _ => {
-            let value = kind | (3 << 2) | (size << 4) | (compressed << 22);
-            header.copy_from_slice(&value.to_le_bytes()[..5]);
-        }
-    }
+    huffman.mark_pending(true);
+    finish_compressed_header(
+        out,
+        start,
+        header_size,
+        COMPRESSED,
+        single,
+        size,
+        compressed,
+    );
 }
 
 fn write_raw(out: &mut Vec<u8>, literals: &[u8]) {

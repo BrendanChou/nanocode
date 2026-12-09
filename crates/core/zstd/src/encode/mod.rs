@@ -292,6 +292,7 @@ fn get_encoder(
     let encoder = slot.get_or_insert_with(|| Encoder::new(chosen, distance_max, block_max));
     encoder.emitter.reset();
     encoder.sequences.reset();
+    encoder.huffman.reset();
     encoder
 }
 
@@ -747,6 +748,7 @@ impl Encoder {
             write_block_header(out, last, BlockType::Compressed, self.block.len());
             out.extend_from_slice(&self.block);
             self.sequences.commit();
+            self.huffman.commit();
         } else {
             write_block_header(out, last, BlockType::Raw, raw.len());
             out.extend_from_slice(raw);

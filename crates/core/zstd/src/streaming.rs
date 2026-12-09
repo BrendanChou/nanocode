@@ -164,10 +164,10 @@ impl StreamingDecoder {
     pub const fn pending_output_len(&self) -> usize {
         self.output.len().saturating_sub(self.output_pos)
     }
-    pub(crate) fn pending_output(&self) -> &[u8] {
+    pub fn pending_output(&self) -> &[u8] {
         &self.output[self.output_pos..]
     }
-    pub(crate) fn consume_output(&mut self, count: usize) {
+    pub fn consume_output(&mut self, count: usize) {
         assert!(
             count <= self.pending_output_len(),
             "consumed {count} bytes of pending output but only {} are pending",

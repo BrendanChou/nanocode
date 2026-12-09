@@ -27,13 +27,18 @@ impl<'a> BitWriter<'a> {
     }
 
     #[inline]
-    fn flush(&mut self) {
-        let bytes = (self.count / 8) as usize;
-        let length = self.out.len();
-        self.out.extend_from_slice(&self.container.to_le_bytes());
-        self.out.truncate(length + bytes);
-        self.container = self.container.checked_shr(bytes as u32 * 8).unwrap_or(0);
-        self.count -= bytes as u32 * 8;
+    pub(crate) const fn add_clean(&mut self, value: u64, bits: u32) {
+        self.container |= value << self.count;
+        self.count += bits;
+    }
+
+    #[inline]
+    pub(crate) fn flush(&mut self) {
+        let bytes = (self.count >> 3) as usize;
+        self.out
+            .extend_from_slice(&self.container.to_le_bytes()[..bytes]);
+        self.container = self.container.checked_shr((bytes as u32) << 3).unwrap_or(0);
+        self.count &= 7;
     }
 
     pub(crate) fn close(mut self) {

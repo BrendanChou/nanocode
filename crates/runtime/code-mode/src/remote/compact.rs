@@ -472,32 +472,66 @@ fn restore_images(fields: &mut Map<String, Value>) -> Result<(), CodeModeHostErr
 }
 
 pub fn output_from_wire(mut value: Value) -> Result<ToolOutput, CodeModeHostError> {
-    let null_result = value.as_object().is_some_and(|fields| {
-        !fields.contains_key("output")
-            && !fields.contains_key("output_prefix")
-            && fields.get("structured_result").is_some_and(Value::is_null)
-    });
-    if let Some(fields) = value.as_object_mut() {
-        restore_images(fields)?;
-    }
-    if let Some(fields) = value.as_object_mut()
-        && !fields.contains_key("output")
-    {
-        if let Some(head) = fields.remove("output_prefix") {
-            let text = joined(head, fields.get("structured_result"))?;
-            fields.insert("output".into(), Value::String(text));
-        } else if let Some(structured) = fields.get("structured_result") {
-            let text = serde_json::to_string(structured).map_err(error)?;
-            fields.insert("output".into(), Value::String(text));
-        }
-    }
-    let output =
-        ToolOutput::from_wire(serde_json::from_value::<ToolOutputWire>(value).map_err(error)?)
-            .map_err(error)?;
-    Ok(if null_result {
-        output.with_structured_result(Value::Null)
+    let Some(fields) = value.as_object_mut() else {
+        return ToolOutput::from_wire(
+            serde_json::from_value::<ToolOutputWire>(value).map_err(error)?,
+        )
+        .map_err(error);
+    };
+    let null_result = !fields.contains_key("output")
+        && !fields.contains_key("output_prefix")
+        && fields.get("structured_result").is_some_and(Value::is_null);
+    restore_images(fields)?;
+    let structured_val = fields.remove("structured_result");
+    let (output, structured_raw) = if let Some(out_val) = fields.remove("output") {
+        let body = match out_val {
+            Value::String(text) => ToolOutputBody::Text(text),
+            other => serde_json::from_value(other).map_err(error)?,
+        };
+        let raw = match structured_val {
+            Some(val) => Some(serde_json::value::to_raw_value(&val).map_err(error)?),
+            None => None,
+        };
+        (body, raw)
+    } else if let Some(head) = fields.remove("output_prefix") {
+        let text = joined(head, structured_val.as_ref())?;
+        let raw = match structured_val {
+            Some(val) => Some(serde_json::value::to_raw_value(&val).map_err(error)?),
+            None => None,
+        };
+        (ToolOutputBody::Text(text), raw)
+    } else if let Some(val) = structured_val {
+        let text = serde_json::to_string(&val).map_err(error)?;
+        let raw = RawValue::from_string(text.clone()).map_err(error)?;
+        (ToolOutputBody::Text(text), Some(raw))
     } else {
-        output
+        return Err(error("missing field output"));
+    };
+    let success = match fields.remove("success") {
+        Some(Value::Bool(flag)) => flag,
+        Some(other) => serde_json::from_value(other).map_err(error)?,
+        None => true,
+    };
+    let metadata = match fields.remove("metadata") {
+        Some(val) => Some(serde_json::value::to_raw_value(&val).map_err(error)?),
+        None => None,
+    };
+    let process_trace = match fields.remove("process_trace") {
+        Some(Value::Null) | None => None,
+        Some(val) => Some(serde_json::from_value(val).map_err(error)?),
+    };
+    let wire = ToolOutputWire {
+        output,
+        success,
+        structured_result: structured_raw,
+        metadata,
+        process_trace,
+    };
+    let out = ToolOutput::from_wire(wire).map_err(error)?;
+    Ok(if null_result {
+        out.with_structured_result(Value::Null)
+    } else {
+        out
     })
 }
 

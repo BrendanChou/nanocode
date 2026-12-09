@@ -592,21 +592,24 @@ async fn write<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
         .map_err(error)
 }
 
-async fn write_all<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
+async fn write_all<
+    S: Sink<Message, Error = nanocode_websocket::Error> + Unpin,
+    T: nanocode_code_mode::remote::wire::WireText,
+>(
     socket: &mut S,
-    frames: Vec<String>,
+    frames: &mut Vec<T>,
     encoder: &mut Option<WireEncoder>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
-    nanocode_platform::timeout(policy.request_timeout, async {
+    let result = nanocode_platform::timeout(policy.request_timeout, async {
         match encoder.as_mut() {
             Some(encoder) => {
-                let bytes = encoder.encode_batch(&frames);
+                let bytes = encoder.encode_batch(frames);
                 socket.feed(Message::Binary(bytes)).await?;
             }
             None => {
-                for frame in frames {
-                    socket.feed(Message::text(frame)).await?;
+                for frame in frames.iter() {
+                    socket.feed(Message::text(frame.as_wire_str())).await?;
                 }
             }
         }
@@ -614,7 +617,9 @@ async fn write_all<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
     })
     .await
     .map_err(|_| error("remote write deadline elapsed"))?
-    .map_err(error)
+    .map_err(error);
+    frames.clear();
+    result
 }
 
 struct Writer(nanocode_executor::JoinHandle<Result<(), CodeModeHostError>>);
@@ -623,19 +628,23 @@ impl Drop for Writer {
         self.0.abort();
     }
 }
-fn writer<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin + Send + 'static>(
+fn writer<
+    S: Sink<Message, Error = nanocode_websocket::Error> + Unpin + Send + 'static,
+    T: nanocode_code_mode::remote::wire::WireText + Send + Sync + 'static,
+>(
     mut sink: S,
     policy: SocketPolicy,
     liveness: Arc<Liveness>,
     reason: Arc<Atom<Option<&'static str>>>,
     mut encoder: Option<WireEncoder>,
-) -> (mpsc::UnboundedSender<String>, Writer) {
+) -> (mpsc::UnboundedSender<T>, Writer) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let task = nanocode_platform::spawn_task(async move {
         let period = policy.request_timeout / 2;
         let mut heartbeat =
             nanocode_platform::interval_at(nanocode_platform::now() + period, period);
         heartbeat.set_missed_tick_behavior(nanocode_platform::MissedTickBehavior::Delay);
+        let mut frames = Vec::with_capacity(16);
         loop {
             nanocode_sync::select! {
                 _ = heartbeat.tick() => {
@@ -648,11 +657,11 @@ fn writer<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin + Send + '
                 }
                 frame = rx.recv() => match frame {
                     Some(frame) => {
-                        let mut frames = vec![frame];
+                        frames.push(frame);
                         while let Ok(frame) = rx.try_recv() {
                             frames.push(frame);
                         }
-                        write_all(&mut sink, frames, &mut encoder, policy).await?;
+                        write_all(&mut sink, &mut frames, &mut encoder, policy).await?;
                     }
                     None => {
                         let reason = *reason.get();
@@ -1562,26 +1571,29 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     let (sink, mut socket) = socket.split();
     let watchdog = liveness.watch(policy.request_timeout / 2);
     let mut watchdog = std::pin::pin!(watchdog);
-    let (wire, mut writer) = writer(sink, policy, Arc::clone(liveness), Arc::default(), encoder);
+    let (wire, mut writer) =
+        writer::<_, Arc<String>>(sink, policy, Arc::clone(liveness), Arc::default(), encoder);
     let answers = wire.clone();
-    let wire = match &meter {
+    let mut connection = match &meter {
         Some(meter) => {
             let (metered, mut frames) = mpsc::unbounded_channel::<String>();
             let meter = Arc::clone(meter);
             nanocode_platform::spawn_task(async move {
                 while let Some(frame) = frames.recv().await {
-                    if wire.send(meter.stamp(frame)).is_err() {
+                    if wire.send(Arc::new(meter.stamp(frame))).is_err() {
                         return;
                     }
                 }
             });
-            metered
+            match role {
+                Role::Current => core.connect(metered, policy.max_frame_bytes),
+                Role::Standby => core.standby(metered, policy.max_frame_bytes),
+            }
         }
-        None => wire,
-    };
-    let mut connection = match role {
-        Role::Current => core.connect(wire, policy.max_frame_bytes),
-        Role::Standby => core.standby(wire, policy.max_frame_bytes),
+        None => match role {
+            Role::Current => core.connect_shared(wire, policy.max_frame_bytes),
+            Role::Standby => core.standby_shared(wire, policy.max_frame_bytes),
+        },
     };
     let mut open = true;
     let result = async {
@@ -1613,7 +1625,7 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
                         if let Some(meter) = &meter
                             && let Screened::Answer(answer) = meter.screen(&text)
                         {
-                            let _ = answers.send(answer);
+                            let _ = answers.send(Arc::new(answer));
                             continue;
                         }
                         core.receive(connection.id, serde_json::from_str(&text).map_err(error)?);

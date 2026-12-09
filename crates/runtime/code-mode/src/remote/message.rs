@@ -1,4 +1,10 @@
-use std::fmt::Display;
+use std::{
+    fmt::Display,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use nanocode_sync::{OnceCell, Slot};
 use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
@@ -24,12 +30,14 @@ type Writes<M> = mpsc::UnboundedSender<(Queued<M>, Option<oneshot::Sender<bool>>
 
 pub struct MessageWriter<M> {
     writes: Writes<M>,
+    failed: Arc<AtomicBool>,
 }
 
 impl<M> Clone for MessageWriter<M> {
     fn clone(&self) -> Self {
         Self {
             writes: self.writes.clone(),
+            failed: Arc::clone(&self.failed),
         }
     }
 }
@@ -46,6 +54,8 @@ impl<M: Send + 'static> MessageWriter<M> {
     {
         let (writes, mut written) =
             mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_writer = Arc::clone(&failed);
         let writer = async move {
             let mut waiting = Vec::new();
             while let Some(write) = written.recv().await {
@@ -76,12 +86,13 @@ impl<M: Send + 'static> MessageWriter<M> {
                     let _ = done.send(wrote);
                 }
                 if !wrote {
+                    failed_writer.store(true, Ordering::Release);
                     return;
                 }
             }
             let _ = sink.close().await;
         };
-        (Self { writes }, writer)
+        (Self { writes, failed }, writer)
     }
 
     pub fn compressed<Si>(
@@ -93,6 +104,8 @@ impl<M: Send + 'static> MessageWriter<M> {
     {
         let (writes, mut written) =
             mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
+        let failed = Arc::new(AtomicBool::new(false));
+        let failed_writer = Arc::clone(&failed);
         let writer = async move {
             let mut encoder = WireEncoder::new();
             let mut waiting = Vec::new();
@@ -137,12 +150,13 @@ impl<M: Send + 'static> MessageWriter<M> {
                     let _ = done.send(wrote);
                 }
                 if !wrote {
+                    failed_writer.store(true, Ordering::Release);
                     return;
                 }
             }
             let _ = sink.close().await;
         };
-        (Self { writes }, writer)
+        (Self { writes, failed }, writer)
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -169,6 +183,15 @@ impl<M: Send + 'static> MessageWriter<M> {
             Ok(true) => Ok(()),
             _ => Err(write_failed()),
         }
+    }
+
+    pub fn post_frames(&self, frames: Vec<String>) -> Result<(), CodeModeHostError> {
+        if self.failed.load(Ordering::Acquire) {
+            return Err(write_failed());
+        }
+        self.writes
+            .send((Queued::Frames(frames), None))
+            .map_err(|_| write_failed())
     }
 
     async fn write_raw(&self, messages: Vec<M>) -> Result<(), CodeModeHostError> {
@@ -312,7 +335,7 @@ where
     fn send_encoded(
         &self,
         frames: Vec<(RemoteFrame, Option<String>)>,
-        _: RemoteDelivery,
+        delivery: RemoteDelivery,
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         Box::pin(async move {
             let limit = self.max_frame_bytes.unwrap_or(usize::MAX);
@@ -326,7 +349,10 @@ where
                 };
                 texts.push(text);
             }
-            self.writer.write_frames(texts).await
+            match delivery {
+                RemoteDelivery::Immediate => self.writer.post_frames(texts),
+                RemoteDelivery::Durable => self.writer.write_frames(texts).await,
+            }
         })
     }
 

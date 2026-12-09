@@ -12,6 +12,10 @@ const COMPRESSED_HEADER_MAX: usize = 127;
 pub(crate) struct Huffman {
     lengths: [u8; SYMBOLS],
     codes: [u16; SYMBOLS],
+    committed_lengths: [u8; SYMBOLS],
+    committed_codes: [u16; SYMBOLS],
+    committed: bool,
+    pending_commit: bool,
     max_bits: u32,
     max_symbol: usize,
     weights: [u8; SYMBOLS],
@@ -26,6 +30,10 @@ impl Default for Huffman {
         Self {
             lengths: [0; SYMBOLS],
             codes: [0; SYMBOLS],
+            committed_lengths: [0; SYMBOLS],
+            committed_codes: [0; SYMBOLS],
+            committed: false,
+            pending_commit: false,
             max_bits: 0,
             max_symbol: 0,
             weights: [0; SYMBOLS],
@@ -38,6 +46,44 @@ impl Default for Huffman {
 }
 
 impl Huffman {
+    pub(crate) const fn reset(&mut self) {
+        self.committed = false;
+        self.pending_commit = false;
+    }
+
+    pub(crate) const fn commit(&mut self) {
+        if self.pending_commit {
+            self.committed_lengths = self.lengths;
+            self.committed_codes = self.codes;
+            self.committed = true;
+            self.pending_commit = false;
+        }
+    }
+
+    pub(crate) const fn mark_pending(&mut self, pending: bool) {
+        self.pending_commit = pending;
+    }
+
+    pub(crate) fn committed_bits(&self, counts: &[u32; SYMBOLS], max_symbol: usize) -> Option<u64> {
+        if !self.committed {
+            return None;
+        }
+        let mut bits = 0_u64;
+        for (symbol, &count) in counts[..=max_symbol].iter().enumerate() {
+            if count > 0 {
+                let len = self.committed_lengths[symbol];
+                if len == 0 {
+                    return None;
+                }
+                bits += u64::from(count) * u64::from(len);
+            }
+        }
+        Some(bits)
+    }
+
+    pub(crate) fn encode_committed(&self, out: &mut Vec<u8>, symbols: &[u8]) {
+        encode_table(out, symbols, &self.committed_codes, &self.committed_lengths);
+    }
     pub(crate) fn build(&mut self, counts: &[u32; SYMBOLS], max_symbol: usize, limit: u32) {
         self.lengths = [0; SYMBOLS];
         self.max_symbol = max_symbol;
@@ -233,14 +279,33 @@ impl Huffman {
     }
 
     pub(crate) fn encode(&self, out: &mut Vec<u8>, symbols: &[u8]) {
-        let mut bits = BitWriter::new(out);
-        for &symbol in symbols.iter().rev() {
-            let symbol = usize::from(symbol);
-            bits.add(
-                u64::from(self.codes[symbol]),
-                u32::from(self.lengths[symbol]),
-            );
-        }
-        bits.close();
+        encode_table(out, symbols, &self.codes, &self.lengths);
     }
+}
+
+fn encode_table(
+    out: &mut Vec<u8>,
+    symbols: &[u8],
+    codes: &[u16; SYMBOLS],
+    lengths: &[u8; SYMBOLS],
+) {
+    out.reserve(symbols.len() + 16);
+    let mut bits = BitWriter::new(out);
+    let mut iter = symbols.rchunks_exact(4);
+    for chunk in iter.by_ref() {
+        let s3 = usize::from(chunk[3]);
+        let s2 = usize::from(chunk[2]);
+        let s1 = usize::from(chunk[1]);
+        let s0 = usize::from(chunk[0]);
+        bits.add_clean(u64::from(codes[s3]), u32::from(lengths[s3]));
+        bits.add_clean(u64::from(codes[s2]), u32::from(lengths[s2]));
+        bits.add_clean(u64::from(codes[s1]), u32::from(lengths[s1]));
+        bits.add_clean(u64::from(codes[s0]), u32::from(lengths[s0]));
+        bits.flush();
+    }
+    for &symbol in iter.remainder().iter().rev() {
+        let symbol = usize::from(symbol);
+        bits.add(u64::from(codes[symbol]), u32::from(lengths[symbol]));
+    }
+    bits.close();
 }

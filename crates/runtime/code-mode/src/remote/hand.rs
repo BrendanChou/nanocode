@@ -373,8 +373,37 @@ impl Cancel {
 }
 
 #[derive(Clone)]
+enum OutboundWire {
+    Owned(mpsc::UnboundedSender<String>),
+    Shared(mpsc::UnboundedSender<Arc<String>>),
+}
+
+impl OutboundWire {
+    fn send_owned(&self, text: String) -> Result<(), (String, CodeModeHostError)> {
+        match self {
+            Self::Owned(wire) => wire.send(text).map_err(|issue| {
+                let reason = error(&issue);
+                (issue.0, reason)
+            }),
+            Self::Shared(wire) => wire.send(Arc::new(text)).map_err(|issue| {
+                let reason = error(&issue);
+                let text = Arc::try_unwrap(issue.0).unwrap_or_else(|shared| String::clone(&shared));
+                (text, reason)
+            }),
+        }
+    }
+
+    fn send_shared(&self, text: Arc<String>) -> Result<(), CodeModeHostError> {
+        match self {
+            Self::Owned(wire) => wire.send(String::clone(&text)).map_err(error),
+            Self::Shared(wire) => wire.send(text).map_err(error),
+        }
+    }
+}
+
+#[derive(Clone)]
 struct Outgoing {
-    wire: Arc<Atom<Option<mpsc::UnboundedSender<String>>>>,
+    wire: Arc<Atom<Option<OutboundWire>>>,
     limit: Arc<AtomicUsize>,
     backlog: Arc<Atom<VecDeque<Arc<String>>>>,
     flushing: Arc<AtomicBool>,
@@ -395,7 +424,7 @@ impl Outgoing {
             epoch: Arc::default(),
         }
     }
-    fn connect(&self, wire: mpsc::UnboundedSender<String>) {
+    fn connect(&self, wire: OutboundWire) {
         self.epoch.fetch_add(1, Ordering::SeqCst);
         self.resumed.store(false, Ordering::SeqCst);
         self.wire.set(Some(wire));
@@ -498,12 +527,15 @@ impl Outgoing {
     fn push(&self, text: String) -> Result<(), CodeModeHostError> {
         self.offer(text).map_err(|(_, issue)| issue)
     }
+    fn push_shared(&self, text: Arc<String>) -> Result<(), CodeModeHostError> {
+        match Option::clone(&self.wire.get()) {
+            Some(wire) => wire.send_shared(text),
+            None => Err(error(BRAIN_DISCONNECTED)),
+        }
+    }
     fn offer(&self, text: String) -> Result<(), (String, CodeModeHostError)> {
         match Option::clone(&self.wire.get()) {
-            Some(wire) => wire.send(text).map_err(|issue| {
-                let reason = error(&issue);
-                (issue.0, reason)
-            }),
+            Some(wire) => wire.send_owned(text),
             None => Err((text, error(BRAIN_DISCONNECTED))),
         }
     }
@@ -1106,6 +1138,32 @@ struct CallbackTool {
     bus: Arc<CallbackBus>,
 }
 
+async fn execute_callback(
+    bus: &Arc<CallbackBus>,
+    name: String,
+    input: Value,
+    freeform: bool,
+    context: RemoteContext,
+) -> Result<ToolOutput, CodeModeHostError> {
+    let answers = bus.answering.load(Ordering::SeqCst);
+    let recorded = answers.then(|| context.call_id.clone());
+    let asking = bus.asking.load(Ordering::SeqCst);
+    let asked = asking.then(|| (asked_key(&context.call_id), input.clone()));
+    callback(bus, recorded, asked, |id| Frame::Callback {
+        id,
+        name,
+        input,
+        freeform,
+        context,
+        hand: None,
+        compact: true,
+        output_prefix: true,
+        answers,
+        asked: asking,
+    })
+    .await
+}
+
 impl Tool for CallbackTool {
     fn definition(&self) -> ToolDefinition {
         self.definition.clone()
@@ -1128,22 +1186,13 @@ impl Tool for CallbackTool {
                 ToolInput::SharedFunction(input) => (serde_json::from_str(input.get())?, false),
                 ToolInput::Freeform(input) => (Value::String(input), true),
             };
-            let answers = self.bus.answering.load(Ordering::SeqCst);
-            let recorded = answers.then(|| context.call_id.clone());
-            let asking = self.bus.asking.load(Ordering::SeqCst);
-            let asked = asking.then(|| (asked_key(&context.call_id), input.clone()));
-            callback(&self.bus, recorded, asked, |id| Frame::Callback {
-                id,
-                name: self.definition.name().into(),
+            execute_callback(
+                &self.bus,
+                self.definition.name().into(),
                 input,
                 freeform,
                 context,
-                hand: None,
-                compact: true,
-                output_prefix: true,
-                answers,
-                asked: asking,
-            })
+            )
             .await
             .map_err(|issue| issue.to_string().into())
         })
@@ -1372,24 +1421,25 @@ impl HandBrain {
         context: ToolContext<'_>,
     ) -> Option<ToolOutput> {
         let definition = self.catalog.definition(origin(context.call_id()), name)?;
-        let input = match &definition {
-            ToolDefinition::Custom { .. } => match input.as_str() {
-                Some(source) => ToolInput::Freeform(source.into()),
-                None => return Some(ToolOutput::error("custom callback input must be a string")),
+        let freeform = matches!(definition, ToolDefinition::Custom { .. });
+        if freeform && !input.is_string() {
+            return Some(ToolOutput::error("custom callback input must be a string"));
+        }
+        let context = RemoteContext::from_context(context);
+        Some(
+            match execute_callback(
+                &self.catalog.bus,
+                definition.name().into(),
+                input,
+                freeform,
+                context,
+            )
+            .await
+            {
+                Ok(output) => output,
+                Err(error) => ToolOutput::error(error.to_string()),
             },
-            _ => match serde_json::value::to_raw_value(&input) {
-                Ok(raw) => ToolInput::Function(raw),
-                Err(error) => return Some(ToolOutput::error(error.to_string())),
-            },
-        };
-        let proxy = CallbackTool {
-            definition,
-            bus: Arc::clone(&self.catalog.bus),
-        };
-        Some(match proxy.execute(input, context).await {
-            Ok(output) => output,
-            Err(error) => ToolOutput::error(error.to_string()),
-        })
+        )
     }
 
     #[must_use]
@@ -1465,18 +1515,18 @@ impl FullReply {
 }
 
 enum RetainedText {
-    Ready(String),
+    Ready(Arc<String>),
     Lazy(Option<FullReply>),
 }
 
 impl RetainedText {
-    fn text(&mut self, outgoing: &Outgoing, id: u64) -> Result<String, CodeModeHostError> {
+    fn text(&mut self, outgoing: &Outgoing, id: u64) -> Result<Arc<String>, CodeModeHostError> {
         match self {
-            Self::Ready(text) => Ok(text.clone()),
+            Self::Ready(text) => Ok(Arc::clone(text)),
             Self::Lazy(slot) => {
                 let full = slot.take().expect("lazy retained reply is populated");
-                let text = full.encode(outgoing, id)?;
-                *self = Self::Ready(text.clone());
+                let text = Arc::new(full.encode(outgoing, id)?);
+                *self = Self::Ready(Arc::clone(&text));
                 Ok(text)
             }
         }
@@ -1674,7 +1724,7 @@ enum Event {
 
 struct Link {
     connection: u64,
-    wire: mpsc::UnboundedSender<String>,
+    wire: OutboundWire,
     max_frame_bytes: usize,
     ended: oneshot::Sender<CodeModeHostError>,
     moved: oneshot::Sender<()>,
@@ -1743,7 +1793,16 @@ impl HandCore {
         wire: mpsc::UnboundedSender<String>,
         max_frame_bytes: usize,
     ) -> HandConnection {
-        self.link(wire, max_frame_bytes, false)
+        self.link(OutboundWire::Owned(wire), max_frame_bytes, false)
+    }
+
+    #[must_use]
+    pub fn connect_shared(
+        &self,
+        wire: mpsc::UnboundedSender<Arc<String>>,
+        max_frame_bytes: usize,
+    ) -> HandConnection {
+        self.link(OutboundWire::Shared(wire), max_frame_bytes, false)
     }
 
     #[must_use]
@@ -1752,15 +1811,19 @@ impl HandCore {
         wire: mpsc::UnboundedSender<String>,
         max_frame_bytes: usize,
     ) -> HandConnection {
-        self.link(wire, max_frame_bytes, true)
+        self.link(OutboundWire::Owned(wire), max_frame_bytes, true)
     }
 
-    fn link(
+    #[must_use]
+    pub fn standby_shared(
         &self,
-        wire: mpsc::UnboundedSender<String>,
+        wire: mpsc::UnboundedSender<Arc<String>>,
         max_frame_bytes: usize,
-        standby: bool,
     ) -> HandConnection {
+        self.link(OutboundWire::Shared(wire), max_frame_bytes, true)
+    }
+
+    fn link(&self, wire: OutboundWire, max_frame_bytes: usize, standby: bool) -> HandConnection {
         let connection = self.connections.fetch_add(1, Ordering::Relaxed) + 1;
         let (ended, failed) = oneshot::channel();
         let (moved, moving) = oneshot::channel();
@@ -2216,20 +2279,20 @@ impl State {
             LiveReply::Encoded(text) => Ok(text),
             LiveReply::Result(result) => reply_text(outgoing, id, result, status),
         };
-        let text = match running {
+        match running {
             Some(running) if running.resumable && !refused => {
-                let (retained, text) = match full {
+                let (retained, shared) = match full {
                     Some(full) if !reconnected => {
                         let text = encode_live(&self.outgoing, live)?;
-                        (RetainedText::Lazy(Some(full)), text)
+                        (RetainedText::Lazy(Some(full)), Arc::new(text))
                     }
                     Some(full) => {
-                        let text = full.encode(&self.outgoing, id)?;
-                        (RetainedText::Ready(text.clone()), text)
+                        let shared = Arc::new(full.encode(&self.outgoing, id)?);
+                        (RetainedText::Ready(Arc::clone(&shared)), shared)
                     }
                     None => {
-                        let text = encode_live(&self.outgoing, live)?;
-                        (RetainedText::Ready(text.clone()), text)
+                        let shared = Arc::new(encode_live(&self.outgoing, live)?);
+                        (RetainedText::Ready(Arc::clone(&shared)), shared)
                     }
                 };
                 let work = Arc::new(Pending {
@@ -2247,15 +2310,18 @@ impl State {
                         ended,
                     },
                 );
-                text
+                let _ = self.outgoing.push_shared(shared);
             }
             Some(running) => {
                 self.unlist(&running.ended);
-                encode_live(&self.outgoing, live)?
+                let text = encode_live(&self.outgoing, live)?;
+                let _ = self.outgoing.push(text);
             }
-            None => encode_live(&self.outgoing, live)?,
-        };
-        let _ = self.outgoing.push(text);
+            None => {
+                let text = encode_live(&self.outgoing, live)?;
+                let _ = self.outgoing.push(text);
+            }
+        }
         Ok(())
     }
 
@@ -2282,7 +2348,7 @@ impl State {
         for id in pending {
             if let Some(retained) = self.retained.get_mut(id) {
                 let text = retained.text.text(&self.outgoing, *id)?;
-                self.outgoing.push(text)?;
+                self.outgoing.push_shared(text)?;
             } else if !self.running.contains_key(id) {
                 self.outgoing.send(&Frame::Reply {
                     id: *id,
@@ -2448,7 +2514,7 @@ impl State {
                 })?;
             } else if let Some(retained) = self.retained.get_mut(&id) {
                 let text = retained.text.text(&outgoing, id)?;
-                outgoing.push(text)?;
+                outgoing.push_shared(text)?;
             }
             return Ok(());
         }

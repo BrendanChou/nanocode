@@ -23,6 +23,40 @@ pub fn negotiate_wire(header: Option<&str>) -> Option<&'static str> {
         .then_some(WIRE_ZSTD_STREAM)
 }
 
+pub trait WireText {
+    fn as_wire_str(&self) -> &str;
+}
+
+impl WireText for str {
+    fn as_wire_str(&self) -> &str {
+        self
+    }
+}
+
+impl WireText for &str {
+    fn as_wire_str(&self) -> &str {
+        self
+    }
+}
+
+impl WireText for String {
+    fn as_wire_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl WireText for std::sync::Arc<String> {
+    fn as_wire_str(&self) -> &str {
+        self.as_str()
+    }
+}
+
+impl WireText for std::sync::Arc<str> {
+    fn as_wire_str(&self) -> &str {
+        self
+    }
+}
+
 pub struct WireEncoder {
     encoder: FlushingEncoder,
 }
@@ -53,13 +87,14 @@ impl WireEncoder {
     }
 
     #[must_use]
-    pub fn encode_batch(&mut self, frames: &[String]) -> Vec<u8> {
+    pub fn encode_batch<S: WireText>(&mut self, frames: &[S]) -> Vec<u8> {
         let mut total = 0_usize;
         for frame in frames {
-            let len = u32::try_from(frame.len()).expect("frame length fits in u32");
+            let bytes = frame.as_wire_str().as_bytes();
+            let len = u32::try_from(bytes.len()).expect("frame length fits in u32");
             self.encoder.write(&len.to_le_bytes());
-            self.encoder.write(frame.as_bytes());
-            total = total.saturating_add(LENGTH_PREFIX_BYTES + frame.len());
+            self.encoder.write(bytes);
+            total = total.saturating_add(LENGTH_PREFIX_BYTES + bytes.len());
         }
         let mut out = Vec::with_capacity(total.min(65_536) + 32);
         self.encoder.flush(&mut out);
@@ -72,6 +107,32 @@ pub struct WireDecoder {
     pending: Vec<u8>,
     pos: usize,
     max_frame_bytes: usize,
+}
+
+fn parse_frames(
+    buf: &[u8],
+    start_pos: usize,
+    max_frame_bytes: usize,
+    frames: &mut Vec<String>,
+) -> Result<usize, CodeModeHostError> {
+    let mut pos = start_pos;
+    while buf.len() - pos >= LENGTH_PREFIX_BYTES {
+        let len = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+        if len > max_frame_bytes {
+            return Err(oversized(len, max_frame_bytes));
+        }
+        let start = pos + LENGTH_PREFIX_BYTES;
+        let end = start.saturating_add(len);
+        if end > buf.len() {
+            break;
+        }
+        let text = std::str::from_utf8(&buf[start..end])
+            .map_err(|err| CodeModeHostError::new(format!("wire frame is not UTF-8: {err}")))?
+            .to_owned();
+        frames.push(text);
+        pos = end;
+    }
+    Ok(pos)
 }
 
 impl WireDecoder {
@@ -98,29 +159,19 @@ impl WireDecoder {
         self.decoder
             .push_bounded(bytes, max_pending)
             .map_err(|err| CodeModeHostError::new(format!("wire decode failed: {err}")))?;
-        self.decoder.drain_output(&mut self.pending);
         let mut frames = Vec::new();
-        while self.pending.len() - self.pos >= LENGTH_PREFIX_BYTES {
-            let len = u32::from_le_bytes([
-                self.pending[self.pos],
-                self.pending[self.pos + 1],
-                self.pending[self.pos + 2],
-                self.pending[self.pos + 3],
-            ]) as usize;
-            if len > self.max_frame_bytes {
-                return Err(oversized(len, self.max_frame_bytes));
+        if self.pending.is_empty() {
+            let view = self.decoder.pending_output();
+            let consumed = parse_frames(view, 0, self.max_frame_bytes, &mut frames)?;
+            if consumed < view.len() {
+                self.pending.extend_from_slice(&view[consumed..]);
             }
-            let start = self.pos + LENGTH_PREFIX_BYTES;
-            let end = start.saturating_add(len);
-            if end > self.pending.len() {
-                break;
-            }
-            let text = std::str::from_utf8(&self.pending[start..end])
-                .map_err(|err| CodeModeHostError::new(format!("wire frame is not UTF-8: {err}")))?
-                .to_owned();
-            frames.push(text);
-            self.pos = end;
+            let total = view.len();
+            self.decoder.consume_output(total);
+            return Ok(frames);
         }
+        self.decoder.drain_output(&mut self.pending);
+        self.pos = parse_frames(&self.pending, self.pos, self.max_frame_bytes, &mut frames)?;
         if self.pos == self.pending.len() {
             self.pending.clear();
             self.pos = 0;
