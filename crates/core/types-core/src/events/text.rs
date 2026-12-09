@@ -1,4 +1,4 @@
-use super::{AgentEventData, AgentEventKind, AssistantEvent, ModelEvent, TransportEvent};
+use super::{AgentEventData, AgentEventKind, AssistantEvent, ModelEvent, RunEvent, TransportEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
@@ -133,6 +133,13 @@ impl AssistantText {
                     self.calls.remove(&call.call_index);
                 } else {
                     self.clear_call(call.call_index);
+                }
+                None
+            }
+            AgentEventData::Run(RunEvent::Started(_)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::AssistantTextIgnoresRunStart) {
+                    self.calls.clear();
+                    self.streaming.clear();
                 }
                 None
             }

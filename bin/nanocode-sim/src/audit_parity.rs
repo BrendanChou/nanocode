@@ -16,7 +16,7 @@ use nanocode_agent_core::{
     events::{
         AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantMessage,
         AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed, ModelCallStarted,
-        ModelEvent, TransportEvent,
+        ModelEvent, RunEvent, RunStarted, TransportEvent,
     },
 };
 use nanocode_backend_claude_client::{
@@ -69,6 +69,7 @@ pub enum AuditParityMutation {
     ClaudeNonObjectToolJsonAndCtxTrunc,
     ClaudeFable55AndWebTrunc,
     AssistantTextKeepsStale,
+    AssistantTextIgnoresRunStart,
 }
 
 impl AuditParityMutation {
@@ -90,6 +91,7 @@ impl AuditParityMutation {
         Self::ClaudeNonObjectToolJsonAndCtxTrunc,
         Self::ClaudeFable55AndWebTrunc,
         Self::AssistantTextKeepsStale,
+        Self::AssistantTextIgnoresRunStart,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -114,6 +116,7 @@ impl AuditParityMutation {
             }
             "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
             "assistant_text_keeps_stale" => Some(Self::AssistantTextKeepsStale),
+            "assistant_text_ignores_run_start" => Some(Self::AssistantTextIgnoresRunStart),
             _ => None,
         }
     }
@@ -138,6 +141,7 @@ impl AuditParityMutation {
             Self::ClaudeNonObjectToolJsonAndCtxTrunc => "claude_non_object_tool_json_and_ctx_trunc",
             Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
             Self::AssistantTextKeepsStale => "assistant_text_keeps_stale",
+            Self::AssistantTextIgnoresRunStart => "assistant_text_ignores_run_start",
         }
     }
 
@@ -399,6 +403,20 @@ fn message_event(call_index: u32, item_id: &str, text: &str) -> AgentEventData {
     }))
 }
 
+fn run_started_event() -> AgentEventData {
+    AgentEventData::Run(RunEvent::Started(RunStarted {
+        mode: "turn".to_owned(),
+        model: "gemini-4-neon".to_owned(),
+        reasoning_mode: "standard".to_owned(),
+        effort: "low".to_owned(),
+        transport: "gemini_sse".to_owned(),
+        orchestration: "antigravity".to_owned(),
+        websocket_url: String::new(),
+        workspace: None,
+        instruction_bytes: 0,
+    }))
+}
+
 fn check_assistant_text_reset(
     stats: &mut AuditParityStats,
     digest: &mut u64,
@@ -453,8 +471,8 @@ fn check_assistant_text_reset(
         return Err(format!("sibling call 2 corrupted: {sibling:?}"));
     }
     check_assistant_text_completion_paths(&mut text)?;
-    stats.runtime_checks += 6;
-    *digest = fnv(*digest, b"assistant_text_reset_v2");
+    stats.runtime_checks += 7;
+    *digest = fnv(*digest, b"assistant_text_reset");
     Ok(())
 }
 
@@ -493,6 +511,19 @@ fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(),
             "completed-without-message buffer leaked on reuse: {update:?}"
         ));
     }
+    let cut_turn = delta_event(1, "call-1", "cut-turn-1");
+    let _ = text.observe(&cut_turn);
+    let _ = text.observe(&run_started_event());
+    if text.text("call-1").is_some() {
+        return Err("RunStarted left buffered text from previous turn".to_owned());
+    }
+    let turn_two = delta_event(1, "call-1", "turn-2");
+    let update = text
+        .observe(&turn_two)
+        .ok_or("missing update after RunStarted")?;
+    if update.text != "turn-2" || update.delta != Some("turn-2") {
+        return Err(format!("stored-log turn replay leaked text: {update:?}"));
+    }
     Ok(())
 }
 
@@ -501,6 +532,9 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
     let types_mutation = match mutation {
         AuditParityMutation::AssistantTextKeepsStale => {
             nanocode_types_core::sim::Mutation::AssistantTextKeepsStale
+        }
+        AuditParityMutation::AssistantTextIgnoresRunStart => {
+            nanocode_types_core::sim::Mutation::AssistantTextIgnoresRunStart
         }
         _ => nanocode_types_core::sim::Mutation::None,
     };
