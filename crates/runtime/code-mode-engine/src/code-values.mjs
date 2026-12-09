@@ -4,12 +4,60 @@
 
 
 function createValueHelpers() {
+  const processResultKeys = new Set([
+    "output",
+    "exit_code",
+    "session_id",
+    "chunk_id",
+    "wall_time_seconds",
+    "original_token_count",
+    "time_left_seconds",
+  ]);
+  const processMetaKeys = new Set([
+    "exit_code",
+    "session_id",
+    "chunk_id",
+    "wall_time_seconds",
+    "original_token_count",
+  ]);
+
+  function formatProcessResult(value) {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return null;
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) return null;
+    if (typeof value.output !== "string") return null;
+    let hasMeta = false;
+    for (const key of Object.keys(value)) {
+      if (!processResultKeys.has(key)) return null;
+      if (processMetaKeys.has(key)) hasMeta = true;
+      const field = value[key];
+      if (field === undefined || field === null || key === "output") continue;
+      if (key === "chunk_id") {
+        if (typeof field !== "string") return null;
+      } else if (typeof field !== "number") {
+        return null;
+      }
+    }
+    if (!hasMeta) return null;
+    const header = [];
+    if (typeof value.exit_code === "number") header.push(`exit_code: ${value.exit_code}`);
+    if (typeof value.session_id === "number") header.push(`session_id: ${value.session_id}`);
+    if (typeof value.time_left_seconds === "number") {
+      header.push(`time_left_seconds: ${value.time_left_seconds}`);
+    }
+    if (header.length === 0) return value.output;
+    if (value.output.length === 0) return header.join(" ");
+    return `${header.join(" ")}\n${value.output}`;
+  }
+
   const helpers = {
     stringify(value) {
       if (typeof value === "string") return value;
       if (value === null || ["undefined", "boolean", "number", "bigint", "string"].includes(typeof value)) return String(value);
 
       if (Object.prototype.toString.call(value) === "[object Error]") return String(value);
+      const formatted = formatProcessResult(value);
+      if (formatted !== null) return formatted;
       return JSON.stringify(value) ?? String(value);
     },
 

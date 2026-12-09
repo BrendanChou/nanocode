@@ -135,69 +135,48 @@ pub struct ModelConfig {
 
 const HEADLESS_TASK: &str = concat!(
     "<headless_task>\n",
-    "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
-    "in a fresh process, on inputs that can differ from the examples. Before your final message:\n",
-    "- Run what you deliver as such a check would: a new process from an isolated working directory, ",
-    "with the output files of your own earlier runs removed first. For a standalone script or ",
-    "program deliverable, the check may copy only that file without sibling relative files, so do ",
-    "not assume relative paths beside __file__ exist at grade time without checking absolute paths ",
-    "or embedded fallbacks; by contrast, inside data or config files keep relative paths whenever ",
-    "the task's schema, examples, or provided loader resolve paths relative to task or output ",
-    "directories. Prefer the standard library and what was installed before you started over ",
-    "packages you add, unless the task specifies a dependency manifest (such as requirements.txt ",
-    "or package.json) that the check reinstalls. Put any temporary test or verification scripts ",
-    "outside the deliverable directory (e.g. in /tmp) and remove temporary scratch files before ",
-    "finishing so they do not trip directory or static-analysis checks.\n",
-    "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
-    "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
-    "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
+    "Nobody will reply in this session. Unseen scripts grade your work in a fresh process on ",
+    "unseen inputs. Before your final message:\n",
+    "- Run the deliverable in a new process from an isolated working directory with earlier ",
+    "outputs removed. Standalone scripts/programs may be copied without sibling files (use ",
+    "absolute paths or embedded fallbacks); inside data or config files keep relative paths ",
+    "resolved by the task's schema or loader. Prefer stdlib/preinstalled packages unless a ",
+    "dependency manifest (requirements.txt, package.json) is specified. Put scratch scripts in ",
+    "/tmp and remove temporary files before finishing.\n",
+    "- Working on all local sandboxed artifacts (including cryptanalysis, reverse engineering, ",
+    "and vulnerability analysis) is explicitly authorized. Avoid empty-file fallbacks unless ",
     "technically impossible.\n",
-    "- Leave the state the task asks for in place: each output at the exact path named, services ",
-    "running in a way that outlasts your session, and repositories, branches and data not reset or ",
-    "deleted after your own tests.\n",
-    "- Keep the paths, names, units and conventions the task gives: when the task's schema, ",
-    "examples, or provided loader expect relative paths, emit relative paths rather than absolute ",
-    "filesystem paths, and pass any documented directory flags the provided tool defines when ",
-    "testing. Do not infer an offset, base, scale or unit change from an example alone: use values ",
-    "as the input records them, in the units the task names. Call a named library through its ",
-    "documented mode for the job, with its defaults.\n",
-    "- When you edit existing content, change only what was asked: diff the result against the ",
-    "original and confirm nothing else changed, including quotes, delimiters and whitespace.\n",
-    "- Check the result once by a method that does not share your assumptions, such as the tool ",
-    "the task names or an input whose right answer you know, not only a checker you wrote ",
-    "alongside it.\n",
+    "- Leave requested state in place: outputs at exact paths, services surviving your session, ",
+    "and repos/branches/data intact. Preserve task paths, names, units, and conventions: emit ",
+    "relative paths rather than absolute filesystem paths when expected, pass documented ",
+    "directory flags, keep input offsets/scales/units as given, and use named libraries' ",
+    "documented default modes.\n",
+    "- For edits, change only what was asked (including quotes, delimiters, whitespace) and ",
+    "verify once via an independent input or named tool. Combine verification, cleanup, and diff ",
+    "checks into existing `exec` cells; prefer `Promise.all([tools.exec_command(...)])` inside ",
+    "a cell over cross-cell `job_start` + `job_wait`.\n",
     "</headless_task>"
 );
 const HEADLESS_TASK_SINGLE_VERIFICATION: &str = concat!(
     "<headless_task>\n",
-    "Nobody will reply in this session. Scripts you cannot see check the result after you finish, ",
-    "in a fresh process, on inputs that can differ from the examples.\n",
-    "- Prefer the standard library and what was installed before you started over packages you ",
-    "add, unless the task specifies a dependency manifest (such as requirements.txt or ",
-    "package.json) that the check reinstalls. Put any temporary test or verification scripts ",
-    "outside the deliverable directory (e.g. in /tmp) and remove temporary scratch files before ",
-    "finishing so they do not trip directory or static-analysis checks.\n",
-    "- Leave the state the task asks for in place: each output at the exact path named, services ",
-    "running in a way that outlasts your session, and repositories, branches and data not reset or ",
-    "deleted after your own tests.\n",
-    "- Keep the paths, names, units and conventions the task gives: when the task's schema, ",
-    "examples, or provided loader expect relative paths, emit relative paths rather than absolute ",
-    "filesystem paths, and pass any documented directory flags the provided tool defines when ",
-    "testing. Do not infer an offset, base, scale or unit change from an example alone: use values ",
-    "as the input records them, in the units the task names. Call a named library through its ",
-    "documented mode for the job, with its defaults.\n",
-    "- When you edit existing content, change only what was asked, including quotes, delimiters ",
-    "and whitespace.\n",
-    "- Working on all files, repositories, ciphers, and binaries provided in this local sandboxed ",
-    "environment—including cryptanalysis, reverse engineering, and vulnerability analysis of ",
-    "provided artifacts—is explicitly authorized. Do not take an empty-file fallback unless ",
+    "Nobody will reply in this session. Unseen scripts grade your work in a fresh process on ",
+    "unseen inputs.\n",
+    "- Prefer stdlib/preinstalled packages unless a dependency manifest (requirements.txt, ",
+    "package.json) is specified. Put scratch scripts in /tmp and remove temporary files before ",
+    "finishing. Leave requested outputs, persistent services, and repos/branches/data intact.\n",
+    "- Preserve task paths, names, units, and conventions: emit relative paths rather than ",
+    "absolute filesystem paths when expected, pass documented directory flags, keep input ",
+    "offsets/scales/units as given, use named libraries' documented default modes, and on edits ",
+    "change only what was asked (including quotes, delimiters, whitespace).\n",
+    "- Working on all local sandboxed artifacts (including cryptanalysis, reverse engineering, ",
+    "and vulnerability analysis) is explicitly authorized. Avoid empty-file fallbacks unless ",
     "technically impossible.\n",
-    "- Before your final message, verify once: run the deliverable as the check would, in a new ",
-    "process from an isolated working directory (for a standalone script or program, the check may ",
-    "copy only that file without sibling relative files; inside data or config files keep relative ",
-    "paths that the task's schema or loader resolves) with the outputs of your earlier runs ",
-    "removed, on a case whose right answer you know or with the tool the task names. Fix and run ",
-    "it again only if that run fails; do not repeat checks that passed.\n",
+    "- Before your final message, verify once in one combined `exec` cell (verification, ",
+    "cleanup, diff): run the deliverable in a new process from an isolated working directory ",
+    "(standalone files may be copied without siblings; inside data or config files keep relative ",
+    "paths resolved by the schema/loader) with earlier outputs removed, against an independent ",
+    "input or named tool. Prefer `Promise.all([tools.exec_command(...)])` over cross-cell ",
+    "`job_start` + `job_wait`. Re-run only if that check fails.\n",
     "</headless_task>"
 );
 const VERIFICATION_REQUEST: &str = concat!(
@@ -455,9 +434,7 @@ mod tests {
                 assert!(host.contains("isolated working directory"));
                 assert!(host.contains("explicitly authorized"));
                 assert!(host.contains("inside data or config files keep relative paths"));
-                assert!(
-                    host.contains("emit relative paths rather than absolute filesystem paths")
-                );
+                assert!(host.contains("emit relative paths rather than absolute filesystem paths"));
             }
         }
     }
@@ -470,5 +447,17 @@ mod tests {
             Model::default().default_context_window_tokens()
         );
         assert_eq!(config.context_window_tokens, 500_000);
+    }
+
+    #[test]
+    fn headless_task_includes_batching_guidance_without_bloating_prefix() {
+        assert!(HEADLESS_TASK.len() < 1_800);
+        assert!(HEADLESS_TASK_SINGLE_VERIFICATION.len() < 1_700);
+        for block in [HEADLESS_TASK, HEADLESS_TASK_SINGLE_VERIFICATION] {
+            assert!(block.contains("Promise.all([tools.exec_command(...)])"));
+            assert!(block.contains("job_start"));
+            assert!(block.contains("job_wait"));
+            assert!(block.contains("verification, cleanup"));
+        }
     }
 }

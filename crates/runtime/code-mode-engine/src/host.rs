@@ -261,7 +261,8 @@ impl Machine {
                             result
                                 .as_str()
                                 .ok_or_else(|| {
-                                    "embedded Code Mode returned a result that is not text".to_owned()
+                                    "embedded Code Mode returned a result that is not text"
+                                        .to_owned()
                                 })?
                                 .into_owned(),
                         )
@@ -1142,5 +1143,68 @@ mod tests {
         assert_eq!(error, None);
         assert_eq!(texts, vec!["9"]);
     }
-}
 
+    #[test]
+    fn stringify_formats_process_results_unescaped_and_keeps_arbitrary_json() {
+        let (_, formatted, error) = run_cell(
+            r#"
+const proc = {
+  chunk_id: "abc123",
+  wall_time_seconds: 0.412,
+  exit_code: 0,
+  original_token_count: 42,
+  output: "line1\n\"quoted\"\tcol\nline2",
+};
+text(proc);
+"#,
+            None,
+        );
+        assert_eq!(error, None);
+        assert_eq!(
+            formatted,
+            vec!["exit_code: 0\nline1\n\"quoted\"\tcol\nline2"]
+        );
+
+        let (_, json_raw, error) = run_cell(
+            r#"
+const proc = {
+  chunk_id: "abc123",
+  wall_time_seconds: 0.412,
+  exit_code: 0,
+  original_token_count: 42,
+  output: "line1\n\"quoted\"\tcol\nline2",
+};
+text(JSON.stringify(proc));
+"#,
+            None,
+        );
+        assert_eq!(error, None);
+        assert!(formatted[0].len() < json_raw[0].len());
+
+        let cases = [
+            (
+                r#"text({ session_id: 7, wall_time_seconds: 5.0, output: "still running\n" });"#,
+                "session_id: 7\nstill running\n",
+            ),
+            (r#"text({ exit_code: 1, output: "" });"#, "exit_code: 1"),
+            (
+                r#"text({ wall_time_seconds: 0.2, output: "plain output" });"#,
+                "plain output",
+            ),
+            (
+                r#"text({ output: "plain only" });"#,
+                r#"{"output":"plain only"}"#,
+            ),
+            (
+                r#"text({ output: "extra key", exit_code: 0, extra: true });"#,
+                r#"{"output":"extra key","exit_code":0,"extra":true}"#,
+            ),
+            (r#"text({ a: 1, b: "x\ny" });"#, r#"{"a":1,"b":"x\ny"}"#),
+        ];
+        for (source, expected) in cases {
+            let (_, texts, error) = run_cell(source, None);
+            assert_eq!(error, None, "source={source}");
+            assert_eq!(texts, vec![expected], "source={source}");
+        }
+    }
+}
