@@ -1,6 +1,6 @@
 use crate::ToolOutputContent;
 
-const APPROX_BYTES_PER_TOKEN: usize = 4;
+const APPROX_BYTES_PER_TOKEN: usize = 3;
 
 pub(super) fn truncate_content(
     content: Vec<ToolOutputContent>,
@@ -161,4 +161,43 @@ fn truncation_marker(removed_bytes: usize) -> String {
 
 const fn approx_tokens(bytes: usize) -> usize {
     bytes.saturating_add(APPROX_BYTES_PER_TOKEN - 1) / APPROX_BYTES_PER_TOKEN
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_content_enforces_three_bytes_per_token_budget() {
+        let within = "a".repeat(30);
+        let (items, truncated) = truncate_content(
+            vec![ToolOutputContent::InputText {
+                text: within.clone(),
+            }],
+            Some(10),
+        );
+        assert!(!truncated);
+        assert_eq!(items.len(), 1);
+        assert!(matches!(&items[0], ToolOutputContent::InputText { text } if text == &within));
+
+        let over = "a".repeat(36);
+        let (items, truncated) =
+            truncate_content(vec![ToolOutputContent::InputText { text: over }], Some(10));
+        assert!(truncated);
+        assert!(matches!(
+            &items[0],
+            ToolOutputContent::InputText { text }
+                if text.contains("original token count: 12")
+                    && text.contains("…2 tokens truncated…")
+        ));
+    }
+
+    #[test]
+    fn truncate_middle_respects_utf8_boundaries() {
+        let sample = "🦀🦀🦀🦀🦀";
+        let cut = truncate_middle_tokens(sample, 3);
+        assert!(cut.contains("tokens truncated"));
+        assert!(cut.starts_with('🦀'));
+        assert!(cut.ends_with('🦀'));
+    }
 }
