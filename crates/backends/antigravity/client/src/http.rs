@@ -359,14 +359,6 @@ impl ClientError {
             | Self::PlanAuth(_) => Failure::Other,
         }
     }
-
-    fn clear_hint(&mut self) {
-        if let Self::Status { hint, .. } = self
-            && !crate::sim::mutated(crate::sim::Mutation::RetryHintKept)
-        {
-            *hint = None;
-        }
-    }
 }
 
 impl std::fmt::Display for ClientError {
@@ -945,12 +937,32 @@ impl Client {
         format!("{}{path}", self.endpoint.base_url)
     }
 
+    fn with_hint(&self, mut error: ClientError, path: &str, hint: Hint<'_>) -> ClientError {
+        if let ClientError::Status {
+            status,
+            body,
+            hint: slot,
+        } = &mut error
+            && slot.is_none()
+        {
+            *slot = self.endpoint.request_hint(*status, body, path, hint);
+        }
+        error
+    }
+
+    fn retrying_error(&self, error: ClientError, path: &str, model: &str) -> ClientError {
+        if crate::sim::mutated(crate::sim::Mutation::RetryHintKept) {
+            self.with_hint(error, path, Hint::Model(model))
+        } else {
+            error
+        }
+    }
+
     async fn send_once(
         &self,
         method: Method,
         path: &str,
         body: &RequestBody,
-        hint: Hint<'_>,
     ) -> Result<nanocode_http::layer::Response, Attempt> {
         let (headers, token) = self
             .endpoint
@@ -1003,17 +1015,15 @@ impl Client {
             || (failure != Failure::FreeTier
                 && !final_limit
                 && matches!(status.as_u16(), 408 | 429 | 500 | 502 | 503 | 504));
-        let hint = self
-            .endpoint
-            .request_hint(status.as_u16(), &body, path, hint);
         let error = ClientError::Status {
             status: status.as_u16(),
             body,
-            hint,
+            hint: None,
         };
-        Err(match retry {
-            true => Attempt::Retry(error, status_class(status.as_u16())),
-            false => Attempt::Fatal(error),
+        Err(match (retry, failure) {
+            (true, _) => Attempt::Retry(error, status_class(status.as_u16())),
+            (false, Failure::ServiceDisabled) => Attempt::ServiceDisabled(error),
+            (false, _) => Attempt::Fatal(error),
         })
     }
 
@@ -1034,17 +1044,16 @@ impl Client {
         let mut delay = self.retry.initial;
         let mut attempt = 0;
         let mut disabled = self.service_disabled_backoff().iter();
-        loop {
-            match self.send_once(method.clone(), path, body, hint).await {
-                Ok(response) => return Ok(response),
-                Err(Attempt::Fatal(error)) => match disabled.next() {
-                    Some(wait) if error.failure() == Failure::ServiceDisabled => {
-                        nanocode_platform::sleep(*wait).await;
-                    }
-                    _ => return Err(error),
+        let result = loop {
+            match self.send_once(method.clone(), path, body).await {
+                Ok(response) => break Ok(response),
+                Err(Attempt::ServiceDisabled(error)) => match disabled.next() {
+                    Some(wait) => nanocode_platform::sleep(*wait).await,
+                    None => break Err(error),
                 },
+                Err(Attempt::Fatal(error)) => break Err(error),
                 Err(Attempt::Retry(error, _)) if attempt >= self.retry.max_retries => {
-                    return Err(error);
+                    break Err(error);
                 }
                 Err(Attempt::Retry(..)) => {
                     nanocode_platform::sleep(delay).await;
@@ -1052,7 +1061,8 @@ impl Client {
                     attempt += 1;
                 }
             }
-        }
+        };
+        result.map_err(|error| self.with_hint(error, path, hint))
     }
 
     pub async fn json(
@@ -1304,18 +1314,15 @@ impl Client {
         let mut attempt = 1u32;
         let mut stalled = false;
         let mut disabled = self.service_disabled_backoff().iter();
-        loop {
+        let result = loop {
             on_event(StreamEvent::AttemptStarted { attempt });
-            match self
-                .stream_once(&path, body, model, attempt, on_event)
-                .await
-            {
-                Ok(reply) => return Ok((reply, attempt)),
-                Err(Attempt::Fatal(mut error)) if error.failure() == Failure::ServiceDisabled => {
+            match self.stream_once(&path, body, attempt, on_event).await {
+                Ok(reply) => break Ok((reply, attempt)),
+                Err(Attempt::ServiceDisabled(error)) => {
                     let Some(wait) = disabled.next() else {
-                        return Err(error);
+                        break Err(error);
                     };
-                    error.clear_hint();
+                    let error = self.retrying_error(error, &path, model);
                     let remaining = u64::try_from(disabled.len()).unwrap_or(0);
                     let next_attempt = attempt.saturating_add(1);
                     on_event(StreamEvent::Retrying {
@@ -1331,13 +1338,13 @@ impl Client {
                     nanocode_platform::sleep(*wait).await;
                     attempt = next_attempt;
                 }
-                Err(Attempt::Fatal(error)) => return Err(error),
-                Err(Attempt::Retry(error, "stream_timeout")) if stalled => return Err(error),
-                Err(Attempt::Retry(mut error, error_class)) => {
+                Err(Attempt::Fatal(error)) => break Err(error),
+                Err(Attempt::Retry(error, "stream_timeout")) if stalled => break Err(error),
+                Err(Attempt::Retry(error, error_class)) => {
                     if retries >= self.retry.max_retries {
-                        return Err(error);
+                        break Err(error);
                     }
-                    error.clear_hint();
+                    let error = self.retrying_error(error, &path, model);
                     stalled |= error_class == "stream_timeout";
                     let remaining = u64::from(self.retry.max_retries - retries);
                     let next_attempt = attempt.saturating_add(1);
@@ -1355,21 +1362,19 @@ impl Client {
                     attempt = next_attempt;
                 }
             }
-        }
+        };
+        result.map_err(|error| self.with_hint(error, &path, Hint::Model(model)))
     }
 
     async fn stream_once(
         &self,
         path: &str,
         body: &RequestBody,
-        model: &str,
         attempt: u32,
         on_event: &mut (dyn FnMut(StreamEvent<'_>) + Send),
     ) -> Result<Reply, Attempt> {
         let started = nanocode_platform::now();
-        let response = self
-            .send_once(Method::POST, path, body, Hint::Model(model))
-            .await?;
+        let response = self.send_once(Method::POST, path, body).await?;
         let send_ns =
             u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
         on_event(StreamEvent::ResponseHeaders { attempt, send_ns });
@@ -1495,6 +1500,7 @@ struct SubscriptionResponse {
 
 enum Attempt {
     Retry(ClientError, &'static str),
+    ServiceDisabled(ClientError),
     Fatal(ClientError),
 }
 

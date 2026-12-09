@@ -1,11 +1,12 @@
 use super::*;
 use nanocode_agent_core::events::{
-    AgentEventData, AgentEventKind, EventPayload, ModelCallFailed, ModelCallStarted,
+    AgentEvent, AgentEventData, AgentEventKind, EventPayload, ModelCallFailed, ModelCallStarted,
     ModelCallTiming, ModelEvent, ModelRetries, Retry, TransportEvent,
 };
 use nanocode_backend_antigravity_client::{
     BodyFacts, Client, ClientError, ContentsBody, Endpoint, RetryPolicy, StreamEvent,
 };
+use nanocode_http::Method;
 use nanocode_http::layer::{self, Response};
 use nanocode_http::types::{HeaderMap, StatusCode};
 use nanocode_sync::future::{Either, select};
@@ -42,6 +43,11 @@ const SERVICE_DISABLED: Fault = Fault {
     body: r#"{"error":{"message":"service disabled","details":[{"reason":"SERVICE_DISABLED"}]}}"#,
     error: "Gemini API returned 403: service disabled",
 };
+const RATE_LIMIT_SERVICE_DISABLED: Fault = Fault {
+    status: StatusCode::TOO_MANY_REQUESTS,
+    body: SERVICE_DISABLED.body,
+    error: "Gemini API returned 429: service disabled",
+};
 const RATE_LIMIT_HINT: &str = "after nanocode's retries";
 const SERVICE_DISABLED_HINT: &str = "generativelanguage.googleapis.com";
 const RETRY_DELAYS_NS: [u64; 2] = [1_000_000_000, 2_000_000_000];
@@ -59,6 +65,12 @@ const RECOVER_EXPECT: [RetryExpect; 2] = [
         delay_ns: RETRY_DELAYS_NS[1],
     },
 ];
+const RECOVER_SETTLED: Retry<'static> = Retry::Settled {
+    model: MODEL,
+    cause: "server",
+    retries: 2,
+    recovered: true,
+};
 
 struct RetrySender {
     faults: Vec<Fault>,
@@ -106,95 +118,26 @@ impl layer::Sender for RetrySender {
     }
 }
 
-struct ObservedRetry {
-    payload: EventPayload,
-    cause: &'static str,
-    observed_ns: u64,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-struct SettledRetry {
-    cause: &'static str,
-    retries: u32,
-    recovered: bool,
-}
-
-#[derive(Default)]
-struct RecoverTrace {
-    retrying: Vec<ObservedRetry>,
-    settled: Vec<SettledRetry>,
-    completed_attempt: Option<u32>,
-    timing: Option<ModelCallTiming>,
-}
-
-impl RecoverTrace {
-    fn record(
-        &mut self,
-        event: nanocode_agent_core::events::AgentEvent,
-        now_ns: u64,
-        retries: &mut ModelRetries,
-    ) -> Result<(), String> {
-        if !matches!(
-            event.kind,
-            AgentEventKind::ModelCallStarted
-                | AgentEventKind::ModelCallCompleted
-                | AgentEventKind::ModelCallFailed
-                | AgentEventKind::ModelAttemptRetrying
-        ) {
-            return Ok(());
-        }
-        let data = event
-            .data()
-            .map_err(|error| format!("decode {:?}: {error}", event.kind))?;
-        if event.kind == AgentEventKind::ModelCallCompleted {
-            self.timing = event
-                .model_call_timing()
-                .map_err(|error| format!("decode timing: {error}"))?;
-        }
-        match retries.observe(&data) {
-            Some(Retry::Attempt { cause }) => self.retrying.push(ObservedRetry {
-                payload: event.payload,
-                cause,
-                observed_ns: now_ns,
-            }),
-            Some(Retry::Settled {
-                cause,
-                retries,
-                recovered,
-                ..
-            }) => self.settled.push(SettledRetry {
-                cause,
-                retries,
-                recovered,
-            }),
-            None => {}
-        }
-        if let AgentEventData::Model(ModelEvent::CallCompleted(call)) = data {
-            self.completed_attempt = Some(call.attempt);
-        }
-        Ok(())
-    }
-}
-
 fn check_retry_event(
     index: usize,
-    observed: &ObservedRetry,
+    observed: &(AgentEvent, u64),
+    cause: &str,
     expect: RetryExpect,
     next_send: u64,
 ) -> Result<(), String> {
-    if observed.cause != expect.cause {
+    let (event, observed_ns) = observed;
+    if cause != expect.cause {
         return Err(format!(
-            "retry {index}: expected cause {}, got {}",
-            expect.cause, observed.cause
+            "retry {index}: expected cause {}, got {cause}",
+            expect.cause
         ));
     }
-    if observed.observed_ns >= next_send {
+    if *observed_ns >= next_send {
         return Err(format!(
-            "retry {index}: arrived at {}ns, not before next send {next_send}ns",
-            observed.observed_ns
+            "retry {index}: arrived at {observed_ns}ns, not before next send {next_send}ns"
         ));
     }
-    let value: Value = serde_json::from_str(observed.payload.get())
+    let value: Value = serde_json::from_str(event.payload.get())
         .map_err(|error| format!("retry {index}: parse payload: {error}"))?;
     if value["error_class"].as_str() != Some(expect.class) {
         return Err(format!("retry {index}: wrong error_class {value}"));
@@ -241,52 +184,71 @@ fn check_recover_timing(
     Ok(())
 }
 
-fn check_recover(
-    sends: &[u64],
-    outcome: nanocode_agent_core::Result<nanocode::TurnResult>,
-    trace: &RecoverTrace,
-    retries: &ModelRetries,
-) -> Result<(), String> {
-    let done = outcome.map_err(|error| format!("result: {error}"))?;
-    if done.final_message != DONE {
-        return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
-    }
-    if trace.retrying.len() != RECOVER_EXPECT.len() {
-        return Err(format!(
-            "antigravity_retry_event_missing: expected {} retry events, got {}",
-            RECOVER_EXPECT.len(),
-            trace.retrying.len()
-        ));
-    }
+fn check_recover(sends: &[u64], events: &[(AgentEvent, u64)]) -> Result<(), String> {
     let [_, next_1, next_2] = sends else {
         return Err(format!("expected 3 recovery sends, got {}", sends.len()));
     };
-    let checks = RECOVER_EXPECT
-        .into_iter()
-        .zip(&trace.retrying)
-        .zip([*next_1, *next_2]);
-    for (index, ((expect, observed), next_send)) in checks.enumerate() {
-        check_retry_event(index, observed, expect, next_send)?;
+    let next_sends = [*next_1, *next_2];
+    let mut retries = ModelRetries::default();
+    let mut retry_count = 0usize;
+    let mut settled = false;
+    let mut completed_attempt = None;
+    let mut timing = None;
+    for observed in events {
+        let data = observed
+            .0
+            .data()
+            .map_err(|error| format!("decode {:?}: {error}", observed.0.kind))?;
+        match retries.observe(&data) {
+            Some(Retry::Attempt { cause }) => {
+                let Some(&expect) = RECOVER_EXPECT.get(retry_count) else {
+                    return Err(format!("unexpected extra retry event {retry_count}"));
+                };
+                check_retry_event(
+                    retry_count,
+                    observed,
+                    cause,
+                    expect,
+                    next_sends[retry_count],
+                )?;
+                retry_count += 1;
+            }
+            Some(actual @ Retry::Settled { .. }) if !settled && actual == RECOVER_SETTLED => {
+                settled = true;
+            }
+            Some(actual @ Retry::Settled { .. }) => {
+                return Err(format!("unexpected recovery settlement={actual:?}"));
+            }
+            None => {}
+        }
+        if let AgentEventData::Model(ModelEvent::CallCompleted(call)) = data {
+            if completed_attempt.replace(call.attempt).is_some() {
+                return Err("duplicate model.call.completed event".to_owned());
+            }
+            timing = observed
+                .0
+                .model_call_timing()
+                .map_err(|error| format!("decode timing: {error}"))?;
+        }
     }
-    if trace.completed_attempt != Some(3) {
+    if retry_count != RECOVER_EXPECT.len() {
         return Err(format!(
-            "antigravity_retry_attempt_lost: expected attempt 3, got {:?}",
-            trace.completed_attempt
+            "antigravity_retry_event_missing: expected {} retry events, got {retry_count}",
+            RECOVER_EXPECT.len()
         ));
     }
-    let settled = SettledRetry {
-        cause: "server",
-        retries: 2,
-        recovered: true,
-    };
-    if trace.settled != [settled] || retries.exhausted().is_some() {
+    if completed_attempt != Some(3) {
         return Err(format!(
-            "unexpected recovery settlement={:?} exhausted={:?}",
-            trace.settled,
+            "antigravity_retry_attempt_lost: expected attempt 3, got {completed_attempt:?}"
+        ));
+    }
+    if !settled || retries.exhausted().is_some() {
+        return Err(format!(
+            "unexpected recovery settled={settled} exhausted={:?}",
             retries.exhausted()
         ));
     }
-    check_recover_timing(trace.timing.as_ref(), RETRY_DELAYS_NS.iter().sum())
+    check_recover_timing(timing.as_ref(), RETRY_DELAYS_NS.iter().sum())
 }
 
 async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
@@ -313,28 +275,85 @@ async fn run_recover(clock: &Arc<Clock>, media: &Media) -> Result<u64, String> {
         .prompt(PromptRequest::new(PROMPT).request_id("antigravity-retry"))
         .await
         .map_err(|error| format!("admit: {error}"))?;
-    let mut retries = ModelRetries::default();
-    let mut trace = RecoverTrace::default();
+    let mut captured = Vec::new();
+    let mut capture = |event: AgentEvent| {
+        if matches!(
+            event.kind,
+            AgentEventKind::ModelCallStarted
+                | AgentEventKind::ModelCallCompleted
+                | AgentEventKind::ModelCallFailed
+                | AgentEventKind::ModelAttemptRetrying
+        ) {
+            captured.push((event, clock.now_ns()));
+        }
+    };
     let mut result_fut = pin!(handle.result());
     let outcome = loop {
         let mut recv_fut = pin!(events.recv());
         match select(result_fut.as_mut(), recv_fut.as_mut()).await {
             Either::Left((done, _)) => break done,
-            Either::Right((Some(event), _)) => trace.record(event, clock.now_ns(), &mut retries)?,
+            Either::Right((Some(event), _)) => capture(event),
             Either::Right((None, _)) => break result_fut.await,
         }
     };
     while let Some(event) = events.try_recv() {
-        trace.record(event, clock.now_ns(), &mut retries)?;
+        capture(event);
     }
     agent
         .shutdown()
         .await
         .map_err(|error| format!("shutdown: {error}"))?;
+    let done = outcome.map_err(|error| format!("result: {error}"))?;
+    if done.final_message != DONE {
+        return Err(format!("expected {DONE:?}, got {:?}", done.final_message));
+    }
     let sends = sender.sends.read(Clone::clone);
-    check_recover(&sends, outcome, &trace, &retries)?;
+    check_recover(&sends, &captured)?;
     Ok(3)
 }
+
+fn check_terminal_hint<T: std::fmt::Debug>(
+    label: &str,
+    outcome: Result<T, ClientError>,
+    expected_hint: &str,
+) -> Result<(), String> {
+    match outcome {
+        Err(ClientError::Status {
+            hint: Some(hint), ..
+        }) if hint.contains(expected_hint) => Ok(()),
+        other => Err(format!(
+            "terminal {label} error lost hint {expected_hint:?}: {other:?}"
+        )),
+    }
+}
+
+struct HintCase {
+    fault: Fault,
+    sends: usize,
+    class: &'static str,
+    hint: &'static str,
+}
+
+const HINT_CASES: [HintCase; 3] = [
+    HintCase {
+        fault: RATE_LIMIT,
+        sends: 2,
+        class: "http_rate_limit",
+        hint: RATE_LIMIT_HINT,
+    },
+    HintCase {
+        fault: SERVICE_DISABLED,
+        sends: 3,
+        class: "http",
+        hint: SERVICE_DISABLED_HINT,
+    },
+    HintCase {
+        fault: RATE_LIMIT_SERVICE_DISABLED,
+        sends: 2,
+        class: "http_rate_limit",
+        hint: SERVICE_DISABLED_HINT,
+    },
+];
 
 async fn check_client_hints(clock: &Arc<Clock>) -> Result<u64, String> {
     let endpoint = Endpoint::from_env(|name| (name == "GEMINI_API_KEY").then(|| "sim".to_owned()))
@@ -343,13 +362,10 @@ async fn check_client_hints(clock: &Arc<Clock>) -> Result<u64, String> {
         max_retries: 1,
         initial: Duration::ZERO,
         multiplier: 1,
-        service_disabled: &[Duration::ZERO],
+        service_disabled: &[Duration::ZERO, Duration::ZERO],
     };
-    for (fault, expected_hint) in [
-        (RATE_LIMIT, RATE_LIMIT_HINT),
-        (SERVICE_DISABLED, SERVICE_DISABLED_HINT),
-    ] {
-        let sender = RetrySender::new([fault, fault], clock);
+    for case in HINT_CASES {
+        let sender = RetrySender::new([case.fault; 3], clock);
         let client = Client::new(
             endpoint.clone(),
             Arc::clone(&sender) as Arc<dyn layer::Sender>,
@@ -359,31 +375,45 @@ async fn check_client_hints(clock: &Arc<Clock>) -> Result<u64, String> {
         let mut retrying = Vec::new();
         let outcome = client
             .stream_contents_events(MODEL, body, &BodyFacts::default(), &mut |event| {
-                if let StreamEvent::Retrying { error, .. } = event {
-                    retrying.push(matches!(error, ClientError::Status { hint: None, .. }));
+                if let StreamEvent::Retrying {
+                    error, error_class, ..
+                } = event
+                {
+                    retrying.push((
+                        matches!(error, ClientError::Status { hint: None, .. }),
+                        error_class,
+                    ));
                 }
             })
             .await;
-        if sender.count() != 2 || retrying != [true] {
+        let expected_retrying = vec![(true, case.class); case.sends - 1];
+        if sender.count() != case.sends || retrying != expected_retrying {
             return Err(format!(
                 "antigravity_retry_hint_kept: {} sends={} retrying={retrying:?}",
-                fault.status,
+                case.fault.status,
                 sender.count()
             ));
         }
-        match outcome {
-            Err(ClientError::Status {
-                hint: Some(hint), ..
-            }) if hint.contains(expected_hint) => {}
-            other => {
-                return Err(format!(
-                    "terminal {} error lost hint {expected_hint:?}: {other:?}",
-                    fault.status
-                ));
-            }
-        }
+        check_terminal_hint(&case.fault.status.to_string(), outcome, case.hint)?;
     }
-    Ok(4)
+    let sender = RetrySender::new([RATE_LIMIT; 2], clock);
+    let client = Client::new(
+        endpoint.clone(),
+        Arc::clone(&sender) as Arc<dyn layer::Sender>,
+    )
+    .with_retry(policy);
+    let outcome = client
+        .json(
+            Method::POST,
+            &endpoint.model_path(MODEL, "generateContent"),
+            "{}",
+        )
+        .await;
+    if sender.count() != 2 {
+        return Err(format!("json 429 expected 2 sends, got {}", sender.count()));
+    }
+    check_terminal_hint("json 429", outcome, RATE_LIMIT_HINT)?;
+    Ok(9)
 }
 
 fn started_event(call_index: u32) -> AgentEventData {
