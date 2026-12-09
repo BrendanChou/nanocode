@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+use nanocode_code_mode::remote::{WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
 use nanocode_sync::{SinkExt as _, StreamExt as _};
 use nanocode_websocket::{CloseCode, CloseFrame, Message, Utf8Bytes, client_async_with_config};
 
@@ -631,6 +632,112 @@ fn check_sends(client: &ClientLog, server: &ServerLog) -> Result<(), String> {
     ))
 }
 
+fn check_wire_stream(seed: u64) -> Result<(), String> {
+    if negotiate_wire(Some("gzip, zstd-stream")) != Some(WIRE_ZSTD_STREAM)
+        || negotiate_wire(Some("ZSTD-STREAM")) != Some(WIRE_ZSTD_STREAM)
+        || negotiate_wire(Some("deflate")) != None
+        || negotiate_wire(None) != None
+    {
+        return Err("wire negotiation mismatch".to_owned());
+    }
+    let mut rng = Rng::derive(seed, "wire-stream");
+    let limit = 256 * 1024;
+    let mut enc = WireEncoder::new();
+    let mut dec = WireDecoder::new(limit);
+    let mut total_raw = 0_usize;
+    let batches = 36 + rng.pick(24);
+    for step in 0..batches {
+        let count = 1 + rng.pick(6);
+        let mut batch = Vec::with_capacity(count);
+        for item in 0..count {
+            let kind = rng.pick(5);
+            let frame = match kind {
+                0 => format!("{{\"type\":\"ack\",\"ids\":[{},{}]}}", step, item),
+                1 => format!(
+                    "{{\"type\":\"request\",\"id\":{step},\"item\":{item},\"session_id\":\"019b1234-5678-7abc-def0-123456789abc\",\"compact\":true,\"resumable\":true}}"
+                ),
+                2 => {
+                    let reps = 40 + rng.pick(240);
+                    let mut body = String::with_capacity(reps * 32 + 64);
+                    body.push_str("{\"type\":\"reply\",\"output\":\"");
+                    for _ in 0..reps {
+                        body.push_str("fn check_wire(x: usize) -> bool ");
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+                3 => {
+                    let len = 1200 + rng.pick(16_384);
+                    let mut body = String::with_capacity(len + 64);
+                    body.push_str("{\"type\":\"reply\",\"unique\":\"");
+                    const ALPHA: &[u8] =
+                        b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+                    for _ in 0..len {
+                        body.push(ALPHA[rng.pick(ALPHA.len())] as char);
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+                _ => {
+                    let len = 8192 + rng.pick(24_576);
+                    let mut body = String::with_capacity(len + 64);
+                    body.push_str("{\"type\":\"reply\",\"code\":\"");
+                    let words = [
+                        "pub fn execute(",
+                        "context: OwnedToolContext",
+                        "Result<ToolOutput, Error>",
+                        "serde_json::from_str",
+                        "nanocode_sync::Map",
+                        "WireEncoder::encode_batch",
+                    ];
+                    while body.len() < len {
+                        body.push_str(words[rng.pick(words.len())]);
+                        body.push(' ');
+                    }
+                    body.push_str("\"}");
+                    body
+                }
+            };
+            total_raw += frame.len();
+            batch.push(frame);
+        }
+        let encoded = enc.encode_batch(&batch);
+        let decoded = if encoded.len() > 8 && rng.pick(3) == 0 {
+            let cut = 1 + rng.pick(encoded.len() - 1);
+            let mut out = dec
+                .decode(&encoded[..cut])
+                .map_err(|err| format!("wire decode split-1 failed at step {step}: {err}"))?;
+            out.extend(
+                dec.decode(&encoded[cut..])
+                    .map_err(|err| format!("wire decode split-2 failed at step {step}: {err}"))?,
+            );
+            out
+        } else {
+            dec.decode(&encoded)
+                .map_err(|err| format!("wire decode failed at step {step}: {err}"))?
+        };
+        if decoded != batch {
+            return Err(format!(
+                "wire stream mismatch at step {step}: sent {} frames, got {}",
+                batch.len(),
+                decoded.len()
+            ));
+        }
+    }
+    if total_raw < 128 * 1024 {
+        return Err(format!(
+            "wire stream test did not cross window: {total_raw}"
+        ));
+    }
+    let mut small_enc = WireEncoder::new();
+    let mut small_dec = WireDecoder::new(64);
+    let too_big = small_enc.encode_one(&"x".repeat(128));
+    if small_dec.decode(&too_big).is_ok() {
+        return Err("oversized wire frame was not rejected".to_owned());
+    }
+    Ok(())
+}
+
 fn judge_run(
     expected: &Expected,
     client: &ClientLog,
@@ -739,7 +846,15 @@ fn simulate(seed: u64, mutation: WebSocketMutation, verbose: bool) -> WebSocketO
     let ended = Executor::new(Arc::clone(&clock), Rng::derive(seed, "scheduler")).run(tasks, None);
     let client_log = client_log.into_inner();
     let server_log = server_log.into_inner();
-    let wrong = judge_run(&expected, &client_log, &server_log, ended, clock.now_ns()).err();
+    let wrong = judge_run(&expected, &client_log, &server_log, ended, clock.now_ns())
+        .and_then(|()| {
+            if mutation == WebSocketMutation::None {
+                check_wire_stream(seed)
+            } else {
+                Ok(())
+            }
+        })
+        .err();
     trace.line(&format!("verdict {wrong:?}"));
     WebSocketOutcome {
         digest: trace.digest.get(),
