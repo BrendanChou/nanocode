@@ -455,7 +455,6 @@ fn check_assistant_text_reset(
     if text.text("call-3").is_some() {
         return Err("CallFailed(3) left buffered text in AssistantText".to_owned());
     }
-    let _ = text.observe(&call_started_event(3));
     let good = delta_event(3, "call-3", "Good");
     let update = text
         .observe(&good)
