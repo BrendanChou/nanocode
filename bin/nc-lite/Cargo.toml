@@ -32,7 +32,7 @@ nanocode-store-sqlite.workspace = true
 nanocode-sync.workspace = true
 nanocode-tool-runtime.workspace = true
 nanocode-workspace.workspace = true
-nanocode-workspace-fs.workspace = true
+nanocode-workspace-fs = { workspace = true, features = ["shell"] }
 nanocode-tui = { path = "../../crates/tui", version = "0.7.0" }
 serde.workspace = true
 serde_json.workspace = true

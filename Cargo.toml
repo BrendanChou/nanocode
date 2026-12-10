@@ -196,7 +196,7 @@ nanocode-tempo = { version = "0.7.0", path = "crates/core/tempo" }
 nanocode-schema = { version = "0.7.0", path = "crates/core/schema" }
 nanocode-repo-cache = { version = "0.7.0", path = "crates/core/repo-cache" }
 nanocode-shell = { version = "0.7.0", path = "crates/core/shell" }
-nanocode-workspace-fs = { version = "0.7.0", path = "crates/core/workspace-fs" }
+nanocode-workspace-fs = { version = "0.7.0", path = "crates/core/workspace-fs", default-features = false }
 nanocode-durability = { version = "0.7.0", path = "crates/runtime/durability" }
 nanocode-subagents = { version = "0.7.0", path = "crates/runtime/subagents" }
 nanocode-board-fold = { version = "0.7.0", path = "crates/core/board-fold" }

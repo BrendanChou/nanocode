@@ -1567,13 +1567,19 @@ impl GateSession {
         let at_risk = self.policy().at_risk.max.is_some();
         let gate = facts.iter().any(|fact| gates(fact, at_risk, tools))
             || (facts.iter().any(|fact| self.compaction(fact, extract)) && self.between(&facts));
+        let opens = facts
+            .iter()
+            .any(|fact| matches!(fact, Fact::Intent(intent) if intent.cell));
         self.log.buffered.push(Appended {
             first,
             facts,
             blobs,
         });
-        if gate {
+        if gate || opens {
             self.drain(extract, tools, keys).await?;
+        }
+        if opens {
+            self.ack().await?;
         }
         if !crate::sim::mutated(crate::sim::Mutation::BlobsCopied) {
             reader.store(self.log.last, Ordering::Release);
