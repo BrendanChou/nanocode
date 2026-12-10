@@ -5120,6 +5120,13 @@ fn rendered(
             .0
         }
     };
+    if crate::agent::detached(reply.metadata.as_ref()) {
+        return Ok(Some(ContentBlock::tool_result_with_status(
+            id,
+            content,
+            crate::ToolResultStatus::Running,
+        )));
+    }
     Ok(Some(ContentBlock::ToolResult {
         tool_use_id: id.to_owned(),
         content,

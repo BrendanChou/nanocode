@@ -9,6 +9,7 @@ pub(super) type Jobs = Arc<Atom<Board>>;
 pub(super) struct Board {
     jobs: BTreeMap<String, Job>,
     next: u64,
+    scanned: bool,
 }
 
 #[derive(Clone)]
@@ -161,6 +162,121 @@ fn enroll(jobs: &Jobs, call: String, work: Work) {
     });
 }
 
+fn revive_one(
+    state: &State,
+    jobs: &Jobs,
+    call: &str,
+    name: &str,
+    events: &AgentEventPublisher,
+    cursor: &Cursor,
+) {
+    let work = match &state.recovery {
+        Some(recovery) if hosted(name) => {
+            let live = Arc::new(Live::default());
+            let sink = live.clone();
+            let recovered = recovery(name, state.invocation(call, events, cursor));
+            nanocode_platform::spawn(async move {
+                sink.reply
+                    .put(recovered.await.map_err(|_| STOPPED.to_owned()));
+                sink.done.notify_one();
+            });
+            Work::Host(live)
+        }
+        _ => Work::Lost,
+    };
+    enroll(jobs, call.to_owned(), work);
+}
+
+pub(crate) fn detached(metadata: Option<&Value>) -> bool {
+    metadata.is_some_and(|metadata| metadata.get(RUNNING).is_some())
+}
+
+pub(super) fn crashed(
+    state: &State,
+    id: &str,
+    name: &str,
+    events: &AgentEventPublisher,
+    cursor: &Cursor,
+) -> Option<ContentBlock> {
+    let jobs = state.async_cells.as_ref().filter(|_| hosted(name))?;
+    if jobs.read(|board| !board.jobs.contains_key(id)) {
+        revive_one(state, jobs, id, name, events, cursor);
+    }
+    Some(unanswered(id.to_owned()))
+}
+
+pub(super) fn hosted(name: &str) -> bool {
+    name != CODE_EXEC && name != CODE_WAIT && name != ASYNC_WAIT_TOOL_NAME
+}
+
+pub(super) fn unanswered(id: String) -> ContentBlock {
+    ContentBlock::tool_result_with_status(
+        id,
+        ToolResultContent::Text(DETACHED.into()),
+        ToolResultStatus::Running,
+    )
+}
+
+pub(super) fn revive(
+    state: &State,
+    messages: &[HistoryMessage],
+    events: &AgentEventPublisher,
+    cursor: &Cursor,
+) {
+    let Some(jobs) = &state.async_cells else {
+        return;
+    };
+    if jobs.read(|board| board.scanned) {
+        return;
+    }
+    jobs.update(|board| board.scanned = true);
+    let mut open = Vec::<String>::new();
+    for message in messages
+        .iter()
+        .filter(|message| message.role() == Role::User && message.mentions("status"))
+    {
+        for block in &message.view().content {
+            let ContentBlock::ToolResult { tool_use_id, .. } = block else {
+                continue;
+            };
+            match block.tool_result_status() {
+                Some(ToolResultStatus::Running) => {
+                    if !open.contains(tool_use_id) {
+                        open.push(tool_use_id.clone());
+                    }
+                }
+                Some(_) => open.retain(|call| call != tool_use_id),
+                None => {}
+            }
+        }
+    }
+    open.retain(|call| jobs.read(|board| !board.jobs.contains_key(call)));
+    if open.is_empty() {
+        return;
+    }
+    let mut names = BTreeMap::<String, String>::new();
+    for message in messages
+        .iter()
+        .rev()
+        .filter(|message| message.role() == Role::Assistant && message.mentions("tool_use"))
+    {
+        for block in &message.view().content {
+            if let ContentBlock::ToolUse { id, name, .. } = block
+                && open.contains(id)
+            {
+                names.insert(id.clone(), name.clone());
+            }
+        }
+        if names.len() == open.len() {
+            break;
+        }
+    }
+    for call in open {
+        let name = names.get(&call).map_or("", String::as_str);
+        revive_one(state, jobs, &call, name, events, cursor);
+    }
+}
+
 fn forget(jobs: &Jobs, call: &str) {
     jobs.update(|board| board.jobs.remove(call));
 }
@@ -286,13 +402,17 @@ fn running_cell(content: &ToolResultContent) -> Option<u64> {
 }
 
 pub(super) fn result(
-    jobs: &Jobs,
+    state: &State,
+    revival: (&AgentEventPublisher, &Cursor),
     id: &str,
     name: &str,
     content: ToolResultContent,
     is_error: bool,
     metadata: Option<&Value>,
 ) -> std::result::Result<ContentBlock, ToolResultContent> {
+    let Some(jobs) = &state.async_cells else {
+        return Err(content);
+    };
     if name == CODE_EXEC && !is_error {
         let Some(cell) = running_cell(&content) else {
             return Err(content);
@@ -304,9 +424,9 @@ pub(super) fn result(
             ToolResultStatus::Running,
         ));
     }
-    if metadata.is_some_and(|metadata| metadata.get(RUNNING).is_some()) {
+    if detached(metadata) {
         if jobs.read(|board| !board.jobs.contains_key(id)) {
-            enroll(jobs, id.to_owned(), Work::Lost);
+            revive_one(state, jobs, id, name, revival.0, revival.1);
         }
         return Ok(ContentBlock::tool_result_with_status(
             id,
@@ -420,7 +540,8 @@ pub(super) async fn hold(
         }
     };
     let mut block = result(
-        jobs,
+        state,
+        (events, cursor),
         &call,
         ASYNC_WAIT_TOOL_NAME,
         reply.content,
