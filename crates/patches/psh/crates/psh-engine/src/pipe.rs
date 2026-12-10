@@ -63,6 +63,7 @@ struct Inner {
     /// The stages at a pipeline's start gate that look at this pipe ([`Watch`]):
     /// woken when a reader or writer starts waiting on it.
     watchers: Vec<Waker>,
+    _lease: crate::sched::Lease,
     /// The OS pipe once materialized: (read end, write end), each dropped when the
     /// engine's last reader or writer goes.
     os: Option<(OsEnd, OsEnd)>,
@@ -98,6 +99,7 @@ pub(crate) fn pipe(sched: &Rc<Sched>) -> (PipeReader, PipeWriter) {
         handoff: None,
         watchers: Vec::new(),
         os: None,
+        _lease: held(sched, PIPE_CAPACITY),
     }));
     (PipeReader(inner.clone()), PipeWriter(inner, sched.clone()))
 }
@@ -105,7 +107,13 @@ pub(crate) fn pipe(sched: &Rc<Sched>) -> (PipeReader, PipeWriter) {
 /// A pipe that already holds `data` and has no writer: here-documents and
 /// here-strings. The body is in memory anyway, so nothing is written before the
 /// consumer runs (pitfall 2 of `research/execution-core.md`).
-pub(crate) fn preloaded(data: &[u8]) -> PipeReader {
+fn held(sched: &Rc<Sched>, bytes: usize) -> crate::sched::Lease {
+    let lease = crate::sched::Lease::new(sched);
+    lease.set(size_of::<Inner>() + bytes);
+    lease
+}
+
+pub(crate) fn preloaded(sched: &Rc<Sched>, data: &[u8]) -> PipeReader {
     PipeReader(Rc::new(RefCell::new(Inner {
         buf: data.to_vec().into(),
         backlog: VecDeque::new(),
@@ -118,6 +126,7 @@ pub(crate) fn preloaded(data: &[u8]) -> PipeReader {
         handoff: None,
         watchers: Vec::new(),
         os: None,
+        _lease: held(sched, data.len()),
     })))
 }
 

@@ -522,10 +522,14 @@ impl UtilFile {
 
     pub async fn read_to_end(&self, out: &mut Vec<u8>) -> io::Result<()> {
         let mut buf = vec![0u8; 16 * 1024];
+        let held = crate::sched::Lease::new(&self.sched);
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {
                 return Ok(());
+            }
+            if !held.grow(n) {
+                return Err(io::ErrorKind::OutOfMemory.into());
             }
             self.sched.charge(n);
             crate::sched::checkpoint(&self.sched).await;

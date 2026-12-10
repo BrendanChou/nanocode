@@ -637,6 +637,7 @@ mod tests {
                 file: 1 << 20,
                 operations: 100_000,
                 depth: 100,
+                memory: u64::MAX,
             },
             env: Vec::new(),
             cwd: b"/".to_vec(),

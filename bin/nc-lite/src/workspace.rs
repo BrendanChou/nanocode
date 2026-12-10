@@ -26,6 +26,7 @@ const LIMITS: Limits = Limits {
     file: 64 << 20,
     operations: u64::MAX,
     depth: nanocode_shell::DEFAULT_DEPTH,
+    memory: u64::MAX,
 };
 const PYTHON: nanocode_python::Budget = nanocode_python::Budget {
     steps: u64::MAX,

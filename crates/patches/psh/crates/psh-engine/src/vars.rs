@@ -7,9 +7,12 @@
 //! once it holds twice as many entries as buckets. The model was derived by running
 //! bash (black box) on thousands of keys and matches it exactly (D1261).
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
+
+use crate::sched::{Lease, Sched};
 
 /// The hash of the engine's own tables (variable names, spans): FxHash, a rotate, an
 /// xor and a multiply per word. The keys come from the script the shell is running,
@@ -56,8 +59,81 @@ pub(crate) enum Value {
     #[default]
     Unset,
     Str(Vec<u8>),
-    Indexed(BTreeMap<i64, Vec<u8>>),
+    Indexed(Array),
     Assoc(Assoc),
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Array {
+    map: BTreeMap<i64, Vec<u8>>,
+    bytes: usize,
+}
+
+fn element(value: &Vec<u8>) -> usize {
+    size_of::<(i64, Vec<u8>)>() + value.capacity()
+}
+
+impl Array {
+    pub(crate) fn new() -> Array {
+        Array::default()
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    pub(crate) fn insert(&mut self, i: i64, value: Vec<u8>) -> Option<Vec<u8>> {
+        self.bytes += element(&value);
+        let old = self.map.insert(i, value);
+        if let Some(old) = &old {
+            self.bytes -= element(old);
+        }
+        old
+    }
+
+    pub(crate) fn remove(&mut self, i: &i64) -> Option<Vec<u8>> {
+        let old = self.map.remove(i);
+        if let Some(old) = &old {
+            self.bytes -= element(old);
+        }
+        old
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+    }
+
+    pub(crate) fn rewrite<T>(&mut self, f: impl FnOnce(&mut BTreeMap<i64, Vec<u8>>) -> T) -> T {
+        let out = f(&mut self.map);
+        self.bytes = self.map.values().map(|v| element(v)).sum();
+        out
+    }
+}
+
+impl std::ops::Deref for Array {
+    type Target = BTreeMap<i64, Vec<u8>>;
+
+    fn deref(&self) -> &BTreeMap<i64, Vec<u8>> {
+        &self.map
+    }
+}
+
+impl From<BTreeMap<i64, Vec<u8>>> for Array {
+    fn from(map: BTreeMap<i64, Vec<u8>>) -> Array {
+        let bytes = map.values().map(|v| element(v)).sum();
+        Array { map, bytes }
+    }
+}
+
+impl FromIterator<(i64, Vec<u8>)> for Array {
+    fn from_iter<I: IntoIterator<Item = (i64, Vec<u8>)>>(items: I) -> Array {
+        let mut array = Array::new();
+        for (i, v) in items {
+            array.insert(i, v);
+        }
+        array
+    }
 }
 
 /// Variables whose value the shell computes when they are read (until unset).
@@ -121,6 +197,16 @@ pub(crate) struct Var {
 }
 
 impl Var {
+    pub(crate) fn bytes(&self) -> usize {
+        size_of::<Var>()
+            + match &self.value {
+                Value::Unset => 0,
+                Value::Str(s) => s.capacity(),
+                Value::Indexed(a) => a.bytes(),
+                Value::Assoc(a) => a.bytes(),
+            }
+    }
+
     pub(crate) fn scalar(value: Vec<u8>) -> Var {
         Var {
             value: Value::Str(value),
@@ -245,6 +331,11 @@ pub(crate) struct Assoc {
     buckets: Vec<Vec<(Vec<u8>, Vec<u8>)>>,
     /// Lookups scan one chain: at most two entries per bucket on average.
     len: usize,
+    bytes: usize,
+}
+
+fn pair(key: &[u8], value: &[u8]) -> usize {
+    size_of::<(Vec<u8>, Vec<u8>)>() + key.len() + value.len()
 }
 
 impl Assoc {
@@ -254,6 +345,7 @@ impl Assoc {
         Assoc {
             buckets: vec![Vec::new(); n],
             len: 0,
+            bytes: n * size_of::<Vec<(Vec<u8>, Vec<u8>)>>(),
         }
     }
 
@@ -274,6 +366,10 @@ impl Assoc {
         self.len
     }
 
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes
+    }
+
     pub(crate) fn get(&self, key: &[u8]) -> Option<&[u8]> {
         if self.buckets.is_empty() {
             return None;
@@ -287,12 +383,15 @@ impl Assoc {
     pub(crate) fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
         if self.buckets.is_empty() {
             self.buckets = vec![Vec::new(); INITIAL_BUCKETS];
+            self.bytes += INITIAL_BUCKETS * size_of::<Vec<(Vec<u8>, Vec<u8>)>>();
         }
         let b = self.bucket(&key);
         if let Some(e) = self.buckets[b].iter_mut().find(|(k, _)| *k == key) {
+            self.bytes = self.bytes + value.len() - e.1.len();
             e.1 = value;
             return;
         }
+        self.bytes += pair(&key, &value);
         if self.len >= self.buckets.len() * 2 {
             self.grow();
         }
@@ -306,6 +405,7 @@ impl Assoc {
     fn grow(&mut self) {
         let old = std::mem::take(&mut self.buckets);
         self.buckets = vec![Vec::new(); old.len() * 4];
+        self.bytes += (self.buckets.len() - old.len()) * size_of::<Vec<(Vec<u8>, Vec<u8>)>>();
         for chain in old {
             for (k, v) in chain {
                 let b = self.bucket(&k);
@@ -322,8 +422,9 @@ impl Assoc {
         let chain = &mut self.buckets[b];
         match chain.iter().position(|(k, _)| k == key) {
             Some(i) => {
-                chain.remove(i);
+                let (k, v) = chain.remove(i);
                 self.len -= 1;
+                self.bytes -= pair(&k, &v);
                 true
             }
             None => false,
@@ -345,16 +446,56 @@ impl Assoc {
 /// never changed while shared. `own` holds what this vproc changed since, found through
 /// `index`: a variable it set, or `None` for one it unset. [`Vars::settle`] moves that
 /// into `base`; a clone of a settled table shares everything.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub(crate) struct Vars {
-    base: Rc<NameMap<String, Var>>,
+    base: Rc<Layer>,
     index: NameMap<String, usize>,
     own: Vec<Option<Var>>,
+    held: Vec<Cell<usize>>,
+    dirty: Cell<Option<usize>>,
+    lease: Lease,
+}
+
+#[derive(Clone)]
+struct Layer {
+    map: NameMap<String, Var>,
+    lease: Lease,
+}
+
+fn named(name: &str) -> usize {
+    size_of::<(String, usize)>() + size_of::<Option<Var>>() + size_of::<Cell<usize>>() + name.len()
+}
+
+fn entry(name: &str, var: &Var) -> usize {
+    size_of::<String>() + name.len() + var.bytes()
 }
 
 impl Vars {
+    pub(crate) fn new(sched: &Rc<Sched>) -> Vars {
+        Vars {
+            base: Rc::new(Layer {
+                map: NameMap::default(),
+                lease: Lease::new(sched),
+            }),
+            index: NameMap::default(),
+            own: Vec::new(),
+            held: Vec::new(),
+            dirty: Cell::new(None),
+            lease: Lease::new(sched),
+        }
+    }
+
+    fn sync(&self) {
+        if let Some(i) = self.dirty.take() {
+            let now = self.own[i].as_ref().map_or(0, Var::bytes);
+            let was = self.held[i].replace(now);
+            self.lease.set(self.lease.bytes() - was + now);
+        }
+    }
+
     /// Where `name` is in `own`, if this vproc changed it.
     fn slot(&self, name: &str) -> Option<usize> {
+        self.sync();
         if self.index.is_empty() {
             return None;
         }
@@ -363,15 +504,23 @@ impl Vars {
 
     /// Puts `var` into `own` under a name that is not there yet.
     fn adopt(&mut self, name: &str, var: Option<Var>) -> usize {
+        let bytes = var.as_ref().map_or(0, Var::bytes);
+        self.lease.set(self.lease.bytes() + named(name) + bytes);
         self.own.push(var);
+        self.held.push(Cell::new(bytes));
         self.index.insert(name.to_string(), self.own.len() - 1);
         self.own.len() - 1
+    }
+
+    fn changed(&self, i: usize) -> usize {
+        self.dirty.set(Some(i));
+        i
     }
 
     pub(crate) fn get(&self, name: &str) -> Option<&Var> {
         match self.slot(name) {
             Some(i) => self.own[i].as_ref(),
-            None => self.base.get(name),
+            None => self.base.map.get(name),
         }
     }
 
@@ -381,10 +530,11 @@ impl Vars {
             // A variable of the shared layer is copied into this vproc's before it
             // changes.
             None => {
-                let var = self.base.get(name)?.clone();
+                let var = self.base.map.get(name)?.clone();
                 self.adopt(name, Some(var))
             }
         };
+        let i = self.changed(i);
         self.own[i].as_mut()
     }
 
@@ -397,18 +547,22 @@ impl Vars {
         let i = match self.slot(name) {
             Some(i) => i,
             None => {
-                let var = self.base.get(name).cloned();
+                let var = self.base.map.get(name).cloned();
                 self.adopt(name, var)
             }
         };
+        let i = self.changed(i);
         self.own[i].get_or_insert_with(Var::default)
     }
 
     pub(crate) fn remove(&mut self, name: &str) -> Option<Var> {
         match self.slot(name) {
-            Some(i) => self.own[i].take(),
+            Some(i) => {
+                let i = self.changed(i);
+                self.own[i].take()
+            }
             None => {
-                let var = self.base.get(name)?.clone();
+                let var = self.base.map.get(name)?.clone();
                 self.adopt(name, None);
                 Some(var)
             }
@@ -417,7 +571,10 @@ impl Vars {
 
     pub(crate) fn insert(&mut self, name: &str, var: Var) {
         match self.slot(name) {
-            Some(i) => self.own[i] = Some(var),
+            Some(i) => {
+                let i = self.changed(i);
+                self.own[i] = Some(var);
+            }
             None => {
                 self.adopt(name, Some(var));
             }
@@ -425,12 +582,14 @@ impl Vars {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = (&String, &Var)> {
+        self.sync();
         let own = self
             .index
             .iter()
             .filter_map(|(name, &i)| Some((name, self.own[i].as_ref()?)));
         let shared = self
             .base
+            .map
             .iter()
             .filter(|(name, _)| !self.index.contains_key(name.as_str()));
         own.chain(shared)
@@ -440,20 +599,27 @@ impl Vars {
     /// of it: the subshell then starts with a reference instead of a copy. The shared
     /// layer is changed in place unless a subshell made earlier still holds it.
     pub(crate) fn settle(&mut self) {
+        self.sync();
         if self.index.is_empty() {
             return;
         }
         let base = Rc::make_mut(&mut self.base);
+        let mut bytes = base.lease.bytes();
         for (name, i) in self.index.drain() {
-            match self.own[i].take() {
+            let old = match self.own[i].take() {
                 Some(var) => {
-                    base.insert(name, var);
+                    bytes += entry(&name, &var);
+                    base.map.insert(name.clone(), var)
                 }
-                None => {
-                    base.remove(&name);
-                }
+                None => base.map.remove(&name),
+            };
+            if let Some(old) = old {
+                bytes -= entry(&name, &old);
             }
         }
+        base.lease.set(bytes);
         self.own.clear();
+        self.held.clear();
+        self.lease.set(0);
     }
 }

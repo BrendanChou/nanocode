@@ -708,7 +708,7 @@ impl Vp {
                     m.insert(k as i64 + 1, d.clone());
                 }
                 if let Some(var) = self.vars.get_mut(name) {
-                    var.value = Value::Indexed(m);
+                    var.value = Value::Indexed(m.into());
                 }
                 return;
             }

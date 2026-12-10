@@ -92,6 +92,10 @@ impl Vfs {
     }
 
     fn charge(&self) -> io::Result<()> {
+        if self.control.get().is_some_and(ControlHandle::exceeded) {
+            self.refuse(Limit::Memory);
+            return Err(io::Error::other("the command held too much memory"));
+        }
         let used = self.operations.get() + 1;
         if used > self.limits.operations {
             self.refuse(Limit::Operations);

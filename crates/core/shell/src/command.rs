@@ -168,6 +168,7 @@ impl Session {
         config.stdout = Some(stdout.clone() as Rc<dyn HostFile>);
         config.stderr = Some(stderr.clone() as Rc<dyn HostFile>);
         config.max_depth = vfs.limits.depth;
+        config.max_memory = vfs.limits.memory;
         config.utilities = UtilPolicy {
             entries: vfs.utilities,
             sandbox: true,
@@ -191,6 +192,10 @@ impl Session {
         let status = self.drive(&mut engine, &name, &mut charged);
         vfs.timers.replace(outer);
         vfs.skipped.set(skipped);
+        if engine.control().exceeded() {
+            vfs.refuse(Limit::Memory);
+            return Err(io::ErrorKind::Interrupted.into());
+        }
         let status = status?;
         if status == NOT_FOUND && vfs.missing.borrow()[known..].contains(&name) {
             return Err(io::ErrorKind::NotFound.into());

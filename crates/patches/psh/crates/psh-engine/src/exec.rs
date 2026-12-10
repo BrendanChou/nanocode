@@ -413,10 +413,12 @@ pub(crate) fn set_pipestatus(vp: &mut Vp, statuses: &[i32]) {
         && let crate::vars::Value::Indexed(map) = &mut var.value
         && map.keys().copied().eq(0..statuses.len() as i64)
     {
-        for (value, status) in map.values_mut().zip(statuses) {
-            value.clear();
-            let _ = std::io::Write::write_fmt(value, format_args!("{status}"));
-        }
+        map.rewrite(|map| {
+            for (value, status) in map.values_mut().zip(statuses) {
+                value.clear();
+                let _ = std::io::Write::write_fmt(value, format_args!("{status}"));
+            }
+        });
         return;
     }
     let map = statuses
@@ -1812,6 +1814,14 @@ pub(crate) async fn call_function(
         .await;
         return Err(Unwind::Abort(1));
     }
+    let held = argv
+        .iter()
+        .map(|a| size_of::<Vec<u8>>() + a.len())
+        .fold(0, usize::saturating_add);
+    let Some(_held) = crate::sched::Lease::of(&vp.core.sched, held.saturating_mul(2)) else {
+        crate::sched::checkpoint(&vp.core.sched).await;
+        return Err(Unwind::Abort(1));
+    };
     let argv0 = argv[0].clone();
     let mut args: Vec<Vec<u8>> = argv.into_iter().skip(1).collect();
     std::mem::swap(&mut vp.args, &mut args);
@@ -1950,6 +1960,14 @@ async fn prefix_assigns(
         let r = match (&a.index, &a.value) {
             (None, AssignValue::Array(lit)) if argv.is_empty() => {
                 let (items, st) = Box::pin(expand::expand_array_lit(vp, code, lit)).await?;
+                let held = items
+                    .iter()
+                    .map(|i| size_of::<crate::arrays::ArrayItem>() + i.value.capacity())
+                    .fold(0, usize::saturating_add);
+                let Some(_held) = crate::sched::Lease::of(&vp.core.sched, held) else {
+                    crate::sched::checkpoint(&vp.core.sched).await;
+                    return Err(Unwind::Abort(1));
+                };
                 *subst_status = st.or(*subst_status);
                 if let Some(msg) = vp.drop_nameref(&vp.resolve(name)) {
                     vp.error(&msg).await;
@@ -3318,7 +3336,12 @@ fn start_afresh_from(sub: &mut Vp, mut env: Vec<(Vec<u8>, Vec<u8>)>) {
         .map(|(k, _)| k[10..k.len() - 2].to_vec())
         .collect();
     env.retain(|(k, _)| !func_key(k));
-    let (mut vars, foreign) = crate::initial_vars(&*sub.core.host.clone(), &env, &sub.cwd);
+    let (mut vars, foreign) = crate::initial_vars(
+        &sub.core.sched.clone(),
+        &*sub.core.host.clone(),
+        &env,
+        &sub.cwd,
+    );
     vars.insert(
         "BASH",
         crate::vars::Var::scalar(crate::state::bash_path(&sub.core)),
@@ -3562,8 +3585,10 @@ async fn redirect_fd(vp: &mut Vp, code: &Rc<Code>, r: &Redirect, fd: u32) -> Res
                     body.push(b'\n');
                 }
             }
-            vp.fds
-                .set(fd, Rc::new(FdObj::PipeRead(pipe::preloaded(&body))));
+            vp.fds.set(
+                fd,
+                Rc::new(FdObj::PipeRead(pipe::preloaded(&vp.core.sched, &body))),
+            );
             return Ok(true);
         }
         RedirOp::HereString => {
@@ -3572,8 +3597,10 @@ async fn redirect_fd(vp: &mut Vp, code: &Rc<Code>, r: &Redirect, fd: u32) -> Res
             };
             let (mut body, _) = Box::pin(expand::expand_single(vp, code, w, Ctx::Word)).await?;
             body.push(b'\n');
-            vp.fds
-                .set(fd, Rc::new(FdObj::PipeRead(pipe::preloaded(&body))));
+            vp.fds.set(
+                fd,
+                Rc::new(FdObj::PipeRead(pipe::preloaded(&vp.core.sched, &body))),
+            );
             return Ok(true);
         }
         _ => {}
