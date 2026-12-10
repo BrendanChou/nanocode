@@ -12,6 +12,7 @@ import subprocess
 import tarfile
 import threading
 import urllib.request
+import uuid
 
 root = Path(__file__).resolve().parents[1]
 backend = root / 'crates/backends/claude'
@@ -35,6 +36,7 @@ def sha256(data):
     return hashlib.sha256(data).hexdigest()
 
 
+bypass = json.loads((backend / 'prompts/bash-first.json').read_text())['bypass']
 if not args.offline:
     archive_path = output / 'native-package.tgz'
     if not archive_path.exists():
@@ -48,46 +50,22 @@ if not args.offline:
         executable = package.extractfile('package/claude').read()
     if sha256(executable) != manifest['executable_sha256']:
         raise ValueError('Official executable digest differs')
-    source = executable.decode('utf-8', 'replace')
 
-    def literal(start, values, at=None):
-        at = source.index(start) if at is None else at
-        text = source[at + 1:source.index(source[at], at + 1)].replace('\\u2014', '\u2014')
-        for value in values:
-            head, _, tail = text.partition('${')
-            text = head + value + tail.partition('}')[2]
-        return text
+    def embedded(text):
+        return text.encode() in executable or text.encode('utf-16-le') in executable
 
-    shape = literal('"an <analysis> block followed by a <summary> block"', [])
-    critical = literal('"CRITICAL: Respond with TEXT ONLY"', [])
-    constraints = literal('"Note any security-relevant instructions or constraints the user stated', [])
-    voices = literal("' Only messages that actually came from the user (user-role turns)", [])
-    analysis = literal('`Before providing your final summary, wrap your analysis', [constraints])
-    compact = (literal('', [critical, shape], source.rindex('`', 0, source.index('. Do NOT call any tools.\n\n- Do NOT use Read')))
-               + literal('`Your task is to create a detailed summary of the conversation so far,',
-                         [analysis, voices])
-               + literal('`\n\nREMINDER: Do NOT call any tools.', [])
-               + literal('`${e}. Tool calls will be rejected and you will fail the task.', [shape]))
-    if args.write:
-        (backend / 'prompts/compact.md').write_text(compact)
-    if (backend / 'prompts/compact.md').read_text() != compact:
-        raise ValueError('Upstream compaction prompt differs')
-    title = literal('`You are naming a coding session so the user can pick it out', [])
-    if args.write:
-        (backend / 'prompts/session_title.md').write_text(title)
-    if (backend / 'prompts/session_title.md').read_text() != title:
+    if not embedded((backend / 'prompts/session_title.md').read_text()):
         raise ValueError('Upstream session title prompt differs')
-    language = literal('"Write the title in the predominant language of the session', [])
-    if 'const TITLE_LANGUAGE: &str = "' + language.replace('\u2014', '\\u{2014}') + '";' not in (
-            backend / 'src/agent/title.rs').read_text():
+    title_rs = (backend / 'src/agent/title.rs').read_text()
+    language = title_rs.split('const TITLE_LANGUAGE: &str = "', 1)[1].split('";', 1)[0]
+    if not embedded(language.replace('\\u{2014}', '\u2014')):
         raise ValueError('Upstream session title language line differs')
-    bypass = literal('`While bypass permissions mode is active:', [''])
+    if not embedded(bypass):
+        raise ValueError('Upstream bypass permissions note differs')
     if args.capture:
         installed = Path(args.claude).resolve()
         if sha256(installed.read_bytes()) != manifest['executable_sha256']:
             raise ValueError('Installed Claude differs from the pinned official executable')
-else:
-    bypass = json.loads((backend / 'prompts/bash-first.json').read_text())['bypass']
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
@@ -136,6 +114,7 @@ def runs():
         yield output / profile, manifest['model'], options
     for model in manifest['bash_first_models']:
         yield output / 'bash-first' / model, model, ['--dangerously-skip-permissions']
+    yield output / 'compact', manifest['model'], ['/compact']
 
 
 if args.capture:
@@ -155,14 +134,19 @@ if args.capture:
                    CLAUDE_CONFIG_DIR=str(config), CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1',
                    DISABLE_AUTOUPDATER='1', ENABLE_TOOL_SEARCH='false',
                    CLAUDE_CODE_DISABLE_AUTO_MEMORY='1')
-        command = [str(installed), '-p', 'Return captured.', '--model', model,
-                   '--no-session-persistence', '--output-format', 'json', '--setting-sources', '',
+        command = [str(installed), '--model', model, '--output-format', 'json', '--setting-sources', '',
                    '--settings', '{}', '--strict-mcp-config', '--mcp-config', '{"mcpServers":{}}',
-                   '--no-chrome', '--disable-slash-commands', '--exclude-dynamic-system-prompt-sections']
+                   '--no-chrome', '--exclude-dynamic-system-prompt-sections']
+        if options == ['/compact']:
+            session = str(uuid.uuid4())
+            steps = [['-p', 'Return captured.', '--session-id', session], ['-p', '/compact', '--resume', session]]
+        else:
+            steps = [['-p', 'Return captured.', '--no-session-persistence', '--disable-slash-commands'] + options]
         try:
             with (folder / 'stdout.log').open('w') as stdout, (folder / 'stderr.log').open('w') as stderr:
-                subprocess.run(command + options, cwd=workspace, env=env, stdout=stdout,
-                               stderr=stderr, check=True, timeout=45)
+                for step in steps:
+                    subprocess.run(command + step, cwd=workspace, env=env, stdout=stdout,
+                                   stderr=stderr, check=True, timeout=45)
         finally:
             server.shutdown()
             server.server_close()
@@ -175,6 +159,17 @@ def first_request(folder):
                 if '/messages' in record['path'] and 'count_tokens' not in record['path'])
 
 
+if not args.offline:
+    records = json.loads((output / 'compact' / 'requests.json').read_text())
+    request = [record['body'] for record in records
+               if '/messages' in record['path'] and 'count_tokens' not in record['path']][-1]
+    content = request['messages'][-1]['content']
+    text = content if isinstance(content, str) else content[-1]['text']
+    compact = text.split('\n\nFor this reply only: ', 1)[0]
+    if args.write:
+        (backend / 'prompts/compact.md').write_text(compact)
+    if (backend / 'prompts/compact.md').read_text() != compact:
+        raise ValueError('Upstream compaction prompt differs')
 profiles = {profile: first_request(output / profile) for profile in manifest['profiles']}
 blocks = profiles['full']['system'][1:]
 if any(request['system'][1:] != blocks for request in profiles.values()):

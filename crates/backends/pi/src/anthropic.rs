@@ -16,7 +16,7 @@ pub const DEFAULT_ANTHROPIC_VERSION: &str = "2023-06-01";
 pub const DEFAULT_ANTHROPIC_BETAS: &str = "fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
 pub const SUBSCRIPTION_ANTHROPIC_BETAS: &str = "claude-code-20250219,oauth-2025-04-20,fine-grained-tool-streaming-2025-05-14,interleaved-thinking-2025-05-14,context-management-2025-06-27,thinking-token-count-2026-05-13,effort-2025-11-24,prompt-caching-scope-2026-01-05";
 const CLAUDE_CODE_IDENTITY: &str = "You are Claude Code, Anthropic's official CLI for Claude.";
-const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.337 (external, cli)";
+const CLAUDE_CLI_USER_AGENT: &str = "claude-cli/2.1.341 (external, cli)";
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct AnthropicRequestOptions {
