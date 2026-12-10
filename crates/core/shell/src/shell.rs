@@ -239,6 +239,7 @@ impl Shell {
             answers,
             unanswered: RefCell::new(None),
             control: OnceCell::new(),
+            memory: OnceCell::new(),
             spawned: Cell::new(0),
             without: without.clone(),
             children: Cell::new(0),
@@ -268,6 +269,7 @@ impl Shell {
         };
         let engine = psh_engine::Shell::new(engine);
         let _ = vfs.control.set(engine.control());
+        let _ = vfs.memory.set(engine.memory());
         Self {
             engine,
             vfs,

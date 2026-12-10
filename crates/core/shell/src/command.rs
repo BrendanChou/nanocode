@@ -169,6 +169,7 @@ impl Session {
         config.stderr = Some(stderr.clone() as Rc<dyn HostFile>);
         config.max_depth = vfs.limits.depth;
         config.max_memory = vfs.limits.memory;
+        config.memory = vfs.memory.get().cloned();
         config.utilities = UtilPolicy {
             entries: vfs.utilities,
             sandbox: true,

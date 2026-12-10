@@ -60,6 +60,7 @@ use std::task::Waker;
 use psh_syntax::{LineIndex, Options, Parser};
 
 pub use host::{Host, HostFile};
+pub use sched::Memory;
 
 /// Whether `name` is a builtin of the shell (one of bash's: psh runs it or stops at it),
 /// for an embedder that decides from a script's text where to run it.
@@ -106,6 +107,7 @@ pub struct ShellConfig {
     /// native stack while it is polled; see [`ShellConfig::STACK_PER_LEVEL`].
     pub max_depth: u32,
     pub max_memory: u64,
+    pub memory: Option<Rc<Memory>>,
     /// What happens to background jobs (`cmd &`) still running when the script ends.
     /// `None`: they are released and outlive the shell, as in bash. `Some(grace)`: the
     /// shell waits up to `grace` for them, then abandons them (TERM, KILL): for
@@ -156,6 +158,7 @@ impl ShellConfig {
             stderr: None,
             max_depth: ShellConfig::DEFAULT_MAX_DEPTH,
             max_memory: u64::MAX,
+            memory: None,
             exit_grace: None,
             utilities: util::UtilPolicy::default(),
             nested_shells: true,
@@ -287,7 +290,10 @@ impl Shell {
         let shared = Arc::new(Shared::new());
         let core = Rc::new(Core {
             host: cfg.host.clone(),
-            sched: Rc::new(Sched::new(shared.clone(), cfg.max_memory)),
+            sched: Rc::new(Sched::new(
+                shared.clone(),
+                cfg.memory.clone().unwrap_or_else(|| Memory::new(cfg.max_memory)),
+            )),
             max_depth: cfg.max_depth,
             jobs: Cell::new(0),
             release_on_drop: Cell::new(false),
@@ -439,6 +445,10 @@ impl Shell {
         self.core
             .seconds_base
             .set(self.core.host.now().as_nanos() as i128);
+    }
+
+    pub fn memory(&self) -> Rc<Memory> {
+        self.core.sched.memory()
     }
 
     /// The handle to cancel or pause this shell from any thread.

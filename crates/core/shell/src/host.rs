@@ -46,6 +46,7 @@ pub(crate) struct Vfs {
     pub(crate) answers: Option<Answers>,
     pub(crate) unanswered: RefCell<Option<String>>,
     pub(crate) control: OnceCell<ControlHandle>,
+    pub(crate) memory: OnceCell<Rc<psh_engine::Memory>>,
     pub(crate) spawned: Cell<u32>,
     pub(crate) without: Vec<Vec<u8>>,
     pub(crate) children: Cell<u64>,

@@ -118,7 +118,29 @@ pub(crate) struct Sched {
     children: Cell<u32>,
     pub(crate) chld_trap: Cell<bool>,
     held: Cell<u64>,
-    memory: u64,
+    memory: Rc<Memory>,
+}
+
+pub struct Memory {
+    held: Cell<u64>,
+    limit: u64,
+}
+
+impl Memory {
+    pub fn new(limit: u64) -> Rc<Memory> {
+        Rc::new(Memory {
+            held: Cell::new(0),
+            limit,
+        })
+    }
+
+    pub fn held(&self) -> u64 {
+        self.held.get()
+    }
+
+    pub fn limit(&self) -> u64 {
+        self.limit
+    }
 }
 
 /// What [`Sched::run`] stopped on.
@@ -134,7 +156,7 @@ pub(crate) enum RunEnd {
 }
 
 impl Sched {
-    pub(crate) fn new(shared: Arc<Shared>, memory: u64) -> Sched {
+    pub(crate) fn new(shared: Arc<Shared>, memory: Rc<Memory>) -> Sched {
         Sched {
             slots: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
@@ -472,12 +494,12 @@ impl Sched {
     }
 
     pub(crate) fn hold(&self, bytes: usize) -> bool {
-        let held = u64::try_from(bytes)
-            .ok()
-            .and_then(|bytes| self.held.get().checked_add(bytes));
-        match held {
-            Some(held) if held <= self.memory => {
-                self.held.set(held);
+        let bytes = u64::try_from(bytes).ok();
+        let total = bytes.and_then(|bytes| self.memory.held.get().checked_add(bytes));
+        match (bytes, total) {
+            (Some(bytes), Some(total)) if total <= self.memory.limit => {
+                self.memory.held.set(total);
+                self.held.set(self.held.get() + bytes);
                 true
             }
             _ => {
@@ -488,12 +510,11 @@ impl Sched {
     }
 
     pub(crate) fn take(&self, bytes: usize) {
-        let held = self
-            .held
-            .get()
-            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
-        self.held.set(held);
-        if held > self.memory {
+        let bytes = u64::try_from(bytes).unwrap_or(u64::MAX);
+        let total = self.memory.held.get().saturating_add(bytes);
+        self.memory.held.set(total);
+        self.held.set(self.held.get().saturating_add(bytes));
+        if total > self.memory.limit {
             self.exceed();
         }
     }
@@ -503,10 +524,17 @@ impl Sched {
         let held = self.held.get();
         assert!(bytes <= held, "released more memory than was held");
         self.held.set(held - bytes);
+        let total = self.memory.held.get();
+        assert!(bytes <= total, "released more memory than the budget holds");
+        self.memory.held.set(total - bytes);
     }
 
     pub(crate) fn headroom(&self) -> u64 {
-        self.memory.saturating_sub(self.held.get())
+        self.memory.limit.saturating_sub(self.memory.held.get())
+    }
+
+    pub(crate) fn memory(&self) -> Rc<Memory> {
+        self.memory.clone()
     }
 
     pub(crate) fn exceeded(&self) -> bool {
@@ -586,6 +614,14 @@ impl Clone for Lease {
             sched: self.sched.clone(),
             bytes: Cell::new(self.bytes.get()),
         }
+    }
+}
+
+impl Drop for Sched {
+    fn drop(&mut self) {
+        let total = self.memory.held.get();
+        assert!(self.held.get() <= total, "a shell held more than its budget holds");
+        self.memory.held.set(total - self.held.get());
     }
 }
 
