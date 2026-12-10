@@ -86,6 +86,73 @@ const THROTTLED_WAIT: Duration = Duration::from_secs(180);
 const CACHE_LIFETIME: Duration = Duration::from_secs(5 * 60);
 const HOUR_CACHE_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+fn utf16_units(bytes: &[u8]) -> usize {
+    use core::arch::wasm32::*;
+
+    #[inline(always)]
+    fn load16(c: &[u8; 16]) -> v128 {
+        u64x2(
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+            u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+        )
+    }
+
+    let cont_mask = u8x16_splat(0xC0);
+    let cont_val = u8x16_splat(0x80);
+    let four_min = u8x16_splat(0xF0);
+
+    let mut continuations = 0_usize;
+    let mut four = 0_usize;
+
+    let (blocks, after_blocks) = bytes.as_chunks::<64>();
+    for block in blocks {
+        let (lanes, _) = block.as_chunks::<16>();
+        let v0 = load16(&lanes[0]);
+        let v1 = load16(&lanes[1]);
+        let v2 = load16(&lanes[2]);
+        let v3 = load16(&lanes[3]);
+        let any_non_ascii = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+        if i8x16_bitmask(any_non_ascii) == 0 {
+            continue;
+        }
+        for v in [v0, v1, v2, v3] {
+            let is_cont = u8x16_eq(v128_and(v, cont_mask), cont_val);
+            let is_four = u8x16_ge(v, four_min);
+            continuations += u8x16_bitmask(is_cont).count_ones() as usize;
+            four += u8x16_bitmask(is_four).count_ones() as usize;
+        }
+    }
+
+    let (chunks, mut rem) = after_blocks.as_chunks::<16>();
+    for chunk in chunks {
+        let v = load16(chunk);
+        if i8x16_bitmask(v) == 0 {
+            continue;
+        }
+        let is_cont = u8x16_eq(v128_and(v, cont_mask), cont_val);
+        let is_four = u8x16_ge(v, four_min);
+        continuations += u8x16_bitmask(is_cont).count_ones() as usize;
+        four += u8x16_bitmask(is_four).count_ones() as usize;
+    }
+    if let Some((word, rest)) = rem.split_first_chunk::<8>() {
+        const HIGH: u64 = 0x8080_8080_8080_8080;
+        let word = u64::from_le_bytes(*word);
+        if word & HIGH != 0 {
+            continuations += (word & !(word << 1) & HIGH).count_ones() as usize;
+            four += (word & (word << 1) & (word << 2) & (word << 3) & HIGH).count_ones() as usize;
+        }
+        rem = rest;
+    }
+    for &byte in rem {
+        continuations += usize::from(byte & 0xC0 == 0x80);
+        four += usize::from(byte >= 0xF0);
+    }
+
+    bytes.len() - continuations + four
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 fn utf16_units(bytes: &[u8]) -> usize {
     const HIGH: u64 = 0x8080_8080_8080_8080;
     let mut words = bytes.chunks_exact(8);

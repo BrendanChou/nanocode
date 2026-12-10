@@ -49,20 +49,17 @@ pub fn cut(bytes: &[u8]) -> usize {
     let max = bytes.len().min(CHUNK_MAX);
     let normal = bytes.len().min(CHUNK_AVG);
     let mut hash = 0_u64;
-    let mut index = CHUNK_MIN;
-    while index < normal {
-        hash = (hash << 1).wrapping_add(GEAR[usize::from(bytes[index])]);
+    for (offset, &byte) in bytes[CHUNK_MIN..normal].iter().enumerate() {
+        hash = (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
         if hash & MASK_SMALL == 0 {
-            return index + 1;
+            return CHUNK_MIN + offset + 1;
         }
-        index += 1;
     }
-    while index < max {
-        hash = (hash << 1).wrapping_add(GEAR[usize::from(bytes[index])]);
+    for (offset, &byte) in bytes[normal..max].iter().enumerate() {
+        hash = (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
         if hash & MASK_LARGE == 0 {
-            return index + 1;
+            return normal + offset + 1;
         }
-        index += 1;
     }
     max
 }
@@ -166,7 +163,7 @@ impl ContentIndex {
 
     pub(crate) fn whole_sorted(&self) -> Vec<(Hash, At)> {
         let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(hash, at)| (*hash, *at)).collect();
-        whole.sort_unstable_by_key(|(hash, _)| hash_order(hash));
+        nanocode_sync::sort::sort_unstable_by(&mut whole, |a, b| a.0.cmp(&b.0));
         whole
     }
 
@@ -177,7 +174,7 @@ impl ContentIndex {
             .filter(|hash| keep(hash))
             .copied()
             .collect();
-        chunks.sort_unstable_by_key(hash_order);
+        nanocode_sync::sort::sort_unstable_by(&mut chunks, Ord::cmp);
         chunks
     }
 
@@ -195,12 +192,4 @@ impl ContentIndex {
         self.whole.len() * (size_of::<Hash>() + size_of::<At>())
             + self.chunks.len() * size_of::<Hash>()
     }
-}
-
-pub(crate) fn hash_order(hash: &Hash) -> (u128, u128) {
-    let (high, low) = hash.split_at(16);
-    (
-        u128::from_be_bytes(high.try_into().expect("a hash's first half is 16 bytes")),
-        u128::from_be_bytes(low.try_into().expect("a hash's second half is 16 bytes")),
-    )
 }

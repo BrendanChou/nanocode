@@ -53,11 +53,47 @@ pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
         return write_raw(out, literals);
     }
     let mut counts = [0_u32; SYMBOLS];
-    for &byte in literals {
-        counts[usize::from(byte)] += 1;
+    let mut max_symbol = 0_usize;
+    let mut most = 0_u32;
+    if size >= 1024 {
+        let mut c0 = [0_u32; SYMBOLS];
+        let mut c1 = [0_u32; SYMBOLS];
+        let mut c2 = [0_u32; SYMBOLS];
+        let mut c3 = [0_u32; SYMBOLS];
+        let (chunks, rem) = literals.as_chunks::<4>();
+        for chunk in chunks {
+            c0[usize::from(chunk[0])] += 1;
+            c1[usize::from(chunk[1])] += 1;
+            c2[usize::from(chunk[2])] += 1;
+            c3[usize::from(chunk[3])] += 1;
+        }
+        for &byte in rem {
+            c0[usize::from(byte)] += 1;
+        }
+        for i in 0..SYMBOLS {
+            let count = c0[i] + c1[i] + c2[i] + c3[i];
+            counts[i] = count;
+            if count > 0 {
+                max_symbol = i;
+                if count > most {
+                    most = count;
+                }
+            }
+        }
+    } else {
+        for &byte in literals {
+            counts[usize::from(byte)] += 1;
+        }
+        for (i, &count) in counts.iter().enumerate() {
+            if count > 0 {
+                max_symbol = i;
+                if count > most {
+                    most = count;
+                }
+            }
+        }
     }
-    let max_symbol = counts.iter().rposition(|&n| n > 0).unwrap_or(0);
-    let most = *counts.iter().max().unwrap_or(&0) as usize;
+    let most = most as usize;
     if most == size {
         write_header(out, RLE, size);
         out.push(literals[0]);
@@ -96,7 +132,7 @@ pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
                             .copy_from_slice(&stream.to_le_bytes());
                     }
                 }
-                assert_eq!(literals.chunks(segment).count(), STREAMS);
+                debug_assert_eq!(literals.chunks(segment).count(), STREAMS);
             }
             let compressed = out.len() - start - header_size;
             if compressed + (size >> GAIN_SHIFT) + GAIN_MIN < size {
@@ -135,7 +171,7 @@ pub(crate) fn write(out: &mut Vec<u8>, literals: &[u8], huffman: &mut Huffman) {
                 out[jump + 2 * index..jump + 2 * index + 2].copy_from_slice(&stream.to_le_bytes());
             }
         }
-        assert_eq!(literals.chunks(segment).count(), STREAMS);
+        debug_assert_eq!(literals.chunks(segment).count(), STREAMS);
     }
     let compressed = out.len() - start - header_size;
     if compressed + (size >> GAIN_SHIFT) + GAIN_MIN >= size {

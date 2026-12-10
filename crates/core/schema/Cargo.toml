@@ -10,13 +10,18 @@ description = "Portable JSON Schema validation for Nanocode output contracts"
 autotests = false
 autobenches = false
 
+[features]
+default = ["format-idna", "unicode-regex"]
+format-idna = ["dep:unicode-normalization"]
+unicode-regex = ["dep:nanocode-compression"]
+
 [dependencies]
-nanocode-compression.workspace = true
+nanocode-compression = { workspace = true, optional = true }
 nanocode-sys.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 nanocode-url.workspace = true
-unicode-normalization.workspace = true
+unicode-normalization = { workspace = true, optional = true }
 memchr.workspace = true
 
 [build-dependencies]

@@ -183,7 +183,7 @@ impl Pages {
 
     #[must_use]
     pub fn finished(mut self) -> Option<Self> {
-        self.parts.sort_by_key(|(at, _, _)| *at);
+        crate::sort::sort_unstable_by(&mut self.parts, |a, b| a.0.cmp(&b.0));
         let mut next = 0;
         for (at, len, _) in &self.parts {
             if *at != next {

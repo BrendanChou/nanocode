@@ -3645,7 +3645,7 @@ impl ClaudeClient {
                     );
                     continue;
                 }
-                credentials.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+                nanocode_sync::sort::insertion_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
                 for credential in &credentials {
                     body = body.replace(credential, "[redacted]");
                 }
@@ -3656,7 +3656,7 @@ impl ClaudeClient {
                     should_retry,
                 });
             }
-            credentials.sort_unstable_by_key(|value| std::cmp::Reverse(value.len()));
+            nanocode_sync::sort::insertion_by(&mut credentials, |a, b| b.len().cmp(&a.len()));
             return Ok((response, credentials));
         }
     }
@@ -4916,7 +4916,7 @@ impl PreparedWire {
                 .iter()
                 .map(|span| (span.range.clone(), wire_plan::Kind::Tools)),
         );
-        cuts.sort_by_key(|(range, _)| range.start);
+        nanocode_sync::sort::insertion_by(&mut cuts, |a, b| a.0.start.cmp(&b.0.start));
         let mut pieces = Vec::with_capacity(cuts.len() * 2 + 1);
         let mut from = 0;
         for (range, kind) in cuts {

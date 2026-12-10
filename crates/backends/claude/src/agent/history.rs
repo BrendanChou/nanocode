@@ -1037,7 +1037,7 @@ fn result_splices(json: &str, blocks_list: &[usize]) -> Option<Arc<[Splice]>> {
             with: CLEARED_JSON,
         });
     }
-    splices.sort_by_key(|splice| splice.start);
+    nanocode_sync::sort::insertion_by(&mut splices, |a, b| a.start.cmp(&b.start));
     Some(splices.into())
 }
 

@@ -15,6 +15,7 @@ mod output;
 mod regex;
 mod root;
 mod roots;
+#[cfg(feature = "format-idna")]
 mod unicode;
 mod uri;
 mod util;

@@ -706,12 +706,49 @@ fn write_frame_header(out: &mut Vec<u8>, size: u64, window_log: u32, single_segm
     }
 }
 
+#[inline]
+fn is_rle(raw: &[u8]) -> bool {
+    if raw.len() <= 1 || raw[0] != raw[1] {
+        return false;
+    }
+    let first = raw[0];
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    {
+        use core::arch::wasm32::{u64x2, u8x16_all_true, u8x16_eq, u8x16_splat};
+        let splat = u8x16_splat(first);
+        let (chunks, rem) = raw.as_chunks::<16>();
+        for chunk in chunks {
+            let lo = u64::from_ne_bytes([
+                chunk[0], chunk[1], chunk[2], chunk[3], chunk[4], chunk[5], chunk[6], chunk[7],
+            ]);
+            let hi = u64::from_ne_bytes([
+                chunk[8], chunk[9], chunk[10], chunk[11], chunk[12], chunk[13], chunk[14],
+                chunk[15],
+            ]);
+            if !u8x16_all_true(u8x16_eq(u64x2(lo, hi), splat)) {
+                return false;
+            }
+        }
+        rem.iter().all(|&b| b == first)
+    }
+    #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
+    {
+        let splat = u64::from_ne_bytes([first; 8]);
+        let (chunks, rem) = raw.as_chunks::<8>();
+        for chunk in chunks {
+            if u64::from_ne_bytes(*chunk) != splat {
+                return false;
+            }
+        }
+        rem.iter().all(|&b| b == first)
+    }
+}
+
 struct Encoder {
     matcher: Matcher,
     emitter: Emitter,
     sequences: SequenceCoder,
     huffman: Huffman,
-    block: Vec<u8>,
 }
 
 impl Encoder {
@@ -727,7 +764,6 @@ impl Encoder {
             emitter: Emitter::new(block_max),
             sequences: SequenceCoder::default(),
             huffman: Huffman::default(),
-            block: Vec::with_capacity(block_max),
         };
         encoder.emitter.reset();
         encoder.sequences.reset();
@@ -748,7 +784,7 @@ impl Encoder {
 
     fn block(&mut self, out: &mut Vec<u8>, data: &[u8], start: usize, end: usize, last: bool) {
         let raw = &data[start..end];
-        if raw.len() > 1 && raw.iter().all(|&byte| byte == raw[0]) {
+        if is_rle(raw) {
             write_block_header(out, last, BlockType::Rle, raw.len());
             out.push(raw[0]);
             return;
@@ -757,29 +793,31 @@ impl Encoder {
         self.emitter.literals.clear();
         self.emitter.sequences.clear();
         self.matcher.block(data, start, end, &mut self.emitter);
-        let covered: usize = self.emitter.literals.len()
-            + self
-                .emitter
-                .sequences
-                .iter()
-                .map(|sequence| sequence.match_length as usize)
-                .sum::<usize>();
-        assert_eq!(
-            covered,
+        debug_assert_eq!(
+            self.emitter.literals.len()
+                + self
+                    .emitter
+                    .sequences
+                    .iter()
+                    .map(|sequence| sequence.match_length as usize)
+                    .sum::<usize>(),
             raw.len(),
             "a block's literals and matches cover it exactly"
         );
-        assert!(self.emitter.sequences.len() <= BLOCK_SIZE_MAX / MATCH_MIN);
-        self.block.clear();
-        literals::write(&mut self.block, &self.emitter.literals, &mut self.huffman);
-        self.sequences
-            .write(&mut self.block, &self.emitter.sequences);
-        if self.block.len() < raw.len() {
-            write_block_header(out, last, BlockType::Compressed, self.block.len());
-            out.extend_from_slice(&self.block);
+        debug_assert!(self.emitter.sequences.len() <= BLOCK_SIZE_MAX / MATCH_MIN);
+        let header_pos = out.len();
+        let body_start = header_pos + BLOCK_HEADER_SIZE;
+        out.resize(body_start, 0);
+        literals::write(out, &self.emitter.literals, &mut self.huffman);
+        self.sequences.write(out, &self.emitter.sequences);
+        let compressed_len = out.len() - body_start;
+        if compressed_len < raw.len() {
+            let header = encode_block_header(last, BlockType::Compressed, compressed_len);
+            out[header_pos..body_start].copy_from_slice(&header);
             self.sequences.commit();
             self.huffman.commit();
         } else {
+            out.truncate(header_pos);
             write_block_header(out, last, BlockType::Raw, raw.len());
             out.extend_from_slice(raw);
             self.emitter.repeats = repeats;
@@ -787,7 +825,7 @@ impl Encoder {
     }
 }
 
-fn write_block_header(out: &mut Vec<u8>, last: bool, kind: BlockType, size: usize) {
+fn encode_block_header(last: bool, kind: BlockType, size: usize) -> [u8; BLOCK_HEADER_SIZE] {
     assert!(
         size <= BLOCK_SIZE_MAX,
         "a block holds at most {BLOCK_SIZE_MAX} bytes"
@@ -798,5 +836,10 @@ fn write_block_header(out: &mut Vec<u8>, last: bool, kind: BlockType, size: usiz
         BlockType::Compressed => 2,
     };
     let header = u32::from(last) | (kind << 1) | ((size as u32) << 3);
-    out.extend_from_slice(&header.to_le_bytes()[..BLOCK_HEADER_SIZE]);
+    let bytes = header.to_le_bytes();
+    [bytes[0], bytes[1], bytes[2]]
+}
+
+fn write_block_header(out: &mut Vec<u8>, last: bool, kind: BlockType, size: usize) {
+    out.extend_from_slice(&encode_block_header(last, kind, size));
 }

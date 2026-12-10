@@ -1,7 +1,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
-use nanocode_digest::Blake3;
+use nanocode_digest::blake3;
 use nanocode_machine::{Illegal, Machine, machine};
 
 use crate::content::{At, ContentIndex};
@@ -209,6 +209,7 @@ struct Pending {
     rows: Vec<ChunkRow>,
     cost: u64,
     rounds: u64,
+    shifted: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -218,6 +219,8 @@ struct Sending {
     templates: Vec<Hash>,
     then: Turn,
     cost: u64,
+    index_valid: bool,
+    compaction_index: Option<ContentIndex>,
 }
 
 #[derive(Debug)]
@@ -241,12 +244,15 @@ const fn retains_turn(live: &LiveContext) -> bool {
 
 #[must_use]
 pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: u64) -> Key {
-    let mut hasher = Blake3::new();
-    for part in [session_key, epoch, turn, seq, call, block] {
-        hasher.update(&part.to_le_bytes());
-    }
+    let mut buf = [0_u8; 48];
+    buf[0..8].copy_from_slice(&session_key.to_le_bytes());
+    buf[8..16].copy_from_slice(&epoch.to_le_bytes());
+    buf[16..24].copy_from_slice(&turn.to_le_bytes());
+    buf[24..32].copy_from_slice(&seq.to_le_bytes());
+    buf[32..40].copy_from_slice(&call.to_le_bytes());
+    buf[40..48].copy_from_slice(&block.to_le_bytes());
     let mut key = [0; ID_BYTES];
-    key.copy_from_slice(&hasher.finalize().as_bytes()[..ID_BYTES]);
+    key.copy_from_slice(&blake3(&buf).as_bytes()[..ID_BYTES]);
     key
 }
 
@@ -709,8 +715,9 @@ impl Writer {
             rows,
             cost: 0,
             rounds: 0,
+            shifted: false,
         };
-        self.send(Kind::Compaction, then)
+        self.send_with_index(Kind::Compaction, then, Some(index))
     }
 
     pub fn predict_epoch(&mut self, epoch: Option<u64>) {
@@ -718,6 +725,15 @@ impl Writer {
     }
 
     fn send(&mut self, kind: Kind, then: Turn) -> Result<&Encoded, WriterError> {
+        self.send_with_index(kind, then, None)
+    }
+
+    fn send_with_index(
+        &mut self,
+        kind: Kind,
+        then: Turn,
+        compaction_index: Option<ContentIndex>,
+    ) -> Result<&Encoded, WriterError> {
         let head = self.live.head();
         let header = Header {
             kind,
@@ -726,10 +742,12 @@ impl Writer {
             turn: self.ordinal,
         };
         let mut pending = std::mem::take(&mut self.pending);
+        let mut index_valid = !pending.shifted;
         if sim::mutated(Mutation::EntryRewritten)
             && let Some(previous) = self.previous.clone()
         {
             pending.entries.insert(0, previous);
+            index_valid = false;
         }
         let mut templates = Vec::new();
         for entry in &pending.entries {
@@ -754,6 +772,8 @@ impl Writer {
                 templates,
                 then,
                 cost: pending.cost,
+                index_valid,
+                compaction_index,
             })
             .gate)
     }
@@ -767,6 +787,9 @@ impl Writer {
                 ..sending.gate.header.clone()
             };
             if header != sending.gate.header {
+                if header.seq != sending.gate.header.seq {
+                    sending.index_valid = false;
+                }
                 let chunks = sending.gate.plain_chunks().to_vec();
                 sending.gate = encode(
                     self.session.key(),
@@ -798,6 +821,8 @@ impl Writer {
             templates,
             then,
             cost,
+            index_valid,
+            compaction_index,
         }) = self.sending.take()
         else {
             return Err(WriterError::NotSending);
@@ -810,6 +835,8 @@ impl Writer {
                 templates,
                 then,
                 cost,
+                index_valid,
+                compaction_index,
             });
             return Err(WriterError::Seq {
                 expected,
@@ -832,8 +859,15 @@ impl Writer {
             })
             .collect();
         self.previous = decoded.entries.last().cloned();
-        self.live
-            .apply_stored(decoded, stored_bytes.unwrap_or(gate.bytes.len() as u64))?;
+        let stored = stored_bytes.unwrap_or(gate.bytes.len() as u64);
+        if index_valid {
+            self.live.apply_stored_inner(decoded, stored, false)?;
+            if let Some(index) = compaction_index {
+                self.live.set_index(index);
+            }
+        } else {
+            self.live.apply_stored_inner(decoded, stored, true)?;
+        }
         self.live.claimed(head);
         self.turn = then;
         Ok(Committed {
@@ -872,6 +906,7 @@ impl Writer {
         }
         self.pending.entries.splice(0..0, entries);
         self.pending.rows.splice(0..0, rows);
+        self.pending.shifted = true;
         Ok(())
     }
 

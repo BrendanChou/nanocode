@@ -578,18 +578,68 @@ fn expr_is_missing(field: &Field, cattrs: &attr::Container) -> Fragment {
 
     let name = field.attrs.name().deserialize_name();
     match field.attrs.deserialize_with() {
-        None => {
+        None if !is_definitely_required(field.ty) => {
             let span = field.original.span();
             let func = quote_spanned!(span=> _serde::#private::de::missing_field);
             quote_expr! {
                 #func(#name)?
             }
         }
-        Some(_) => {
+        _ => {
             quote_expr! {
                 return _serde::#private::Err(<__A::Error as _serde::de::Error>::missing_field(#name))
             }
         }
+    }
+}
+
+fn is_definitely_required(ty: &syntax::Type) -> bool {
+    match ungroup(ty) {
+        syntax::Type::Path(ty) if ty.qself.is_none() => {
+            if let Some(ident) = ty.path.get_ident() {
+                matches!(
+                    ident.to_string().as_str(),
+                    "bool"
+                        | "char"
+                        | "u8"
+                        | "u16"
+                        | "u32"
+                        | "u64"
+                        | "u128"
+                        | "usize"
+                        | "i8"
+                        | "i16"
+                        | "i32"
+                        | "i64"
+                        | "i128"
+                        | "isize"
+                        | "f32"
+                        | "f64"
+                        | "String"
+                )
+            } else {
+                ty.path.leading_colon.is_none()
+                    && ty.path.segments.len() == 1
+                    && matches!(
+                        ty.path.segments[0].ident.to_string().as_str(),
+                        "Vec" | "HashMap" | "BTreeMap" | "HashSet" | "BTreeSet"
+                    )
+            }
+        }
+        syntax::Type::Reference(_) => true,
+        _ => false,
+    }
+}
+
+fn expecting_expr(explicit: Option<&str>, default: &str, wasm_short: &str) -> Tokens {
+    match explicit {
+        Some(text) => quote!(#text),
+        None => quote!({
+            #[cfg(target_family = "wasm")]
+            { #wasm_short }
+            #[cfg(not(target_family = "wasm"))]
+            { #default }
+        }),
     }
 }
 

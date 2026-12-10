@@ -43,13 +43,14 @@ pub(super) fn deserialize(
             quote!(#construct::#variant_ident)
         }
     };
-    let expecting = match form {
+    let default_expecting = match form {
         TupleForm::Tuple => format!("tuple struct {}", params.type_name()),
         TupleForm::ExternallyTagged(variant_ident) | TupleForm::Untagged(variant_ident) => {
             format!("tuple variant {}::{}", params.type_name(), variant_ident)
         }
     };
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let expecting = cattrs.expecting().unwrap_or(&default_expecting);
+    let expecting_expr = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "tuple");
 
     let nfields = fields.len();
 
@@ -109,7 +110,7 @@ pub(super) fn deserialize(
             type Value = #this_type #ty_generics;
 
             fn expecting(&self, __formatter: &mut _serde::#private::Formatter) -> _serde::#private::fmt::Result {
-                _serde::#private::Formatter::write_str(__formatter, #expecting)
+                _serde::#private::Formatter::write_str(__formatter, #expecting_expr)
             }
 
             #visit_newtype_struct

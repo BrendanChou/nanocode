@@ -30,6 +30,7 @@ mod shared;
 #[doc(hidden)]
 pub mod sim;
 pub mod sink;
+pub mod sort;
 mod spine;
 #[cfg(not(target_family = "wasm"))]
 mod splice;

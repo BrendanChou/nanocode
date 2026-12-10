@@ -202,68 +202,51 @@ fn decompress_4x1_using_dtable(dst: &mut [u8], src: &[u8], dtable: &DTableX1) ->
     let mut bit_d2 = BitDStream::new(&src[istart2..istart3])?;
     let mut bit_d3 = BitDStream::new(&src[istart3..istart4])?;
     let mut bit_d4 = BitDStream::new(&src[istart4..])?;
-    let op_start2 = segment_size;
-    let op_start3 = op_start2 + segment_size;
-    let op_start4 = op_start3 + segment_size;
-    if op_start4 > dst.len() {
+    if segment_size * 3 > dst.len() {
         return Err(Error::Corruption("Huff0 4X segment starts past the output"));
     }
-    let olimit = dst.len().saturating_sub(3);
-    let mut op1 = 0usize;
-    let mut op2 = op_start2;
-    let mut op3 = op_start3;
-    let mut op4 = op_start4;
+    let (d1, rest) = dst.split_at_mut(segment_size);
+    let (d2, rest) = rest.split_at_mut(segment_size);
+    let (d3, d4) = rest.split_at_mut(segment_size);
+    let mut op = 0usize;
     let mut end_signal = true;
     let table_log = dtable.table_log as u32;
-    while end_signal && op4 < olimit {
-        dst[op1] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
-        op1 += 1;
-        dst[op2] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
-        op2 += 1;
-        dst[op3] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
-        op3 += 1;
-        dst[op4] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
-        op4 += 1;
-        dst[op1] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
-        op1 += 1;
-        dst[op2] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
-        op2 += 1;
-        dst[op3] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
-        op3 += 1;
-        dst[op4] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
-        op4 += 1;
-        dst[op1] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
-        op1 += 1;
-        dst[op2] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
-        op2 += 1;
-        dst[op3] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
-        op3 += 1;
-        dst[op4] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
-        op4 += 1;
-        dst[op1] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
-        op1 += 1;
-        dst[op2] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
-        op2 += 1;
-        dst[op3] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
-        op3 += 1;
-        dst[op4] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
-        op4 += 1;
+    let d4_len = d4.len();
+    while end_signal && op + 4 <= d4_len {
+        let c1 = &mut d1[op..op + 4];
+        let c2 = &mut d2[op..op + 4];
+        let c3 = &mut d3[op..op + 4];
+        let c4 = &mut d4[op..op + 4];
+        c1[0] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
+        c2[0] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
+        c3[0] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
+        c4[0] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
+        c1[1] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
+        c2[1] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
+        c3[1] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
+        c4[1] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
+        c1[2] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
+        c2[2] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
+        c3[2] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
+        c4[2] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
+        c1[3] = decode_symbol_x1(&mut bit_d1, &dtable.entries, table_log);
+        c2[3] = decode_symbol_x1(&mut bit_d2, &dtable.entries, table_log);
+        c3[3] = decode_symbol_x1(&mut bit_d3, &dtable.entries, table_log);
+        c4[3] = decode_symbol_x1(&mut bit_d4, &dtable.entries, table_log);
+        op += 4;
         end_signal &= bit_d1.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d2.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d3.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d4.reload_fast() == BitDStreamStatus::Unfinished;
     }
-    if op1 > op_start2 || op2 > op_start3 || op3 > op_start4 {
-        return Err(Error::Corruption("Huff0 segment overrun"));
-    }
-    op1 = decode_stream_x1(dst, op1, &mut bit_d1, op_start2, &dtable.entries, table_log);
-    op2 = decode_stream_x1(dst, op2, &mut bit_d2, op_start3, &dtable.entries, table_log);
-    op3 = decode_stream_x1(dst, op3, &mut bit_d3, op_start4, &dtable.entries, table_log);
-    op4 = decode_stream_x1(dst, op4, &mut bit_d4, dst.len(), &dtable.entries, table_log);
-    debug_assert_eq!(op1, op_start2);
-    debug_assert_eq!(op2, op_start3);
-    debug_assert_eq!(op3, op_start4);
-    debug_assert_eq!(op4, dst.len());
+    let op1 = decode_stream_x1(d1, op, &mut bit_d1, d1.len(), &dtable.entries, table_log);
+    let op2 = decode_stream_x1(d2, op, &mut bit_d2, d2.len(), &dtable.entries, table_log);
+    let op3 = decode_stream_x1(d3, op, &mut bit_d3, d3.len(), &dtable.entries, table_log);
+    let op4 = decode_stream_x1(d4, op, &mut bit_d4, d4.len(), &dtable.entries, table_log);
+    debug_assert_eq!(op1, d1.len());
+    debug_assert_eq!(op2, d2.len());
+    debug_assert_eq!(op3, d3.len());
+    debug_assert_eq!(op4, d4.len());
     if !bit_d1.end_of_stream()
         || !bit_d2.end_of_stream()
         || !bit_d3.end_of_stream()
@@ -630,60 +613,55 @@ fn decompress_4x2_using_dtable(dst: &mut [u8], src: &[u8], dtable: &DTableX2) ->
     let mut bit_d2 = BitDStream::new(&src[istart2..istart3])?;
     let mut bit_d3 = BitDStream::new(&src[istart3..istart4])?;
     let mut bit_d4 = BitDStream::new(&src[istart4..])?;
-    let op_start2 = segment_size;
-    let op_start3 = op_start2 + segment_size;
-    let op_start4 = op_start3 + segment_size;
-    if op_start4 > dst.len() {
+    if segment_size * 3 > dst.len() {
         return Err(Error::Corruption("Huff0 4X segment starts past the output"));
     }
+    let (d1, rest) = dst.split_at_mut(segment_size);
+    let (d2, rest) = rest.split_at_mut(segment_size);
+    let (d3, d4) = rest.split_at_mut(segment_size);
     let mut op1 = 0usize;
-    let mut op2 = op_start2;
-    let mut op3 = op_start3;
-    let mut op4 = op_start4;
+    let mut op2 = 0usize;
+    let mut op3 = 0usize;
+    let mut op4 = 0usize;
     let mut end_signal = true;
     let table_log = dtable.table_log as u32;
     let table = &dtable.entries[..1usize << table_log];
     let width = CONTAINER_BYTES;
     while end_signal
-        && op1 + width <= op_start2
-        && op2 + width <= op_start3
-        && op3 + width <= op_start4
-        && op4 + width <= dst.len()
+        && op1 + width <= d1.len()
+        && op2 + width <= d2.len()
+        && op3 + width <= d3.len()
+        && op4 + width <= d4.len()
     {
-        {
-            op1 += decode_symbol_x2(dst, op1, &mut bit_d1, table, table_log);
-            op2 += decode_symbol_x2(dst, op2, &mut bit_d2, table, table_log);
-            op3 += decode_symbol_x2(dst, op3, &mut bit_d3, table, table_log);
-            op4 += decode_symbol_x2(dst, op4, &mut bit_d4, table, table_log);
-            op1 += decode_symbol_x2(dst, op1, &mut bit_d1, table, table_log);
-            op2 += decode_symbol_x2(dst, op2, &mut bit_d2, table, table_log);
-            op3 += decode_symbol_x2(dst, op3, &mut bit_d3, table, table_log);
-            op4 += decode_symbol_x2(dst, op4, &mut bit_d4, table, table_log);
-            op1 += decode_symbol_x2(dst, op1, &mut bit_d1, table, table_log);
-            op2 += decode_symbol_x2(dst, op2, &mut bit_d2, table, table_log);
-            op3 += decode_symbol_x2(dst, op3, &mut bit_d3, table, table_log);
-            op4 += decode_symbol_x2(dst, op4, &mut bit_d4, table, table_log);
-            op1 += decode_symbol_x2(dst, op1, &mut bit_d1, table, table_log);
-            op2 += decode_symbol_x2(dst, op2, &mut bit_d2, table, table_log);
-            op3 += decode_symbol_x2(dst, op3, &mut bit_d3, table, table_log);
-            op4 += decode_symbol_x2(dst, op4, &mut bit_d4, table, table_log);
-        }
+        op1 += decode_symbol_x2(d1, op1, &mut bit_d1, table, table_log);
+        op2 += decode_symbol_x2(d2, op2, &mut bit_d2, table, table_log);
+        op3 += decode_symbol_x2(d3, op3, &mut bit_d3, table, table_log);
+        op4 += decode_symbol_x2(d4, op4, &mut bit_d4, table, table_log);
+        op1 += decode_symbol_x2(d1, op1, &mut bit_d1, table, table_log);
+        op2 += decode_symbol_x2(d2, op2, &mut bit_d2, table, table_log);
+        op3 += decode_symbol_x2(d3, op3, &mut bit_d3, table, table_log);
+        op4 += decode_symbol_x2(d4, op4, &mut bit_d4, table, table_log);
+        op1 += decode_symbol_x2(d1, op1, &mut bit_d1, table, table_log);
+        op2 += decode_symbol_x2(d2, op2, &mut bit_d2, table, table_log);
+        op3 += decode_symbol_x2(d3, op3, &mut bit_d3, table, table_log);
+        op4 += decode_symbol_x2(d4, op4, &mut bit_d4, table, table_log);
+        op1 += decode_symbol_x2(d1, op1, &mut bit_d1, table, table_log);
+        op2 += decode_symbol_x2(d2, op2, &mut bit_d2, table, table_log);
+        op3 += decode_symbol_x2(d3, op3, &mut bit_d3, table, table_log);
+        op4 += decode_symbol_x2(d4, op4, &mut bit_d4, table, table_log);
         end_signal &= bit_d1.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d2.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d3.reload_fast() == BitDStreamStatus::Unfinished;
         end_signal &= bit_d4.reload_fast() == BitDStreamStatus::Unfinished;
     }
-    if op1 > op_start2 || op2 > op_start3 || op3 > op_start4 {
-        return Err(Error::Corruption("Huff0 segment overrun"));
-    }
-    op1 = decode_stream_x2(dst, op1, &mut bit_d1, op_start2, table, table_log);
-    op2 = decode_stream_x2(dst, op2, &mut bit_d2, op_start3, table, table_log);
-    op3 = decode_stream_x2(dst, op3, &mut bit_d3, op_start4, table, table_log);
-    op4 = decode_stream_x2(dst, op4, &mut bit_d4, dst.len(), table, table_log);
-    debug_assert_eq!(op1, op_start2);
-    debug_assert_eq!(op2, op_start3);
-    debug_assert_eq!(op3, op_start4);
-    debug_assert_eq!(op4, dst.len());
+    op1 = decode_stream_x2(d1, op1, &mut bit_d1, d1.len(), table, table_log);
+    op2 = decode_stream_x2(d2, op2, &mut bit_d2, d2.len(), table, table_log);
+    op3 = decode_stream_x2(d3, op3, &mut bit_d3, d3.len(), table, table_log);
+    op4 = decode_stream_x2(d4, op4, &mut bit_d4, d4.len(), table, table_log);
+    debug_assert_eq!(op1, d1.len());
+    debug_assert_eq!(op2, d2.len());
+    debug_assert_eq!(op3, d3.len());
+    debug_assert_eq!(op4, d4.len());
     if !bit_d1.end_of_stream()
         || !bit_d2.end_of_stream()
         || !bit_d3.end_of_stream()

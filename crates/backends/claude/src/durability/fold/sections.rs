@@ -623,10 +623,7 @@ pub(super) fn render_spliced_direct(
         let start = slot.checked_sub(1).map_or(0, |prev| ends[prev] as usize);
         let end = *ends.get(slot)? as usize;
         let msg = plain.get(start..end)?;
-        if !thinking_kept
-            && (memchr::memmem::find(msg, br#""type":"thinking""#).is_some()
-                || memchr::memmem::find(msg, br#""type":"redacted_thinking""#).is_some())
-        {
+        if !thinking_kept && super::has_thinking_bytes(msg) {
             return None;
         }
         if !super::check_wire_message_role(msg, &mut prev_system, &mut has_system) {

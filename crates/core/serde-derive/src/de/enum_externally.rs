@@ -25,8 +25,8 @@ pub(super) fn deserialize(
     let delife = params.borrowed.de_lifetime();
 
     let type_name = cattrs.name().deserialize_name();
-    let expecting = format!("enum {}", params.type_name());
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let default_expecting = format!("enum {}", params.type_name());
+    let expecting = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "enum");
 
     let (variants_stmt, variant_visitor) = enum_::prepare_enum_variant_enum(variants);
 

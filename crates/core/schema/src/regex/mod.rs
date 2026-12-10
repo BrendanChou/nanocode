@@ -1,6 +1,7 @@
 mod machine;
 mod parse;
 mod program;
+#[cfg(feature = "unicode-regex")]
 mod properties;
 mod set;
 mod unicode;

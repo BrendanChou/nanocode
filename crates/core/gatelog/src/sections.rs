@@ -170,7 +170,7 @@ impl Section {
 
 #[must_use]
 pub fn seal_sections(session_key: u64, mut sections: Vec<Section>) -> Result<Vec<u8>, WireError> {
-    sections.sort_by_key(|section| section.kind);
+    nanocode_sync::sort::insertion_by(&mut sections, |a, b| a.kind.cmp(&b.kind));
     assert!(
         sections.windows(2).all(|pair| pair[0].kind < pair[1].kind),
         "a snapshot holds each section kind once"
@@ -715,7 +715,7 @@ pub fn seal_chunked(
     mut sections: Vec<Section>,
     prior: &Chunks,
 ) -> Result<Sealed, WireError> {
-    sections.sort_by_key(|section| section.kind);
+    nanocode_sync::sort::insertion_by(&mut sections, |a, b| a.kind.cmp(&b.kind));
     assert!(
         sections.windows(2).all(|pair| pair[0].kind < pair[1].kind),
         "a snapshot holds each section kind once"
@@ -984,6 +984,150 @@ pub struct Assembler {
     rows: Option<(std::sync::Arc<nanocode_sync::Rows>, Vec<u8>)>,
 }
 
+struct WholePlace {
+    kind: u8,
+    generation: u32,
+    seq: u32,
+    at: usize,
+    len: u64,
+    check: u64,
+    filled: bool,
+}
+
+enum WholeAssembling {
+    Empty,
+    Plain(Vec<u8>),
+    Chunked {
+        body: Vec<u8>,
+        places: Vec<WholePlace>,
+        chunks: Chunks,
+    },
+    Refused,
+    Unread,
+}
+
+/// Non-paging snapshot assembler that builds whole-body snapshots without pulling in
+/// `nanocode_sync::Pages`, `nanocode_sync::Rows`, or sorting machinery.
+pub struct WholeAssembler {
+    session_key: u64,
+    state: WholeAssembling,
+}
+
+#[derive(Debug)]
+pub struct WholeAssembled {
+    pub body: Vec<u8>,
+    pub chunks: Chunks,
+    pub verified: bool,
+}
+
+impl WholeAssembler {
+    #[must_use]
+    pub const fn new(session_key: u64) -> Self {
+        Self {
+            session_key,
+            state: WholeAssembling::Empty,
+        }
+    }
+
+    pub fn row(&mut self, key: &[u8], body: &[u8]) {
+        if key.is_empty() {
+            self.head(body);
+        } else {
+            self.chunk(key, body);
+        }
+    }
+
+    fn head(&mut self, head: &[u8]) {
+        self.state = match head.first() {
+            Some(&version) if version == crate::formats::CHUNKED_SNAPSHOT => {
+                match open_chunked_whole(self.session_key, head) {
+                    Ok((body, places, chunks)) => WholeAssembling::Chunked {
+                        body,
+                        places,
+                        chunks,
+                    },
+                    Err(WireError::Version(_)) => WholeAssembling::Unread,
+                    Err(_) => WholeAssembling::Refused,
+                }
+            }
+            _ => WholeAssembling::Plain(head.to_vec()),
+        };
+    }
+
+    fn chunk(&mut self, key: &[u8], bytes: &[u8]) {
+        let WholeAssembling::Chunked { body, places, .. } = &mut self.state else {
+            return;
+        };
+        let Some((kind, generation, seq)) = parse_chunk_key(key) else {
+            return;
+        };
+        let any_generation = crate::sim::mutated(crate::sim::Mutation::SnapshotChunkGeneration);
+        let Some(place) = places.iter_mut().find(|place| {
+            place.kind == kind
+                && place.seq == seq
+                && !place.filled
+                && (place.generation == generation || any_generation)
+        }) else {
+            return;
+        };
+        let checked = !crate::sim::mutated(crate::sim::Mutation::SnapshotChunkUnchecked);
+        if checked
+            && (bytes.len() as u64 != place.len || xxh64(bytes, self.session_key) != place.check)
+        {
+            self.state = WholeAssembling::Refused;
+            return;
+        }
+        let len = usize::try_from(place.len)
+            .unwrap_or(usize::MAX)
+            .min(bytes.len());
+        body[place.at..place.at + len].copy_from_slice(&bytes[..len]);
+        place.filled = true;
+    }
+
+    #[must_use]
+    pub fn finish(self) -> Option<WholeAssembled> {
+        match self.state {
+            WholeAssembling::Empty | WholeAssembling::Refused | WholeAssembling::Unread => None,
+            WholeAssembling::Plain(body) => Some(WholeAssembled {
+                body,
+                chunks: Chunks::default(),
+                verified: false,
+            }),
+            WholeAssembling::Chunked {
+                body,
+                places,
+                chunks,
+            } => {
+                let missing_ignored =
+                    crate::sim::mutated(crate::sim::Mutation::SnapshotChunkMissing);
+                if !missing_ignored && !places.iter().all(|place| place.filled) {
+                    return None;
+                }
+                Some(WholeAssembled {
+                    body,
+                    chunks,
+                    verified: true,
+                })
+            }
+        }
+    }
+
+    #[must_use]
+    pub const fn opened(&self) -> bool {
+        !matches!(self.state, WholeAssembling::Empty)
+    }
+
+    #[must_use]
+    pub const fn refused(&self) -> bool {
+        matches!(self.state, WholeAssembling::Refused | WholeAssembling::Unread)
+    }
+
+    #[must_use]
+    pub const fn unread(&self) -> bool {
+        matches!(self.state, WholeAssembling::Unread)
+    }
+}
+
 #[derive(Debug)]
 pub struct Assembled {
     pub body: Vec<u8>,
@@ -1202,8 +1346,29 @@ pub fn pages_sections() -> bool {
 }
 
 type Opened = (Vec<u8>, Vec<Place>, Chunks, Vec<(u8, nanocode_sync::Pages)>);
+type OpenedWhole = (Vec<u8>, Vec<WholePlace>, Chunks);
 
-fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, WireError> {
+struct ParsedPart<'a> {
+    kind: u8,
+    flags: u8,
+    codec: u8,
+    dictionary: [u8; 4],
+    front: &'a [u8],
+    chunks: Vec<Chunk>,
+    logical: usize,
+    tail_area: &'a [u8],
+}
+
+struct ParsedHead<'a> {
+    count: usize,
+    directory: usize,
+    generation: u32,
+    next: u32,
+    kinds: Vec<(u8, Vec<Chunk>)>,
+    parts: Vec<ParsedPart<'a>>,
+}
+
+fn parse_chunked_head(session_key: u64, head: &[u8]) -> Result<ParsedHead<'_>, WireError> {
     if !crate::formats::snapshot_reads(crate::formats::CHUNKED_SNAPSHOT) {
         return Err(WireError::Version(crate::formats::CHUNKED_SNAPSHOT));
     }
@@ -1254,16 +1419,16 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
     let mut next = 0_u32;
     for (kind, flags, codec, dictionary, inline) in entries {
         if flags & CHUNKED == 0 {
-            parts.push((
+            parts.push(ParsedPart {
                 kind,
                 flags,
                 codec,
                 dictionary,
-                inline,
-                Vec::new(),
-                inline.len(),
-                &[][..],
-            ));
+                front: inline,
+                chunks: Vec::new(),
+                logical: inline.len(),
+                tail_area: &[],
+            });
             continue;
         }
         let generation = u32::from_le_bytes(word::<4>(inline, 0)?);
@@ -1325,11 +1490,122 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
                 .copied()
                 .collect(),
         ));
-        parts.push((
-            kind, flags, codec, dictionary, front, chunks, logical, tail_area,
-        ));
+        parts.push(ParsedPart {
+            kind,
+            flags,
+            codec,
+            dictionary,
+            front,
+            chunks,
+            logical,
+            tail_area,
+        });
     }
-    let generation = generation_seen.unwrap_or(0);
+    Ok(ParsedHead {
+        count,
+        directory,
+        generation: generation_seen.unwrap_or(0),
+        next,
+        kinds,
+        parts,
+    })
+}
+
+fn open_chunked_whole(session_key: u64, head: &[u8]) -> Result<OpenedWhole, WireError> {
+    let ParsedHead {
+        count,
+        directory,
+        generation,
+        next,
+        kinds,
+        parts,
+    } = parse_chunked_head(session_key, head)?;
+    let total = parts
+        .iter()
+        .try_fold(directory + CHECK_BYTES, |sum, part| {
+            sum.checked_add(part.logical)
+        })
+        .ok_or(WireError::Truncated)?;
+    let mut body = Vec::with_capacity(total);
+    body.push(crate::formats::SECTIONED_SNAPSHOT);
+    body.push(u8::try_from(count).expect("a snapshot's section count fits u8"));
+    body.resize(directory + CHECK_BYTES, 0);
+    let mut places = Vec::new();
+    for (
+        index,
+        ParsedPart {
+            kind,
+            flags,
+            codec,
+            dictionary,
+            front,
+            chunks,
+            logical,
+            mut tail_area,
+        },
+    ) in parts.into_iter().enumerate()
+    {
+        let entry = &mut body[2 + index * ENTRY_BYTES..2 + (index + 1) * ENTRY_BYTES];
+        entry[0] = kind;
+        entry[1] = flags & OPTIONAL;
+        entry[2] = codec;
+        entry[3] = 0;
+        entry[4..8].copy_from_slice(&dictionary);
+        entry[8..16].copy_from_slice(&(logical as u64).to_le_bytes());
+        body.extend_from_slice(front);
+        for chunk in chunks {
+            if chunk.seq == TAIL_SEQ {
+                let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
+                let (tail, rest) = tail_area
+                    .split_at_checked(len)
+                    .ok_or(WireError::Truncated)?;
+                if xxh64(tail, session_key) != chunk.check {
+                    return Err(WireError::Checksum {
+                        stored: chunk.check,
+                        computed: xxh64(tail, session_key),
+                    });
+                }
+                body.extend_from_slice(tail);
+                tail_area = rest;
+                continue;
+            }
+            let len = usize::try_from(chunk.len).map_err(|_| WireError::Truncated)?;
+            places.push(WholePlace {
+                kind,
+                generation,
+                seq: chunk.seq,
+                at: body.len(),
+                len: chunk.len,
+                check: chunk.check,
+                filled: false,
+            });
+            body.resize(body.len() + len, 0);
+        }
+        if !tail_area.is_empty() {
+            return Err(WireError::Trailing(tail_area.len()));
+        }
+    }
+    Ok((
+        body,
+        places,
+        Chunks {
+            generation,
+            next,
+            kinds,
+            known: true,
+        },
+    ))
+}
+
+fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, WireError> {
+    let ParsedHead {
+        count,
+        directory,
+        generation,
+        next,
+        kinds,
+        parts,
+    } = parse_chunked_head(session_key, head)?;
     let pageable = |kind: u8, flags: u8, codec: u8| {
         paging
             && codec == RAW
@@ -1338,8 +1614,10 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
     };
     let total = parts
         .iter()
-        .filter(|part| !pageable(part.0, part.1, part.2))
-        .try_fold(directory + CHECK_BYTES, |sum, part| sum.checked_add(part.6))
+        .filter(|part| !pageable(part.kind, part.flags, part.codec))
+        .try_fold(directory + CHECK_BYTES, |sum, part| {
+            sum.checked_add(part.logical)
+        })
         .ok_or(WireError::Truncated)?;
     let mut body = Vec::with_capacity(total);
     body.push(crate::formats::SECTIONED_SNAPSHOT);
@@ -1347,8 +1625,19 @@ fn open_chunked(session_key: u64, head: &[u8], paging: bool) -> Result<Opened, W
     body.resize(directory + CHECK_BYTES, 0);
     let mut places = Vec::new();
     let mut pages = Vec::new();
-    for (index, (kind, flags, codec, dictionary, front, chunks, logical, mut tail_area)) in
-        parts.into_iter().enumerate()
+    for (
+        index,
+        ParsedPart {
+            kind,
+            flags,
+            codec,
+            dictionary,
+            front,
+            chunks,
+            logical,
+            mut tail_area,
+        },
+    ) in parts.into_iter().enumerate()
     {
         let paged = pageable(kind, flags, codec).then(|| {
             pages.push((kind, nanocode_sync::Pages::new(logical)));
@@ -1549,4 +1838,63 @@ fn refuses_broken_chunks(session_key: u64, sections: &[Section], sealed: &Sealed
         assembled_from(session_key, &sealed.head, &missing).is_none(),
         "gates_snapshot_chunk_missing: a chunked snapshot missing a chunk row restores"
     );
+}
+
+#[cfg(test)]
+mod whole_assembler_tests {
+    use super::*;
+
+    #[test]
+    fn whole_assembler_matches_assembler_and_rejects_broken_chunks() {
+        let session_key = 0x1234_5678_9abc_def0;
+        let payload = vec![0x5a_u8; 256 * 1024 + 123];
+        let mut section = Section::raw(WIRE_BODY, payload);
+        section.regions = vec![Region { start: 0, cut: None }];
+        let sections = vec![section];
+        let sealed = seal_chunked(session_key, sections, &Chunks::default())
+            .expect("chunked snapshot seals");
+        let rows: Vec<(Vec<u8>, Vec<u8>)> = sealed
+            .rows
+            .iter()
+            .map(|(k, v)| (k.clone(), v.read().into_owned()))
+            .collect();
+
+        let expected = assembled_from(session_key, &sealed.head, &rows)
+            .expect("Assembler::whole succeeds");
+
+        let mut whole = WholeAssembler::new(session_key);
+        whole.row(&[], &sealed.head);
+        for (k, v) in &rows {
+            whole.row(k, v);
+        }
+        let got = whole.finish().expect("WholeAssembler succeeds");
+        assert!(got.verified);
+        assert_eq!(got.body, expected);
+
+        // Corrupt chunk is rejected cleanly.
+        let mut flipped = rows.clone();
+        flipped[0].1[0] ^= 1;
+        let mut bad = WholeAssembler::new(session_key);
+        bad.row(&[], &sealed.head);
+        for (k, v) in &flipped {
+            bad.row(k, v);
+        }
+        assert!(bad.refused());
+        assert!(bad.finish().is_none());
+
+        // Missing chunk is rejected cleanly.
+        let mut missing = WholeAssembler::new(session_key);
+        missing.row(&[], &sealed.head);
+        for (k, v) in rows.iter().skip(1) {
+            missing.row(k, v);
+        }
+        assert!(missing.finish().is_none());
+
+        // Plain snapshot passes through.
+        let mut plain = WholeAssembler::new(session_key);
+        plain.row(&[], b"plain-body");
+        let plain_out = plain.finish().expect("plain snapshot succeeds");
+        assert!(!plain_out.verified);
+        assert_eq!(plain_out.body, b"plain-body");
+    }
 }

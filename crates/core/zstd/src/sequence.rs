@@ -84,6 +84,13 @@ pub(crate) struct SequenceCompressionModes {
     pub(crate) offsets: CompressionMode,
     pub(crate) match_lengths: CompressionMode,
 }
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
+enum ActiveSeqTable {
+    #[default]
+    None,
+    Predefined,
+    Owned,
+}
 #[derive(Clone)]
 pub(crate) struct SequenceTablesState {
     literal_lengths: Option<fse::DTable>,
@@ -95,9 +102,9 @@ pub(crate) struct SequenceTablesState {
     ll_dirty: bool,
     of_dirty: bool,
     ml_dirty: bool,
-    has_ll: bool,
-    has_of: bool,
-    has_ml: bool,
+    ll_active: ActiveSeqTable,
+    of_active: ActiveSeqTable,
+    ml_active: ActiveSeqTable,
 }
 impl Default for SequenceTablesState {
     fn default() -> Self {
@@ -111,13 +118,25 @@ impl Default for SequenceTablesState {
             ll_dirty: true,
             of_dirty: true,
             ml_dirty: true,
-            has_ll: false,
-            has_of: false,
-            has_ml: false,
+            ll_active: ActiveSeqTable::None,
+            of_active: ActiveSeqTable::None,
+            ml_active: ActiveSeqTable::None,
         }
     }
 }
-impl SequenceTablesState {}
+impl SequenceTablesState {
+    pub(crate) const fn reset(&mut self) {
+        self.literal_lengths = None;
+        self.offsets = None;
+        self.match_lengths = None;
+        self.ll_dirty = true;
+        self.of_dirty = true;
+        self.ml_dirty = true;
+        self.ll_active = ActiveSeqTable::None;
+        self.of_active = ActiveSeqTable::None;
+        self.ml_active = ActiveSeqTable::None;
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ParsedSequenceSection<'a> {
     pub(crate) number_of_sequences: usize,
@@ -176,7 +195,7 @@ pub(crate) fn parse_sequence_section<'a>(
     decode_seq_table_both(
         &mut tables.literal_lengths,
         &mut tables.seq_ll,
-        &mut tables.has_ll,
+        &mut tables.ll_active,
         src,
         &mut cursor,
         SequencePart::LiteralLength,
@@ -189,7 +208,7 @@ pub(crate) fn parse_sequence_section<'a>(
     decode_seq_table_both(
         &mut tables.offsets,
         &mut tables.seq_of,
-        &mut tables.has_of,
+        &mut tables.of_active,
         src,
         &mut cursor,
         SequencePart::Offset,
@@ -202,7 +221,7 @@ pub(crate) fn parse_sequence_section<'a>(
     decode_seq_table_both(
         &mut tables.match_lengths,
         &mut tables.seq_ml,
-        &mut tables.has_ml,
+        &mut tables.ml_active,
         src,
         &mut cursor,
         SequencePart::MatchLength,
@@ -279,8 +298,8 @@ fn decode_setup(
             &mut tables.seq_ll,
         );
         tables.ll_dirty = false;
-        tables.has_ll = true;
-    } else if !tables.has_ll {
+        tables.ll_active = ActiveSeqTable::Owned;
+    } else if tables.ll_active == ActiveSeqTable::None {
         return Err(Error::Corruption("missing literal-length FSE table"));
     }
     if tables.of_dirty {
@@ -290,8 +309,8 @@ fn decode_setup(
             .ok_or(Error::Corruption("missing offset FSE table"))?;
         fse::build_offset_sequence_dtable_from(of, &mut tables.seq_of);
         tables.of_dirty = false;
-        tables.has_of = true;
-    } else if !tables.has_of {
+        tables.of_active = ActiveSeqTable::Owned;
+    } else if tables.of_active == ActiveSeqTable::None {
         return Err(Error::Corruption("missing offset FSE table"));
     }
     if tables.ml_dirty {
@@ -306,8 +325,8 @@ fn decode_setup(
             &mut tables.seq_ml,
         );
         tables.ml_dirty = false;
-        tables.has_ml = true;
-    } else if !tables.has_ml {
+        tables.ml_active = ActiveSeqTable::Owned;
+    } else if tables.ml_active == ActiveSeqTable::None {
         return Err(Error::Corruption("missing match-length FSE table"));
     }
     reserve_block_output(out, block_size_max, limit)?;
@@ -353,6 +372,149 @@ fn decode_and_execute_sequences_unified(
     )
 }
 #[inline(always)]
+fn execute_one_sequence<const FAST: bool>(
+    reader: &mut crate::entropy::bitstream::BitDStream<'_>,
+    seq_ll: &fse::SequenceDTable,
+    seq_of: &fse::SequenceDTable,
+    seq_ml: &fse::SequenceDTable,
+    literal_state: &mut fse::DState,
+    offset_state: &mut fse::DState,
+    match_state: &mut fse::DState,
+    buffer: &mut Vec<u8>,
+    literal_cursor: &mut usize,
+    frame_start: usize,
+    window_size: usize,
+    dictionary: Option<&[u8]>,
+    literals: &[u8],
+    repeat_offsets: &mut RepeatOffsets,
+    limit: OutputLimit,
+    remaining_block_bytes: &mut usize,
+    remaining_output_bytes: &mut usize,
+    has_next: bool,
+) -> Result<()> {
+    let lit_raw = seq_ll.get_entry_raw(literal_state.state);
+    let off_raw = seq_of.get_entry_raw(offset_state.state);
+    let ml_raw = seq_ml.get_entry_raw(match_state.state);
+    let offset_code = fse::raw_entry_nb_additional_bits(off_raw);
+    let match_extra_bits = fse::raw_entry_nb_additional_bits(ml_raw);
+    let literal_extra_bits = fse::raw_entry_nb_additional_bits(lit_raw);
+    let offset_extra = if offset_code == 0 {
+        0
+    } else {
+        reader.read_bits_fast(offset_code) as u32
+    };
+    let match_extra = if match_extra_bits == 0 {
+        0
+    } else {
+        reader.read_bits_fast(match_extra_bits) as u32
+    };
+    if offset_code + match_extra_bits + literal_extra_bits >= 31 {
+        if FAST {
+            reader.reload_fast_unchecked();
+        } else {
+            let _ = reader.reload();
+        }
+    }
+    let literal_extra = if literal_extra_bits == 0 {
+        0
+    } else {
+        reader.read_bits_fast(literal_extra_bits) as u32
+    };
+    let literal_length = (fse::raw_entry_baseline(lit_raw) + literal_extra) as usize;
+    let match_length = (fse::raw_entry_baseline(ml_raw) + match_extra) as usize;
+    let offset_value = (1u32 << offset_code) + offset_extra;
+    let total = literal_length + match_length;
+    let literal_end = (*literal_cursor)
+        .checked_add(literal_length)
+        .ok_or(Error::OutputSizeOverflow)?;
+    if literal_end > literals.len() {
+        return Err(Error::Corruption(
+            "sequence literal length exceeds literals buffer",
+        ));
+    }
+    ensure_decode_output_room(
+        buffer.len(),
+        total,
+        remaining_block_bytes,
+        remaining_output_bytes,
+        limit,
+    )?;
+    let [rep1, rep2, rep3] = repeat_offsets.values;
+    let offset = if offset_value > 3 {
+        let offset = offset_value - 3;
+        repeat_offsets.values = [offset, rep1, rep2];
+        offset as usize
+    } else {
+        let rep_index = offset_value + u32::from(literal_length == 0);
+        match rep_index {
+            1 => rep1 as usize,
+            2 => {
+                repeat_offsets.values = [rep2, rep1, rep3];
+                rep2 as usize
+            }
+            3 => {
+                repeat_offsets.values = [rep3, rep1, rep2];
+                rep3 as usize
+            }
+            _ => {
+                let offset = rep1
+                    .checked_sub(1)
+                    .filter(|offset| *offset != 0)
+                    .ok_or(Error::Corruption("repeat offset 1 minus 1 is zero"))?;
+                repeat_offsets.values = [offset, rep1, rep2];
+                offset as usize
+            }
+        }
+    };
+    if literal_length != 0 {
+        buffer.extend_from_slice(&literals[*literal_cursor..literal_end]);
+        *literal_cursor = literal_end;
+    }
+    let produced_in_frame = buffer.len() - frame_start;
+    if offset != 0 && offset <= produced_in_frame && offset <= window_size {
+        let source = buffer.len() - offset;
+        copy_match(buffer, source, match_length);
+    } else if let Some(dictionary) = dictionary {
+        let available_history = dictionary
+            .len()
+            .checked_add(produced_in_frame)
+            .ok_or(Error::OutputSizeOverflow)?;
+        if offset == 0 || offset > available_history || produced_in_frame > window_size {
+            return Err(Error::Corruption(
+                "sequence offset exceeds the available history window",
+            ));
+        }
+        copy_match_from_dictionary(buffer, frame_start, dictionary, offset, match_length);
+    } else {
+        return Err(Error::Corruption(
+            "sequence offset exceeds the available history window",
+        ));
+    }
+    if FAST || has_next {
+        let ll_bits = fse::raw_entry_nb_bits(lit_raw);
+        let ml_bits = fse::raw_entry_nb_bits(ml_raw);
+        let of_bits = fse::raw_entry_nb_bits(off_raw);
+        let state_bits = ll_bits + ml_bits + of_bits;
+        let state_val = if state_bits == 0 {
+            0
+        } else {
+            reader.read_bits_fast(state_bits) as usize
+        };
+        literal_state.state = fse::raw_entry_new_state(lit_raw)
+            + ((state_val >> (ml_bits + of_bits)) & ((1usize << ll_bits).wrapping_sub(1)));
+        match_state.state = fse::raw_entry_new_state(ml_raw)
+            + ((state_val >> of_bits) & ((1usize << ml_bits).wrapping_sub(1)));
+        offset_state.state = fse::raw_entry_new_state(off_raw)
+            + (state_val & ((1usize << of_bits).wrapping_sub(1)));
+    }
+    if FAST {
+        reader.reload_fast_unchecked();
+    } else if reader.reload() == BitDStreamStatus::Overflow {
+        return Err(Error::Corruption("sequence bitstream overflow"));
+    }
+    Ok(())
+}
+#[inline(always)]
 fn execute_sequences(
     section: &ParsedSequenceSection<'_>,
     tables: &SequenceTablesState,
@@ -367,123 +529,72 @@ fn execute_sequences(
     remaining_block_bytes: &mut usize,
     remaining_output_bytes: &mut usize,
 ) -> Result<()> {
+    let seq_ll = match tables.ll_active {
+        ActiveSeqTable::Predefined => predefined_seq_dtable(SequencePart::LiteralLength),
+        ActiveSeqTable::Owned => &tables.seq_ll,
+        ActiveSeqTable::None => unreachable!(),
+    };
+    let seq_of = match tables.of_active {
+        ActiveSeqTable::Predefined => predefined_seq_dtable(SequencePart::Offset),
+        ActiveSeqTable::Owned => &tables.seq_of,
+        ActiveSeqTable::None => unreachable!(),
+    };
+    let seq_ml = match tables.ml_active {
+        ActiveSeqTable::Predefined => predefined_seq_dtable(SequencePart::MatchLength),
+        ActiveSeqTable::Owned => &tables.seq_ml,
+        ActiveSeqTable::None => unreachable!(),
+    };
     let mut reader = crate::entropy::bitstream::BitDStream::new(section.bitstream)?;
-    let mut literal_state = fse::init_dstate_seq(&mut reader, &tables.seq_ll);
-    let mut offset_state = fse::init_dstate_seq(&mut reader, &tables.seq_of);
-    let mut match_state = fse::init_dstate_seq(&mut reader, &tables.seq_ml);
-    for index in 0..section.number_of_sequences {
-        let lit_raw = tables.seq_ll.get_entry_raw(literal_state.state)?;
-        let off_raw = tables.seq_of.get_entry_raw(offset_state.state)?;
-        let ml_raw = tables.seq_ml.get_entry_raw(match_state.state)?;
-        let offset_code = fse::raw_entry_nb_additional_bits(off_raw);
-        let match_extra_bits = fse::raw_entry_nb_additional_bits(ml_raw);
-        let literal_extra_bits = fse::raw_entry_nb_additional_bits(lit_raw);
-        let offset_extra = if offset_code == 0 {
-            0
-        } else {
-            reader.read_bits_fast(offset_code) as u32
-        };
-        let match_extra = if match_extra_bits == 0 {
-            0
-        } else {
-            reader.read_bits_fast(match_extra_bits) as u32
-        };
-        if offset_code + match_extra_bits + literal_extra_bits >= 31 {
-            let _ = reader.reload();
-        }
-        let literal_extra = if literal_extra_bits == 0 {
-            0
-        } else {
-            reader.read_bits_fast(literal_extra_bits) as u32
-        };
-        let literal_length = (fse::raw_entry_baseline(lit_raw) + literal_extra) as usize;
-        let match_length = (fse::raw_entry_baseline(ml_raw) + match_extra) as usize;
-        let offset_value = (1u32 << offset_code) + offset_extra;
-        let total = literal_length + match_length;
-        let literal_end = (*literal_cursor)
-            .checked_add(literal_length)
-            .ok_or(Error::OutputSizeOverflow)?;
-        if literal_end > literals.len() {
-            return Err(Error::Corruption(
-                "sequence literal length exceeds literals buffer",
-            ));
-        }
-        ensure_decode_output_room(
-            buffer.len(),
-            total,
+    let mut literal_state = fse::init_dstate_seq(&mut reader, seq_ll);
+    let mut offset_state = fse::init_dstate_seq(&mut reader, seq_of);
+    let mut match_state = fse::init_dstate_seq(&mut reader, seq_ml);
+    let count = section.number_of_sequences;
+    let mut index = 0usize;
+    while index + 1 < count && reader.bytes_behind_ptr() >= 16 {
+        execute_one_sequence::<true>(
+            &mut reader,
+            seq_ll,
+            seq_of,
+            seq_ml,
+            &mut literal_state,
+            &mut offset_state,
+            &mut match_state,
+            buffer,
+            literal_cursor,
+            frame_start,
+            window_size,
+            dictionary,
+            literals,
+            repeat_offsets,
+            limit,
             remaining_block_bytes,
             remaining_output_bytes,
-            limit,
+            true,
         )?;
-        let [rep1, rep2, rep3] = repeat_offsets.values;
-        let offset = if offset_value > 3 {
-            let offset = offset_value - 3;
-            repeat_offsets.values = [offset, rep1, rep2];
-            offset as usize
-        } else {
-            let rep_index = offset_value + u32::from(literal_length == 0);
-            match rep_index {
-                1 => rep1 as usize,
-                2 => {
-                    repeat_offsets.values = [rep2, rep1, rep3];
-                    rep2 as usize
-                }
-                3 => {
-                    repeat_offsets.values = [rep3, rep1, rep2];
-                    rep3 as usize
-                }
-                _ => {
-                    let offset = rep1
-                        .checked_sub(1)
-                        .filter(|offset| *offset != 0)
-                        .ok_or(Error::Corruption("repeat offset 1 minus 1 is zero"))?;
-                    repeat_offsets.values = [offset, rep1, rep2];
-                    offset as usize
-                }
-            }
-        };
-        buffer.extend_from_slice(&literals[*literal_cursor..literal_end]);
-        *literal_cursor = literal_end;
-        let produced_in_frame = buffer.len() - frame_start;
-        if offset != 0 && offset <= produced_in_frame && offset <= window_size {
-            let source = buffer.len() - offset;
-            copy_match(buffer, source, match_length);
-        } else if let Some(dictionary) = dictionary {
-            let available_history = dictionary
-                .len()
-                .checked_add(produced_in_frame)
-                .ok_or(Error::OutputSizeOverflow)?;
-            if offset == 0 || offset > available_history || produced_in_frame > window_size {
-                return Err(Error::Corruption(
-                    "sequence offset exceeds the available history window",
-                ));
-            }
-            copy_match_from_dictionary(buffer, frame_start, dictionary, offset, match_length);
-        } else {
-            return Err(Error::Corruption(
-                "sequence offset exceeds the available history window",
-            ));
-        }
-        if index + 1 < section.number_of_sequences {
-            let ll_bits = fse::raw_entry_nb_bits(lit_raw);
-            let ml_bits = fse::raw_entry_nb_bits(ml_raw);
-            let of_bits = fse::raw_entry_nb_bits(off_raw);
-            let state_bits = ll_bits + ml_bits + of_bits;
-            let state_val = if state_bits == 0 {
-                0
-            } else {
-                reader.read_bits_fast(state_bits) as usize
-            };
-            literal_state.state = fse::raw_entry_new_state(lit_raw)
-                + ((state_val >> (ml_bits + of_bits)) & ((1usize << ll_bits).wrapping_sub(1)));
-            match_state.state = fse::raw_entry_new_state(ml_raw)
-                + ((state_val >> of_bits) & ((1usize << ml_bits).wrapping_sub(1)));
-            offset_state.state = fse::raw_entry_new_state(off_raw)
-                + (state_val & ((1usize << of_bits).wrapping_sub(1)));
-        }
-        if reader.reload() == BitDStreamStatus::Overflow {
-            return Err(Error::Corruption("sequence bitstream overflow"));
-        }
+        index += 1;
+    }
+    while index < count {
+        execute_one_sequence::<false>(
+            &mut reader,
+            seq_ll,
+            seq_of,
+            seq_ml,
+            &mut literal_state,
+            &mut offset_state,
+            &mut match_state,
+            buffer,
+            literal_cursor,
+            frame_start,
+            window_size,
+            dictionary,
+            literals,
+            repeat_offsets,
+            limit,
+            remaining_block_bytes,
+            remaining_output_bytes,
+            index + 1 < count,
+        )?;
+        index += 1;
     }
     if !reader.end_of_stream() {
         return Err(Error::Corruption(
@@ -494,9 +605,15 @@ fn execute_sequences(
 }
 #[inline(always)]
 fn copy_match(buffer: &mut Vec<u8>, source: usize, length: usize) {
-    let available = buffer.len() - source;
+    let len = buffer.len();
+    let available = len - source;
     if available >= length {
         buffer.extend_from_within(source..source + length);
+        return;
+    }
+    if available == 1 {
+        let byte = buffer[source];
+        buffer.resize(len + length, byte);
         return;
     }
     let mut remaining = length;
@@ -687,14 +804,14 @@ fn predefined_seq_dtable(part: SequencePart) -> &'static fse::SequenceDTable {
             &LITERAL_LENGTH_BASELINES,
             &LITERAL_LENGTH_EXTRA_BITS,
         )
-        .expect("literal-length default seq dtable must build");
+        .unwrap_or_else(|_| unreachable!());
         fse::build_offset_sequence_dtable_direct(
             &mut of,
             &OFFSET_DEFAULT_DISTRIBUTION,
             (OFFSET_DEFAULT_DISTRIBUTION.len() - 1) as u32,
             OF_DEFAULT_LOG,
         )
-        .expect("offset default seq dtable must build");
+        .unwrap_or_else(|_| unreachable!());
         fse::build_sequence_dtable_direct(
             &mut ml,
             &MATCH_LENGTH_DEFAULT_DISTRIBUTION,
@@ -703,7 +820,7 @@ fn predefined_seq_dtable(part: SequencePart) -> &'static fse::SequenceDTable {
             &MATCH_LENGTH_BASELINES,
             &MATCH_LENGTH_EXTRA_BITS,
         )
-        .expect("match-length default seq dtable must build");
+        .unwrap_or_else(|_| unreachable!());
         PredefinedSeqDTables {
             literal_lengths: ll,
             offsets: of,
@@ -719,7 +836,7 @@ fn predefined_seq_dtable(part: SequencePart) -> &'static fse::SequenceDTable {
 fn decode_seq_table_both(
     dt_slot: &mut Option<fse::DTable>,
     seq_dt: &mut fse::SequenceDTable,
-    has_table: &mut bool,
+    active: &mut ActiveSeqTable,
     src: &[u8],
     cursor: &mut usize,
     part: SequencePart,
@@ -741,15 +858,7 @@ fn decode_seq_table_both(
             } else {
                 *dt_slot = None;
             }
-            let precomputed_seq = predefined_seq_dtable(part);
-            seq_dt.table_log = precomputed_seq.table_log;
-            let seq_ts = if precomputed_seq.table_log == 0 {
-                1
-            } else {
-                1usize << precomputed_seq.table_log
-            };
-            seq_dt.entries[..seq_ts].copy_from_slice(&precomputed_seq.entries[..seq_ts]);
-            *has_table = true;
+            *active = ActiveSeqTable::Predefined;
         }
         CompressionMode::Rle => {
             let symbol = *src.get(*cursor).ok_or(Error::UnexpectedEof)?;
@@ -785,7 +894,7 @@ fn decode_seq_table_both(
                     );
                 }
             }
-            *has_table = true;
+            *active = ActiveSeqTable::Owned;
             *cursor += 1;
         }
         CompressionMode::FseCompressed => {
@@ -835,11 +944,11 @@ fn decode_seq_table_both(
                     )?;
                 }
             }
-            *has_table = true;
+            *active = ActiveSeqTable::Owned;
             *cursor += consumed;
         }
         CompressionMode::Repeat => {
-            if !*has_table {
+            if *active == ActiveSeqTable::None {
                 return Err(Error::Corruption(
                     "sequence repeat mode requires a previous FSE table",
                 ));

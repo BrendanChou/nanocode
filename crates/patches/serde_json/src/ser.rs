@@ -1755,9 +1755,37 @@ where
 {
     let bytes = value.as_bytes();
 
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    let (quote_v, backslash_v, control_v) = {
+        use core::arch::wasm32::u8x16_splat;
+        (u8x16_splat(b'"'), u8x16_splat(b'\\'), u8x16_splat(0x20))
+    };
+
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        {
+            use core::arch::wasm32::*;
+            while i + 16 <= bytes.len() {
+                let chunk = unsafe { v128_load(bytes.as_ptr().add(i).cast()) };
+                let needs = v128_or(
+                    u8x16_lt(chunk, control_v),
+                    v128_or(u8x16_eq(chunk, quote_v), u8x16_eq(chunk, backslash_v)),
+                );
+                let mask = i8x16_bitmask(needs);
+                if mask == 0 {
+                    i += 16;
+                } else {
+                    i += mask.trailing_zeros() as usize;
+                    break;
+                }
+            }
+            if i == bytes.len() {
+                break;
+            }
+        }
+        #[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
         if let Some(word) = bytes.get(i..i + 8) {
             let word = u64::from_le_bytes([
                 word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
@@ -1801,6 +1829,7 @@ where
     formatter.write_string_fragment(writer, string_run)
 }
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline]
 fn word_needs_escape(word: u64) -> bool {
     const ONES: u64 = 0x0101_0101_0101_0101;

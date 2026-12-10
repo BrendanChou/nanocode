@@ -759,18 +759,19 @@ impl GateSession {
                     self.value(ValueKind::Route, model.into_bytes())?;
                 }
                 Decision::Host { .. } => {}
-                Decision::Backend(body) => {
-                    let digest = hash(body.get().as_bytes());
-                    match extract.decided(&body) {
-                        Decided::Compaction => self.facts.compacting = Some(body),
-                        Decided::Template => {
-                            self.facts.template = Some(digest);
-                            self.facts.route = None;
-                            self.template(digest, body.get().as_bytes()).await?;
-                        }
-                        Decided::Turn => self.decision(digest, body.get().as_bytes()).await?,
+                Decision::Backend(body) => match extract.decided(&body) {
+                    Decided::Compaction => self.facts.compacting = Some(body),
+                    Decided::Template => {
+                        let digest = hash(body.get().as_bytes());
+                        self.facts.template = Some(digest);
+                        self.facts.route = None;
+                        self.template(digest, body.get().as_bytes()).await?;
                     }
-                }
+                    Decided::Turn => {
+                        let digest = hash(body.get().as_bytes());
+                        self.decision(digest, body.get().as_bytes()).await?;
+                    }
+                },
             },
             Fact::Marker(Marker::Status {
                 turn,
@@ -1637,7 +1638,7 @@ impl GateSession {
         let manifest = workspace.manifest();
         let file = manifest.get(&path)?;
         let digest = file.digest()?;
-        if digest != WorkspaceDigest::of(&bytes) || file.size() != bytes.len() as u64 {
+        if file.size() != bytes.len() as u64 || digest != WorkspaceDigest::of(&bytes) {
             return None;
         }
         Some((
@@ -1679,7 +1680,7 @@ impl GateSession {
                 },
             })
             .collect();
-        calls.sort_by_key(|call| call.block);
+        nanocode_sync::sort::sort_unstable_by(&mut calls, |a, b| a.block.cmp(&b.block));
         let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
             .then(|| clone_blobs(&self.log.blobs));
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
@@ -2825,7 +2826,7 @@ impl SessionIndex {
                 })
                 .collect()
         });
-        listed.sort_by(|(left_id, left), (right_id, right)| {
+        nanocode_sync::sort::sort_unstable_by(&mut listed, |(left_id, left), (right_id, right)| {
             right
                 .updated_at_ms
                 .cmp(&left.updated_at_ms)

@@ -40,8 +40,8 @@ pub(super) fn deserialize(
         .collect();
 
     let rust_name = params.type_name();
-    let expecting = format!("adjacently tagged enum {}", rust_name);
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let default_expecting = format!("adjacently tagged enum {}", rust_name);
+    let expecting = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "enum");
     let type_name = cattrs.name().deserialize_name();
     let deny_unknown_fields = cattrs.deny_unknown_fields();
 
@@ -252,34 +252,6 @@ pub(super) fn deserialize(
 
                     _serde::#private::None => {
                         _serde::#private::Err(<__A::Error as _serde::de::Error>::missing_field(#tag))
-                    }
-                }
-            }
-
-            fn visit_seq<__A>(self, mut __seq: __A) -> _serde::#private::Result<Self::Value, __A::Error>
-            where
-                __A: _serde::de::SeqAccess<#delife>,
-            {
-                match _serde::de::SeqAccess::next_element(&mut __seq)? {
-                    _serde::#private::Some(__variant) => {
-                        match _serde::de::SeqAccess::next_element_seed(
-                            &mut __seq,
-                            __Seed {
-                                variant: __variant,
-                                marker: _serde::#private::PhantomData,
-                                lifetime: _serde::#private::PhantomData,
-                            },
-                        )? {
-                            _serde::#private::Some(__ret) => _serde::#private::Ok(__ret),
-
-                            _serde::#private::None => {
-                                _serde::#private::Err(_serde::de::Error::invalid_length(1, &self))
-                            }
-                        }
-                    }
-
-                    _serde::#private::None => {
-                        _serde::#private::Err(_serde::de::Error::invalid_length(0, &self))
                     }
                 }
             }

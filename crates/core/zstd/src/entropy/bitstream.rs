@@ -108,17 +108,22 @@ impl<'a> BitDStream<'a> {
         value
     }
     #[inline(always)]
-    const fn bytes_behind_ptr(&self) -> usize {
+    pub(crate) const fn bytes_behind_ptr(&self) -> usize {
         self.pos
+    }
+    #[inline(always)]
+    pub(crate) fn reload_fast_unchecked(&mut self) {
+        debug_assert!(self.pos >= CONTAINER_BYTES && self.bits_consumed <= CONTAINER_BITS);
+        self.pos -= (self.bits_consumed >> 3) as usize;
+        self.bits_consumed &= 7;
+        self.bit_container = read_u64(self.src, self.pos);
     }
     #[inline(always)]
     pub(crate) fn reload_fast(&mut self) -> BitDStreamStatus {
         if self.bytes_behind_ptr() < CONTAINER_BYTES || self.bits_consumed > CONTAINER_BITS {
             return BitDStreamStatus::Overflow;
         }
-        self.pos -= (self.bits_consumed >> 3) as usize;
-        self.bits_consumed &= 7;
-        self.bit_container = read_u64(self.src, self.pos);
+        self.reload_fast_unchecked();
         BitDStreamStatus::Unfinished
     }
     #[inline(always)]
@@ -127,7 +132,8 @@ impl<'a> BitDStream<'a> {
             return reload_overflow();
         }
         if self.bytes_behind_ptr() >= CONTAINER_BYTES {
-            return self.reload_fast();
+            self.reload_fast_unchecked();
+            return BitDStreamStatus::Unfinished;
         }
         if self.pos == 0 {
             return reload_at_start(self.bits_consumed);

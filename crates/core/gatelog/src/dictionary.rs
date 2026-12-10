@@ -172,7 +172,7 @@ pub(crate) fn decompress_bytes(
     let size = match parse_frame_header(frame) {
         Ok(FrameHeader::Zstandard(header)) => header.content_size,
         Ok(_) => None,
-        Err(error) => return Err(WireError::Codec(error.to_string())),
+        Err(error) => return Err(codec_error(error)),
     }
     .ok_or(WireError::Truncated)?;
     if let Some(declared) = expected.filter(|declared| *declared != size) {
@@ -191,6 +191,15 @@ pub(crate) fn decompress_bytes(
         static DECODER: RefCell<StreamingDecoder> = RefCell::new(StreamingDecoder::default());
     }
     let dict = (!dictionary.is_empty()).then_some(dictionary);
-    let failed = |error: nanocode_zstd::Error| WireError::Codec(error.to_string());
-    DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(failed))
+    DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(codec_error))
+}
+
+#[cfg(not(nanocode_gates_only))]
+fn codec_error(error: nanocode_zstd::Error) -> WireError {
+    WireError::Codec(error.to_string())
+}
+
+#[cfg(nanocode_gates_only)]
+fn codec_error(_error: nanocode_zstd::Error) -> WireError {
+    WireError::Codec(String::from("zstd"))
 }

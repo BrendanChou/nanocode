@@ -12,8 +12,8 @@ pub(super) fn deserialize(params: &Parameters, cattrs: &attr::Container) -> Frag
         params.generics_with_de_lifetime();
     let delife = params.borrowed.de_lifetime();
 
-    let expecting = format!("unit struct {}", params.type_name());
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let default_expecting = format!("unit struct {}", params.type_name());
+    let expecting = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "unit");
 
     quote_block! {
         #[doc(hidden)]

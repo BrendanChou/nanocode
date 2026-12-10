@@ -11,6 +11,9 @@ const SOURCE: &str = "src/regex/unicode-properties.bin";
 
 fn main() {
     println!("cargo:rerun-if-changed={SOURCE}");
+    if env::var_os("CARGO_FEATURE_UNICODE_REGEX").is_none() {
+        return;
+    }
     let ranges = fs::read(SOURCE).unwrap_or_else(|error| panic!("{SOURCE}: {error}"));
     let mut deflate = Deflate::new(DeflateConfig {
         level: LEVEL_BEST,

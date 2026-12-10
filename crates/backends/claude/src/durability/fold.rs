@@ -25,6 +25,46 @@ use crate::{
 };
 pub(crate) use cold_section::FoldCold;
 
+pub(super) fn has_thinking_bytes(bytes: &[u8]) -> bool {
+    static TAIL: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    let finder = TAIL.get_or_init(|| memchr::memmem::Finder::new(br#"thinking""#));
+    let Some(at) = finder.find(bytes) else {
+        return false;
+    };
+    let rest = &bytes[at.saturating_sub(17)..];
+    memchr::memmem::find(rest, br#""type":"thinking""#).is_some()
+        || memchr::memmem::find(rest, br#""type":"redacted_thinking""#).is_some()
+}
+
+fn has_role_system_bytes(bytes: &[u8]) -> bool {
+    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    FINDER
+        .get_or_init(|| memchr::memmem::Finder::new(br#""role":"system""#))
+        .find(bytes)
+        .is_some()
+}
+
+fn has_bash_bytes(bytes: &[u8]) -> bool {
+    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    FINDER
+        .get_or_init(|| memchr::memmem::Finder::new(BASH.as_bytes()))
+        .find(bytes)
+        .is_some()
+}
+
+fn has_output_config_bytes(bytes: &[u8]) -> bool {
+    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    FINDER
+        .get_or_init(|| memchr::memmem::Finder::new(OUTPUT_CONFIG.as_bytes()))
+        .find(bytes)
+        .is_some()
+}
+
+fn tool_use_id_finder() -> &'static memchr::memmem::Finder<'static> {
+    static FINDER: OnceLock<memchr::memmem::Finder<'static>> = OnceLock::new();
+    FINDER.get_or_init(|| memchr::memmem::Finder::new(TOOL_USE_ID.as_bytes()))
+}
+
 fn check_wire_message_role(bytes: &[u8], prev_system: &mut bool, has_system: &mut bool) -> bool {
     if bytes.starts_with(br#"{"role":"system""#) {
         *has_system = true;
@@ -805,7 +845,7 @@ impl ColdBuilder {
         );
         let plain_len = u32::try_from(self.plain.len()).expect("cold block fits u32");
         let slots = u16::try_from(self.ends.len()).expect("a cold block's slots fit u16");
-        let bash = memchr::memmem::find(&self.plain, BASH.as_bytes()).is_some();
+        let bash = has_bash_bytes(&self.plain);
         let frame_len = compressed.len();
         let wire_check_val = {
             let mut start = 0_usize;
@@ -1020,7 +1060,7 @@ impl ColdBlock {
     fn derived_from(&self, plain: &[u8]) {
         let _ = self
             .bash
-            .get_or_init(|| memchr::memmem::find(plain, BASH.as_bytes()).is_some());
+            .get_or_init(|| has_bash_bytes(plain));
     }
 
     pub(crate) fn may_hold_bash(self: &Arc<Self>) -> bool {
@@ -1028,7 +1068,7 @@ impl ColdBlock {
             return kept.bash;
         }
         *self.bash.get_or_init(|| {
-            self.with_plain(|plain| memchr::memmem::find(plain, BASH.as_bytes()).is_some())
+            self.with_plain(has_bash_bytes)
         })
     }
 
@@ -1064,13 +1104,10 @@ impl ColdBlock {
             .map_or(0, |idx| self.ends[idx] as usize);
         let end_all = self.ends[first + count - 1] as usize;
         let span = &plain[prev..end_all];
-        if !thinking_kept
-            && (memchr::memmem::find(span, br#""type":"thinking""#).is_some()
-                || memchr::memmem::find(span, br#""type":"redacted_thinking""#).is_some())
-        {
+        if !thinking_kept && has_thinking_bytes(span) {
             return false;
         }
-        let check_roles = *prev_system || memchr::memmem::find(span, br#""role":"system""#).is_some();
+        let check_roles = *prev_system || has_role_system_bytes(span);
         out.reserve(end_all - prev + count);
         for idx in first..first + count {
             let end = self.ends[idx] as usize;
@@ -1228,7 +1265,7 @@ fn typed_results(message: &Message) -> Results {
 
 fn json_results(json: &str) -> Results {
     let mut results = Vec::new();
-    for at in memchr::memmem::find_iter(json.as_bytes(), TOOL_USE_ID.as_bytes()) {
+    for at in tool_use_id_finder().find_iter(json.as_bytes()) {
         let id = &json[at + TOOL_USE_ID.len()..];
         let Some(end) = id.find('"') else {
             return Results::Unknown;
@@ -1461,8 +1498,7 @@ impl Unpacking<'_> {
         if !json.starts_with('{') || !json.ends_with('}') {
             return Err(self.malformed("message object"));
         }
-        let has_output_config =
-            memchr::memmem::find(json.as_bytes(), OUTPUT_CONFIG.as_bytes()).is_some();
+        let has_output_config = has_output_config_bytes(json.as_bytes());
         let results = json_results(json);
         let length = self.length("message index")?;
         if length == 0 {
@@ -1658,11 +1694,7 @@ impl Unpacking<'_> {
                     json: Arc::clone(&json),
                     words,
                     index: Some(Arc::from(index)),
-                    has_output_config: memchr::memmem::find(
-                        json.as_bytes(),
-                        OUTPUT_CONFIG.as_bytes(),
-                    )
-                    .is_some(),
+                    has_output_config: has_output_config_bytes(json.as_bytes()),
                     results: json_results(&json),
                 })))
             }
@@ -3557,11 +3589,7 @@ impl ClaudeFold {
                 }
                 Kept::Raw(raw) => {
                     let bytes = raw.json.as_bytes();
-                    if !thinking_kept
-                        && (memchr::memmem::find(bytes, br#""type":"thinking""#).is_some()
-                            || memchr::memmem::find(bytes, br#""type":"redacted_thinking""#)
-                                .is_some())
-                    {
+                    if !thinking_kept && has_thinking_bytes(bytes) {
                         return None;
                     }
                     if !check_wire_message_role(bytes, &mut prev_system, &mut has_system) {
@@ -3734,9 +3762,8 @@ impl ClaudeFold {
                 return None;
             }
             let partial = skip_in_chunk > 0 || take_in_chunk < messages;
-            let need_lengths = partial
-                || *prev_system
-                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let plain_has_system = has_role_system_bytes(&plain);
+            let need_lengths = partial || *prev_system || plain_has_system;
             let table = if need_lengths {
                 match &lengths {
                     Some(table) => Some(table.as_slice()),
@@ -3785,13 +3812,10 @@ impl ClaudeFold {
             } else {
                 plain.as_slice()
             };
-            if !thinking_kept
-                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
-                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
-            {
+            if !thinking_kept && has_thinking_bytes(slice) {
                 return None;
             }
-            if *prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
+            if *prev_system || (if partial { has_role_system_bytes(slice) } else { plain_has_system }) {
                 if !check_wire_chunk_roles(
                     slice,
                     table?,
@@ -3898,9 +3922,9 @@ impl ClaudeFold {
             if plain.len() != plain_len {
                 return None;
             }
-            let need_lengths = take_in_chunk < messages
-                || prev_system
-                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let partial = take_in_chunk < messages;
+            let plain_has_system = has_role_system_bytes(&plain);
+            let need_lengths = partial || prev_system || plain_has_system;
             let table = if need_lengths {
                 match &lengths {
                     Some(table) => Some(table.as_slice()),
@@ -3939,13 +3963,10 @@ impl ClaudeFold {
             } else {
                 plain.as_slice()
             };
-            if !thinking_kept
-                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
-                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
-            {
+            if !thinking_kept && has_thinking_bytes(slice) {
                 return None;
             }
-            if prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
+            if prev_system || (if partial { has_role_system_bytes(slice) } else { plain_has_system }) {
                 if !check_wire_chunk_roles(
                     slice,
                     table?,

@@ -1,12 +1,18 @@
+#[cfg(feature = "format-idna")]
 use crate::unicode::{GeneralCategory, get_general_category};
 
 use std::net::{Ipv4Addr, Ipv6Addr};
+#[cfg(feature = "format-idna")]
 use std::ops::RangeInclusive;
 
+#[cfg(feature = "format-idna")]
 use unicode_normalization::UnicodeNormalization;
 
+#[cfg(feature = "format-idna")]
 const ACE_PREFIX: &str = "xn--";
+#[cfg(feature = "format-idna")]
 const IDN_FULL_STOPS: [char; 4] = ['.', '\u{3002}', '\u{FF0E}', '\u{FF61}'];
+#[cfg(feature = "format-idna")]
 const VIRAMAS: [char; 50] = [
     '\u{094D}',
     '\u{09CD}',
@@ -59,9 +65,13 @@ const VIRAMAS: [char; 50] = [
     '\u{11D45}',
     '\u{11D97}',
 ];
+#[cfg(feature = "format-idna")]
 const IDN_IGNORED: [char; 5] = ['\u{AD}', '\u{34F}', '\u{200B}', '\u{2060}', '\u{FEFF}'];
+#[cfg(feature = "format-idna")]
 const IDN_VARIATION_SELECTORS: RangeInclusive<char> = '\u{FE00}'..='\u{FE0F}';
+#[cfg(feature = "format-idna")]
 const ZERO_WIDTH_NON_JOINER: char = '\u{200C}';
+#[cfg(feature = "format-idna")]
 const RIGHT_TO_LEFT: [RangeInclusive<char>; 7] = [
     '\u{590}'..='\u{8FF}',
     '\u{FB1D}'..='\u{FDFF}',
@@ -71,12 +81,14 @@ const RIGHT_TO_LEFT: [RangeInclusive<char>; 7] = [
     '\u{200F}'..='\u{200F}',
     '\u{61C}'..='\u{61C}',
 ];
+#[cfg(feature = "format-idna")]
 const ARABIC_LETTERS: [RangeInclusive<char>; 4] = [
     '\u{620}'..='\u{64A}',
     '\u{66E}'..='\u{6D3}',
     '\u{6FA}'..='\u{6FF}',
     '\u{750}'..='\u{77F}',
 ];
+#[cfg(feature = "format-idna")]
 const ARABIC_NUMBERS: [RangeInclusive<char>; 6] = [
     '\u{600}'..='\u{605}',
     '\u{660}'..='\u{669}',
@@ -85,6 +97,7 @@ const ARABIC_NUMBERS: [RangeInclusive<char>; 6] = [
     '\u{8E2}'..='\u{8E2}',
     '\u{10E60}'..='\u{10E7E}',
 ];
+#[cfg(feature = "format-idna")]
 const EUROPEAN_NUMBERS: [RangeInclusive<char>; 2] = ['0'..='9', '\u{6F0}'..='\u{6F9}'];
 
 pub(crate) const fn is_valid_uri_template(template: &str) -> bool {
@@ -400,15 +413,19 @@ pub(crate) fn is_valid_hostname(hostname: &str) -> bool {
             let Some(decoded) = nanocode_url::punycode::decode(payload) else {
                 return false;
             };
+            #[cfg(feature = "format-idna")]
             if !validate_unicode_label(&decoded) {
                 return false;
             }
+            #[cfg(not(feature = "format-idna"))]
+            let _ = decoded;
         }
     }
 
     true
 }
 
+#[cfg(feature = "format-idna")]
 const fn is_idna_pvalid_category(category: GeneralCategory) -> bool {
     matches!(
         category,
@@ -419,6 +436,7 @@ const fn is_idna_pvalid_category(category: GeneralCategory) -> bool {
     )
 }
 
+#[cfg(feature = "format-idna")]
 fn validate_unicode_label(label: &str) -> bool {
     let mut chars = label.chars().peekable();
     if let Some(&first) = chars.peek() {
@@ -487,6 +505,7 @@ fn validate_unicode_label(label: &str) -> bool {
         || (has_arabic_indic_digits && has_extended_arabic_indic_digits))
 }
 
+#[cfg(feature = "format-idna")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
     Left,
@@ -497,10 +516,12 @@ enum Direction {
     Neutral,
 }
 
+#[cfg(feature = "format-idna")]
 fn in_ranges(ranges: &[RangeInclusive<char>], value: char) -> bool {
     ranges.iter().any(|range| range.contains(&value))
 }
 
+#[cfg(feature = "format-idna")]
 fn direction(value: char) -> Direction {
     if in_ranges(&ARABIC_NUMBERS, value) {
         return Direction::ArabicNumber;
@@ -518,6 +539,7 @@ fn direction(value: char) -> Direction {
     }
 }
 
+#[cfg(feature = "format-idna")]
 fn satisfies_bidi_rule(label: &str) -> bool {
     let directions: Vec<Direction> = label.chars().map(direction).collect();
     let Some(first) = directions.first() else {
@@ -547,12 +569,14 @@ fn satisfies_bidi_rule(label: &str) -> bool {
     }
 }
 
+#[cfg(feature = "format-idna")]
 fn joins_arabic(mut chars: impl Iterator<Item = char>) -> bool {
     chars
         .find(|value| get_general_category(*value) != GeneralCategory::NonspacingMark)
         .is_some_and(|value| in_ranges(&ARABIC_LETTERS, value))
 }
 
+#[cfg(feature = "format-idna")]
 fn valid_non_joiners(label: &[char]) -> bool {
     label.iter().enumerate().all(|(index, value)| {
         *value != ZERO_WIDTH_NON_JOINER
@@ -564,12 +588,14 @@ fn valid_non_joiners(label: &[char]) -> bool {
     })
 }
 
+#[cfg(feature = "format-idna")]
 fn valid_unicode_hyphens(label: &[char]) -> bool {
     label.first() != Some(&'-')
         && label.last() != Some(&'-')
         && !(label.get(2) == Some(&'-') && label.get(3) == Some(&'-'))
 }
 
+#[cfg(feature = "format-idna")]
 fn idn_to_unicode(hostname: &str) -> String {
     let kept: String = hostname
         .chars()
@@ -582,6 +608,7 @@ fn idn_to_unicode(hostname: &str) -> String {
     mapped.nfc().collect()
 }
 
+#[cfg(feature = "format-idna")]
 fn idn_to_ascii(hostname: &str) -> Option<String> {
     let mut ascii = String::with_capacity(hostname.len());
     for (index, label) in idn_to_unicode(hostname).split(IDN_FULL_STOPS).enumerate() {
@@ -598,6 +625,7 @@ fn idn_to_ascii(hostname: &str) -> Option<String> {
     Some(ascii)
 }
 
+#[cfg(feature = "format-idna")]
 #[must_use]
 pub(crate) fn is_valid_idn_hostname(hostname: &str) -> bool {
     let Some(ascii_hostname) = idn_to_ascii(hostname) else {
@@ -633,6 +661,12 @@ pub(crate) fn is_valid_idn_hostname(hostname: &str) -> bool {
             .any(|value| matches!(direction(value), Direction::Right | Direction::ArabicNumber))
     });
     !bidi || labels.iter().all(|label| satisfies_bidi_rule(label))
+}
+
+#[cfg(not(feature = "format-idna"))]
+#[must_use]
+pub(crate) fn is_valid_idn_hostname(hostname: &str) -> bool {
+    is_valid_hostname(hostname)
 }
 
 #[inline]

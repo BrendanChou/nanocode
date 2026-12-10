@@ -73,9 +73,10 @@ pub(super) fn run_rounds<'a>(
                         }
                         turn::carry_steers(&owner, turn, policy.as_ref(), &operation, &carried)
                             .await?;
-                        turn.pending
-                            .make_contiguous()
-                            .sort_by_key(|steer| steer.index);
+                        nanocode_sync::sort::insertion_by(
+                            turn.pending.make_contiguous(),
+                            |a, b| a.index.cmp(&b.index),
+                        );
                         turn.model_call_index = index.max(1);
                         Ok::<(), NanocodeError>(())
                     })

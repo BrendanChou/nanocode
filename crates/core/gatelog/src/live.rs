@@ -1965,11 +1965,24 @@ impl LiveContext {
     }
 
     pub fn apply_stored(&mut self, decoded: Decoded, stored: u64) -> Result<(), LiveError> {
+        self.apply_stored_inner(decoded, stored, true)
+    }
+
+    pub(crate) fn apply_stored_inner(
+        &mut self,
+        decoded: Decoded,
+        stored: u64,
+        record_index: bool,
+    ) -> Result<(), LiveError> {
         let before = self.gates.len();
-        self.apply(decoded)?;
+        self.apply_inner(decoded, record_index)?;
         assert!(self.gates.len() <= before + 1, "one gate applies at a time");
         self.stored += stored;
         Ok(())
+    }
+
+    pub(crate) fn set_index(&mut self, index: ContentIndex) {
+        self.index = index;
     }
 
     #[must_use]
@@ -2106,6 +2119,10 @@ impl LiveContext {
     }
 
     pub fn apply(&mut self, decoded: Decoded) -> Result<(), LiveError> {
+        self.apply_inner(decoded, true)
+    }
+
+    fn apply_inner(&mut self, decoded: Decoded, record_index: bool) -> Result<(), LiveError> {
         let Decoded {
             header,
             entries,
@@ -2144,7 +2161,9 @@ impl LiveContext {
             };
             for content in contents(&entry) {
                 self.check(content, at, &mut ord)?;
-                self.index.record(content, at);
+                if record_index {
+                    self.index.record(content, at);
+                }
                 if let Content::Inline(bytes) = content {
                     self.resident += bytes.len();
                 }

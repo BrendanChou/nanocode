@@ -978,7 +978,7 @@ async fn unfinished_facts(
             other => return Err(invalid(&format!("a step of kind {other}"))),
         }
     }
-    models.sort_by_key(|(index, _)| *index);
+    nanocode_sync::sort::insertion_by(&mut models, |a, b| a.0.cmp(&b.0));
     let mut facts = Vec::new();
     let mut steers: Vec<&nanocode_durability::UnfinishedSteer> = unfinished
         .steers

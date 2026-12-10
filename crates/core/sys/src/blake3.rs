@@ -1089,29 +1089,30 @@ mod lanes {
             let (groups, inputs_rest) = inputs.as_chunks::<LANES_MIN>();
             let (output_groups, outputs_rest) = outputs.as_chunks_mut::<LANES_MIN>();
             for (group, output) in groups.iter().zip(output_groups) {
-                hash4(array::from_fn(|lane| group[lane].as_slice()), BLOCKS, lanes, output);
+                // SAFETY: Every lane points to a fixed-size `[[u8; BLOCK_BYTES]; BLOCKS]` array.
+                unsafe {
+                    hash4(
+                        array::from_fn(|lane| group[lane].as_ptr()),
+                        BLOCKS,
+                        lanes,
+                        output,
+                    );
+                }
                 lanes = lanes.advanced(LANES_MIN);
             }
             if let Some(last) = inputs_rest.len().checked_sub(1) {
                 let mut padded = [[0u8; CHAINING_BYTES]; LANES_MIN];
-                hash4(
-                    array::from_fn(|lane| inputs_rest[lane.min(last)].as_slice()),
-                    BLOCKS,
-                    lanes,
-                    &mut padded,
-                );
+                // SAFETY: Every lane points to a fixed-size `[[u8; BLOCK_BYTES]; BLOCKS]` array.
+                unsafe {
+                    hash4(
+                        array::from_fn(|lane| inputs_rest[lane.min(last)].as_ptr()),
+                        BLOCKS,
+                        lanes,
+                        &mut padded,
+                    );
+                }
                 outputs_rest.copy_from_slice(&padded[..inputs_rest.len()]);
             }
-        }
-
-        #[inline]
-        fn load(bytes: &[u8; LOAD_BYTES]) -> v128 {
-            unsafe { v128_load(bytes.as_ptr().cast()) }
-        }
-
-        #[inline]
-        fn store(vector: v128, bytes: &mut [u8; LOAD_BYTES]) {
-            unsafe { v128_store(bytes.as_mut_ptr().cast(), vector) }
         }
 
         #[inline]
@@ -1170,34 +1171,47 @@ mod lanes {
 
         #[inline]
         fn message(blocks: [&[u8; BLOCK_BYTES]; LANES_MIN]) -> [v128; 16] {
-            let mut message = [u32x4_splat(0); 16];
-            for (lane, block) in blocks.iter().enumerate() {
-                for (quarter, bytes) in block.as_chunks::<LOAD_BYTES>().0.iter().enumerate() {
-                    message[quarter * LANES_MIN + lane] = load(bytes);
-                }
-            }
-            for square in message.as_chunks_mut::<LANES_MIN>().0 {
-                *square = transpose(*square);
-            }
-            message
+            let q0 = transpose(array::from_fn(|lane| {
+                // SAFETY: Each block is 64 bytes; offset 0..16 is in bounds.
+                unsafe { v128_load(blocks[lane].as_ptr().cast()) }
+            }));
+            let q1 = transpose(array::from_fn(|lane| {
+                // SAFETY: Each block is 64 bytes; offset 16..32 is in bounds.
+                unsafe { v128_load(blocks[lane].as_ptr().add(LOAD_BYTES).cast()) }
+            }));
+            let q2 = transpose(array::from_fn(|lane| {
+                // SAFETY: Each block is 64 bytes; offset 32..48 is in bounds.
+                unsafe { v128_load(blocks[lane].as_ptr().add(2 * LOAD_BYTES).cast()) }
+            }));
+            let q3 = transpose(array::from_fn(|lane| {
+                // SAFETY: Each block is 64 bytes; offset 48..64 is in bounds.
+                unsafe { v128_load(blocks[lane].as_ptr().add(3 * LOAD_BYTES).cast()) }
+            }));
+            [
+                q0[0], q0[1], q0[2], q0[3], q1[0], q1[1], q1[2], q1[3], q2[0], q2[1], q2[2], q2[3],
+                q3[0], q3[1], q3[2], q3[3],
+            ]
         }
 
+        /// # Safety
+        /// Each pointer in `inputs` must be valid for reads of `blocks` contiguous
+        /// `[u8; BLOCK_BYTES]` blocks.
         #[inline(never)]
-        fn hash4(
-            inputs: [&[[u8; BLOCK_BYTES]]; LANES_MIN],
+        unsafe fn hash4(
+            inputs: [*const [u8; BLOCK_BYTES]; LANES_MIN],
             blocks: usize,
             lanes: Lanes,
             outputs: &mut [[u8; CHAINING_BYTES]; LANES_MIN],
         ) {
-            let mut h = [set1(0); CHAINING_WORDS];
-            for (vector, word) in h.iter_mut().zip(lanes.key) {
-                *vector = set1(word);
-            }
+            let mut h: [v128; CHAINING_WORDS] = array::from_fn(|index| set1(lanes.key[index]));
             let (counter_low, counter_high) = lanes.counter_words::<LANES_MIN>();
             let counter_low = set4(counter_low);
             let counter_high = set4(counter_high);
             for block in 0..blocks {
-                let m = message(array::from_fn(|lane| &inputs[lane][block]));
+                let m = message(array::from_fn(|lane| {
+                    // SAFETY: Caller guarantees `block < blocks` is in bounds for every lane.
+                    unsafe { &*inputs[lane].add(block) }
+                }));
                 lanes_compress!(
                     h,
                     m,
@@ -1209,9 +1223,11 @@ mod lanes {
             let low = transpose([h[0], h[1], h[2], h[3]]);
             let high = transpose([h[4], h[5], h[6], h[7]]);
             for (lane, output) in outputs.iter_mut().enumerate() {
-                let halves = output.as_chunks_mut::<LOAD_BYTES>().0;
-                store(low[lane], &mut halves[0]);
-                store(high[lane], &mut halves[1]);
+                // SAFETY: `output` is 32 bytes; storing two 16-byte vectors at 0 and 16 is in bounds.
+                unsafe {
+                    v128_store(output.as_mut_ptr().cast(), low[lane]);
+                    v128_store(output.as_mut_ptr().add(LOAD_BYTES).cast(), high[lane]);
+                }
             }
         }
     }
@@ -1231,7 +1247,58 @@ pub fn compress(
     Some(unsafe { rows::compress(chaining_value, words, counter, block_len, flags) })
 }
 
-#[cfg(not(target_arch = "x86_64"))]
+#[cfg(target_arch = "x86_64")]
+pub fn compress_block(
+    chaining_value: &[u32; CHAINING_WORDS],
+    block: &[u8; BLOCK_BYTES],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> Option<[u32; CHAINING_WORDS]> {
+    if !std::arch::is_x86_feature_detected!("sse4.1") {
+        return None;
+    }
+    Some(unsafe { rows::compress_block(chaining_value, block, counter, block_len, flags) })
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub fn compress(
+    chaining_value: &[u32; CHAINING_WORDS],
+    words: &[u32; 16],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> Option<[u32; CHAINING_WORDS]> {
+    Some(wasm_rows::compress(
+        chaining_value,
+        words,
+        counter,
+        block_len,
+        flags,
+    ))
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+pub fn compress_block(
+    chaining_value: &[u32; CHAINING_WORDS],
+    block: &[u8; BLOCK_BYTES],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> Option<[u32; CHAINING_WORDS]> {
+    Some(wasm_rows::compress_block(
+        chaining_value,
+        block,
+        counter,
+        block_len,
+        flags,
+    ))
+}
+
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
 pub const fn compress(
     _: &[u32; CHAINING_WORDS],
     _: &[u32; 16],
@@ -1242,9 +1309,188 @@ pub const fn compress(
     None
 }
 
+#[cfg(not(any(
+    target_arch = "x86_64",
+    all(target_arch = "wasm32", target_feature = "simd128")
+)))]
+pub const fn compress_block(
+    _: &[u32; CHAINING_WORDS],
+    _: &[u8; BLOCK_BYTES],
+    _: u64,
+    _: u32,
+    _: u32,
+) -> Option<[u32; CHAINING_WORDS]> {
+    None
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+mod wasm_rows {
+    use super::{BLOCK_BYTES, CHAINING_WORDS};
+    use core::arch::wasm32::*;
+
+    const IV: [u32; 4] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a];
+
+    #[inline(always)]
+    fn rot16(vector: v128) -> v128 {
+        i8x16_shuffle::<2, 3, 0, 1, 6, 7, 4, 5, 10, 11, 8, 9, 14, 15, 12, 13>(vector, vector)
+    }
+
+    #[inline(always)]
+    fn rot12(vector: v128) -> v128 {
+        v128_or(u32x4_shr(vector, 12), u32x4_shl(vector, 20))
+    }
+
+    #[inline(always)]
+    fn rot8(vector: v128) -> v128 {
+        i8x16_shuffle::<1, 2, 3, 0, 5, 6, 7, 4, 9, 10, 11, 8, 13, 14, 15, 12>(vector, vector)
+    }
+
+    #[inline(always)]
+    fn rot7(vector: v128) -> v128 {
+        v128_or(u32x4_shr(vector, 7), u32x4_shl(vector, 25))
+    }
+
+    #[inline(always)]
+    fn first(rows: &mut [v128; 4], message: v128) {
+        rows[0] = u32x4_add(u32x4_add(rows[0], message), rows[1]);
+        rows[3] = rot16(v128_xor(rows[3], rows[0]));
+        rows[2] = u32x4_add(rows[2], rows[3]);
+        rows[1] = rot12(v128_xor(rows[1], rows[2]));
+    }
+
+    #[inline(always)]
+    fn second(rows: &mut [v128; 4], message: v128) {
+        rows[0] = u32x4_add(u32x4_add(rows[0], message), rows[1]);
+        rows[3] = rot8(v128_xor(rows[3], rows[0]));
+        rows[2] = u32x4_add(rows[2], rows[3]);
+        rows[1] = rot7(v128_xor(rows[1], rows[2]));
+    }
+
+    #[inline(always)]
+    fn diagonalize(rows: &mut [v128; 4]) {
+        rows[0] = i32x4_shuffle::<3, 0, 1, 2>(rows[0], rows[0]);
+        rows[3] = i32x4_shuffle::<2, 3, 0, 1>(rows[3], rows[3]);
+        rows[2] = i32x4_shuffle::<1, 2, 3, 0>(rows[2], rows[2]);
+    }
+
+    #[inline(always)]
+    fn undiagonalize(rows: &mut [v128; 4]) {
+        rows[0] = i32x4_shuffle::<1, 2, 3, 0>(rows[0], rows[0]);
+        rows[3] = i32x4_shuffle::<2, 3, 0, 1>(rows[3], rows[3]);
+        rows[2] = i32x4_shuffle::<3, 0, 1, 2>(rows[2], rows[2]);
+    }
+
+    #[inline(always)]
+    fn mixed(rows: &mut [v128; 4], message: [v128; 4]) {
+        first(rows, message[0]);
+        second(rows, message[1]);
+        diagonalize(rows);
+        first(rows, message[2]);
+        second(rows, message[3]);
+        undiagonalize(rows);
+    }
+
+    #[inline(always)]
+    fn permuted(m: [v128; 4]) -> [v128; 4] {
+        let t0 = i32x4_shuffle::<1, 5, 7, 2>(m[0], m[1]);
+        let m23 = i32x4_shuffle::<2, 7, 0, 0>(m[2], m[3]);
+        let t1 = i32x4_shuffle::<3, 4, 0, 5>(m[0], m23);
+        let m12 = i32x4_shuffle::<0, 7, 0, 0>(m[1], m[2]);
+        let t2 = i32x4_shuffle::<0, 4, 5, 1>(m[3], m12);
+        let m13 = i32x4_shuffle::<2, 6, 0, 0>(m[1], m[3]);
+        let t3 = i32x4_shuffle::<1, 5, 4, 0>(m[2], m13);
+        [t0, t1, t2, t3]
+    }
+
+    #[inline(never)]
+    fn compress_vecs(
+        chaining_value: &[u32; CHAINING_WORDS],
+        m: [v128; 4],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; CHAINING_WORDS] {
+        let mut rows = [
+            // SAFETY: `chaining_value` has 8 u32s (32 bytes); offsets 0 and 4 are in bounds.
+            unsafe { v128_load(chaining_value.as_ptr().cast()) },
+            unsafe { v128_load(chaining_value.as_ptr().add(4).cast()) },
+            u32x4(IV[0], IV[1], IV[2], IV[3]),
+            u32x4(
+                counter as u32,
+                (counter >> u32::BITS) as u32,
+                block_len,
+                flags,
+            ),
+        ];
+        let mut message = [
+            i32x4_shuffle::<0, 2, 4, 6>(m[0], m[1]),
+            i32x4_shuffle::<1, 3, 5, 7>(m[0], m[1]),
+            i32x4_shuffle::<6, 0, 2, 4>(m[2], m[3]),
+            i32x4_shuffle::<7, 1, 3, 5>(m[2], m[3]),
+        ];
+        mixed(&mut rows, message);
+        for _ in 1..7 {
+            message = permuted(message);
+            mixed(&mut rows, message);
+        }
+        let mut output = [0u32; CHAINING_WORDS];
+        // SAFETY: `output` has 8 u32s (32 bytes); offsets 0 and 4 are in bounds.
+        unsafe {
+            v128_store(output.as_mut_ptr().cast(), v128_xor(rows[0], rows[2]));
+            v128_store(
+                output.as_mut_ptr().add(4).cast(),
+                v128_xor(rows[1], rows[3]),
+            );
+        }
+        output
+    }
+
+    #[inline]
+    pub(super) fn compress(
+        chaining_value: &[u32; CHAINING_WORDS],
+        words: &[u32; 16],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; CHAINING_WORDS] {
+        let ptr = words.as_ptr();
+        // SAFETY: `words` has 16 u32s (64 bytes); four 16-byte loads are in bounds.
+        let m = unsafe {
+            [
+                v128_load(ptr.cast()),
+                v128_load(ptr.add(4).cast()),
+                v128_load(ptr.add(8).cast()),
+                v128_load(ptr.add(12).cast()),
+            ]
+        };
+        compress_vecs(chaining_value, m, counter, block_len, flags)
+    }
+
+    #[inline]
+    pub(super) fn compress_block(
+        chaining_value: &[u32; CHAINING_WORDS],
+        block: &[u8; BLOCK_BYTES],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; CHAINING_WORDS] {
+        let ptr = block.as_ptr();
+        // SAFETY: `block` is 64 bytes and wasm32 is little-endian; four 16-byte loads are in bounds.
+        let m = unsafe {
+            [
+                v128_load(ptr.cast()),
+                v128_load(ptr.add(16).cast()),
+                v128_load(ptr.add(32).cast()),
+                v128_load(ptr.add(48).cast()),
+            ]
+        };
+        compress_vecs(chaining_value, m, counter, block_len, flags)
+    }
+}
+
 #[cfg(target_arch = "x86_64")]
 mod rows {
-    use super::CHAINING_WORDS;
+    use super::{BLOCK_BYTES, CHAINING_WORDS};
     use core::arch::x86_64::*;
 
     const IV: [u32; 4] = [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a];
@@ -1358,9 +1604,9 @@ mod rows {
     }
 
     #[target_feature(enable = "sse4.1")]
-    pub(super) fn compress(
+    fn compress_vecs(
         chaining_value: &[u32; CHAINING_WORDS],
-        words: &[u32; 16],
+        m: [__m128i; 4],
         counter: u64,
         block_len: u32,
         flags: u32,
@@ -1376,12 +1622,6 @@ mod rows {
                 block_len as i32,
                 flags as i32,
             ),
-        ];
-        let m = [
-            load(&words[..4]),
-            load(&words[4..8]),
-            load(&words[8..12]),
-            load(&words[12..]),
         ];
         let mut message = [
             pick::<{ order(2, 0, 2, 0) }>(m[0], m[1]),
@@ -1403,5 +1643,43 @@ mod rows {
             );
         }
         output
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) fn compress(
+        chaining_value: &[u32; CHAINING_WORDS],
+        words: &[u32; 16],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; CHAINING_WORDS] {
+        let load = |words: &[u32]| unsafe { _mm_loadu_si128(words.as_ptr().cast()) };
+        let m = [
+            load(&words[..4]),
+            load(&words[4..8]),
+            load(&words[8..12]),
+            load(&words[12..]),
+        ];
+        compress_vecs(chaining_value, m, counter, block_len, flags)
+    }
+
+    #[target_feature(enable = "sse4.1")]
+    pub(super) fn compress_block(
+        chaining_value: &[u32; CHAINING_WORDS],
+        block: &[u8; BLOCK_BYTES],
+        counter: u64,
+        block_len: u32,
+        flags: u32,
+    ) -> [u32; CHAINING_WORDS] {
+        let ptr = block.as_ptr();
+        let m = unsafe {
+            [
+                _mm_loadu_si128(ptr.cast()),
+                _mm_loadu_si128(ptr.add(16).cast()),
+                _mm_loadu_si128(ptr.add(32).cast()),
+                _mm_loadu_si128(ptr.add(48).cast()),
+            ]
+        };
+        compress_vecs(chaining_value, m, counter, block_len, flags)
     }
 }

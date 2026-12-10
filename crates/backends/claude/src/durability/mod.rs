@@ -2458,7 +2458,7 @@ impl ClaudeExecution {
                 })
                 .collect::<Vec<_>>()
         });
-        notices.sort_by(|(left, _), (right, _)| left.cmp(right));
+        nanocode_sync::sort::insertion_by(&mut notices, |(left, _), (right, _)| left.cmp(right));
         notices
             .into_iter()
             .map(|(_, notice)| {

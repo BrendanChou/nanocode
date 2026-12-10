@@ -37,7 +37,7 @@ pub(super) fn deserialize(
         | StructForm::InternallyTagged(variant_ident)
         | StructForm::Untagged(variant_ident) => quote!(#construct::#variant_ident),
     };
-    let expecting = match form {
+    let default_expecting = match form {
         StructForm::Struct => format!("struct {}", params.type_name()),
         StructForm::ExternallyTagged(variant_ident)
         | StructForm::InternallyTagged(variant_ident)
@@ -45,7 +45,8 @@ pub(super) fn deserialize(
             format!("struct variant {}::{}", params.type_name(), variant_ident)
         }
     };
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let expecting = cattrs.expecting().unwrap_or(&default_expecting);
+    let expecting_expr = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "struct");
 
     let deserialized_fields: Vec<_> = fields
         .iter()
@@ -111,15 +112,21 @@ pub(super) fn deserialize(
         _ => None,
     };
 
-    let fields_stmt = if has_flatten {
-        None
-    } else {
+    let emit_fields = !has_flatten && cattrs.deny_unknown_fields();
+    let fields_stmt = if emit_fields {
         let field_names = deserialized_fields.iter().flat_map(|field| field.aliases);
 
         Some(quote! {
             #[doc(hidden)]
             const FIELDS: &'static [&'static str] = &[ #(#field_names),* ];
         })
+    } else {
+        None
+    };
+    let fields_arg = if emit_fields {
+        quote!(FIELDS)
+    } else {
+        quote!(&[])
     };
 
     let visitor_expr = quote! {
@@ -135,14 +142,14 @@ pub(super) fn deserialize(
         StructForm::Struct => {
             let type_name = cattrs.name().deserialize_name();
             quote! {
-                _serde::Deserializer::deserialize_struct(__deserializer, #type_name, FIELDS, #visitor_expr)
+                _serde::Deserializer::deserialize_struct(__deserializer, #type_name, #fields_arg, #visitor_expr)
             }
         }
         StructForm::ExternallyTagged(_) if has_flatten => quote! {
             _serde::de::VariantAccess::newtype_variant_seed(__variant, #visitor_expr)
         },
         StructForm::ExternallyTagged(_) => quote! {
-            _serde::de::VariantAccess::struct_variant(__variant, FIELDS, #visitor_expr)
+            _serde::de::VariantAccess::struct_variant(__variant, #fields_arg, #visitor_expr)
         },
         StructForm::InternallyTagged(_) => quote! {
             _serde::Deserializer::deserialize_any(__deserializer, #visitor_expr)
@@ -166,7 +173,7 @@ pub(super) fn deserialize(
             type Value = #this_type #ty_generics;
 
             fn expecting(&self, __formatter: &mut _serde::#private::Formatter) -> _serde::#private::fmt::Result {
-                _serde::#private::Formatter::write_str(__formatter, #expecting)
+                _serde::#private::Formatter::write_str(__formatter, #expecting_expr)
             }
 
             #visit_seq

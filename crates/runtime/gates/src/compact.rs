@@ -24,6 +24,13 @@ pub(crate) const fn client(entry: &Entry) -> bool {
     }
 }
 
+fn sort_and_dedup_seen(ids: &mut Vec<(u64, ClientId)>) {
+    nanocode_sync::sort::sort_unstable_by(ids, |left, right| {
+        left.1.cmp(&right.1).then(right.0.cmp(&left.0))
+    });
+    ids.dedup_by(|later, kept| later.1 == kept.1);
+}
+
 impl GateSession {
     pub fn seen_window(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
         let writer = self.writer()?;
@@ -47,8 +54,7 @@ impl GateSession {
             })
             .filter(|(turn, _)| window.holds(*turn, now))
             .collect();
-        ids.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)));
-        ids.dedup_by(|later, kept| later.1 == kept.1);
+        sort_and_dedup_seen(&mut ids);
         Ok(ids)
     }
 
@@ -71,8 +77,7 @@ impl GateSession {
             }
             after_seen = matches!(live.entry, Entry::Seen(_));
         }
-        ids.sort_unstable_by(|left, right| left.1.cmp(&right.1).then(right.0.cmp(&left.0)));
-        ids.dedup_by(|later, kept| later.1 == kept.1);
+        sort_and_dedup_seen(&mut ids);
         Ok(ids)
     }
 

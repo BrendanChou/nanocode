@@ -385,7 +385,7 @@ fn hash_parents(
         Some(instructions) => instructions.hash_parents(parents, &IV, 0, chaining_values),
         None => {
             for (parent, chaining_value) in parents.iter().zip(chaining_values) {
-                let words = compress(&IV, &block_words(parent), 0, BLOCK_BYTES as u32, PARENT);
+                let words = compress_block_bytes(&IV, parent, 0, BLOCK_BYTES as u32, PARENT);
                 *chaining_value = chaining_bytes(&words);
             }
         }
@@ -447,10 +447,9 @@ impl ChunkState {
     }
 
     fn compress_block(&mut self, block: &[u8; BLOCK_BYTES]) {
-        let words = block_words(block);
-        self.chaining_value = compress(
+        self.chaining_value = compress_block_bytes(
             &self.chaining_value,
-            &words,
+            block,
             self.counter,
             BLOCK_BYTES as u32,
             self.start_flag(),
@@ -597,6 +596,23 @@ const fn round(
 }
 
 #[inline(always)]
+fn compress_block_bytes(
+    chaining_value: &[u32; CHAINING_WORDS],
+    block: &[u8; BLOCK_BYTES],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; CHAINING_WORDS] {
+    if let Some(output) =
+        nanocode_sys::blake3::compress_block(chaining_value, block, counter, block_len, flags)
+    {
+        return output;
+    }
+    let words = block_words(block);
+    compress_scalar(chaining_value, &words, counter, block_len, flags)
+}
+
+#[inline(always)]
 fn compress(
     chaining_value: &[u32; CHAINING_WORDS],
     words: &[u32; BLOCK_WORDS],
@@ -609,6 +625,17 @@ fn compress(
     {
         return output;
     }
+    compress_scalar(chaining_value, words, counter, block_len, flags)
+}
+
+#[inline(always)]
+fn compress_scalar(
+    chaining_value: &[u32; CHAINING_WORDS],
+    words: &[u32; BLOCK_WORDS],
+    counter: u64,
+    block_len: u32,
+    flags: u32,
+) -> [u32; CHAINING_WORDS] {
     let mut state = [
         chaining_value[0],
         chaining_value[1],
@@ -627,9 +654,9 @@ fn compress(
         block_len,
         flags,
     ];
-    for schedule in &MESSAGE_SCHEDULE {
-        round(&mut state, words, schedule);
-    }
+    unrolled!(r in [0 1 2 3 4 5 6] {
+        round(&mut state, words, &MESSAGE_SCHEDULE[r]);
+    });
     let mut output = [0u32; CHAINING_WORDS];
     for (index, word) in output.iter_mut().enumerate() {
         *word = state[index] ^ state[index + CHAINING_WORDS];

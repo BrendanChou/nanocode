@@ -364,7 +364,7 @@ impl Hashed {
             prefix.extend(sent_hashes);
             sent_hashes = prefix;
             hashes_from = missing.start;
-            read_overrides.sort_by_key(|&(index, _)| index);
+            nanocode_sync::sort::insertion_by(&mut read_overrides, |a, b| a.0.cmp(&b.0));
         }
         let override_cut = read_overrides.partition_point(|&(index, _)| index < known);
         read_overrides.truncate(override_cut);

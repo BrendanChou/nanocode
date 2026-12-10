@@ -64,15 +64,13 @@ impl Default for SequenceDTable {
 }
 impl SequenceDTable {
     #[inline(always)]
-    pub(crate) fn get_entry_raw(&self, state: usize) -> Result<u64> {
-        let entry = self
-            .entries
-            .get(state)
-            .ok_or(Error::Corruption("invalid FSE sequence state"))?;
-        Ok(u64::from(entry.new_state)
-            | (u64::from(entry.nb_bits) << 16)
-            | (u64::from(entry.nb_additional_bits) << 24)
-            | (u64::from(entry.baseline) << 32))
+    pub(crate) const fn get_entry_raw(&self, state: usize) -> u64 {
+        debug_assert!(state < TABLESIZE_MAX);
+        let entry = &self.entries[state & (TABLESIZE_MAX - 1)];
+        (entry.new_state as u64)
+            | ((entry.nb_bits as u64) << 16)
+            | ((entry.nb_additional_bits as u64) << 24)
+            | ((entry.baseline as u64) << 32)
     }
 }
 #[inline(always)]

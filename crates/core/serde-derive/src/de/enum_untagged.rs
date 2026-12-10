@@ -23,11 +23,11 @@ pub(super) fn deserialize(
         .filter(|variant| !variant.attrs.skip_deserializing())
         .map(|variant| Expr(deserialize_variant(params, variant, cattrs)));
 
-    let fallthrough_msg = format!(
+    let default_fallthrough = format!(
         "data did not match any variant of untagged enum {}",
         params.type_name()
     );
-    let fallthrough_msg = cattrs.expecting().unwrap_or(&fallthrough_msg);
+    let fallthrough_msg = crate::de::expecting_expr(cattrs.expecting(), &default_fallthrough, "enum");
 
     let private2 = private;
     quote_block! {

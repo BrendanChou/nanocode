@@ -803,7 +803,7 @@ impl LiveContext {
             .index
             .chunks_sorted(|hash| !self.chunks.contains_key(hash));
         let mut keys: Vec<ChunkKey> = self.chunks.values().copied().collect();
-        keys.sort_unstable_by_key(|key| crate::content::hash_order(&key.hash));
+        nanocode_sync::sort::sort_unstable_by(&mut keys, |a, b| a.hash.cmp(&b.hash));
         self.index_runs(&seen, &whole, &chunks, &keys)
     }
 

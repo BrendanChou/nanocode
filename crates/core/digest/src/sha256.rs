@@ -120,35 +120,52 @@ fn compress_portable(state: &mut [u32; 8], blocks: &[[u8; BLOCK_BYTES]]) {
             *word = u32::from_be_bytes(*bytes);
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
+        macro_rules! sha256_round {
+            ($index:expr) => {{
+                let index: usize = $index;
+                let word = if index < MESSAGE_WORDS {
+                    words[index]
+                } else {
+                    let early = words[(index + 1) % MESSAGE_WORDS];
+                    let late = words[(index + 14) % MESSAGE_WORDS];
+                    let s0 = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
+                    let s1 = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
+                    words[index % MESSAGE_WORDS] = words[index % MESSAGE_WORDS]
+                        .wrapping_add(s0)
+                        .wrapping_add(words[(index + 9) % MESSAGE_WORDS])
+                        .wrapping_add(s1);
+                    words[index % MESSAGE_WORDS]
+                };
+                let first = h
+                    .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
+                    .wrapping_add((e & f) ^ (!e & g))
+                    .wrapping_add(ROUND_CONSTANTS[index])
+                    .wrapping_add(word);
+                let second = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
+                    .wrapping_add((a & b) ^ (a & c) ^ (b & c));
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(first);
+                d = c;
+                c = b;
+                b = a;
+                a = first.wrapping_add(second);
+            }};
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            #[allow(dead_code)]
+            fn keep_rounds_64_macro() {
+                rounds_64!(_index {});
+            }
+            for index in 0..64 {
+                sha256_round!(index);
+            }
+        }
+        #[cfg(not(target_family = "wasm"))]
         rounds_64!(index {
-            let word = if index < MESSAGE_WORDS {
-                words[index]
-            } else {
-                let early = words[(index + 1) % MESSAGE_WORDS];
-                let late = words[(index + 14) % MESSAGE_WORDS];
-                let s0 = early.rotate_right(7) ^ early.rotate_right(18) ^ (early >> 3);
-                let s1 = late.rotate_right(17) ^ late.rotate_right(19) ^ (late >> 10);
-                words[index % MESSAGE_WORDS] = words[index % MESSAGE_WORDS]
-                    .wrapping_add(s0)
-                    .wrapping_add(words[(index + 9) % MESSAGE_WORDS])
-                    .wrapping_add(s1);
-                words[index % MESSAGE_WORDS]
-            };
-            let first = h
-                .wrapping_add(e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25))
-                .wrapping_add((e & f) ^ (!e & g))
-                .wrapping_add(ROUND_CONSTANTS[index])
-                .wrapping_add(word);
-            let second = (a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22))
-                .wrapping_add((a & b) ^ (a & c) ^ (b & c));
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(first);
-            d = c;
-            c = b;
-            b = a;
-            a = first.wrapping_add(second);
+            sha256_round!(index);
         });
         for (slot, value) in state.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *slot = slot.wrapping_add(value);

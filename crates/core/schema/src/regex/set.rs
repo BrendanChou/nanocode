@@ -83,6 +83,7 @@ impl CodePointSet {
         set
     }
 
+    #[cfg(feature = "unicode-regex")]
     pub(super) fn from_sorted(intervals: Vec<Interval>) -> Self {
         for pair in intervals.windows(2) {
             assert!(pair[0].last + 1 < pair[1].first);

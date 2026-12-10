@@ -162,14 +162,17 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         ));
     }
     if builder.upstream_context {
-        builder
-            .tools
-            .sort_by_cached_key(|(definition, _)| {
-                match crate::upstream::tool_definition(&definition.name) {
-                    Some(_) => (false, definition.name.clone()),
-                    None => (true, String::new()),
+        nanocode_sync::sort::sort_by(&mut builder.tools, |(left, _), (right, _)| {
+            let left_up = crate::upstream::tool_definition(&left.name).is_some();
+            let right_up = crate::upstream::tool_definition(&right.name).is_some();
+            right_up.cmp(&left_up).then_with(|| {
+                if left_up {
+                    left.name.cmp(&right.name)
+                } else {
+                    std::cmp::Ordering::Equal
                 }
-            });
+            })
+        });
     }
     let mut handlers = HashMap::new();
     let mut definitions = Vec::new();

@@ -1,5 +1,6 @@
 pub mod formats;
 pub mod sections;
+pub use sections::{WholeAssembled, WholeAssembler};
 pub mod sim;
 
 mod content;

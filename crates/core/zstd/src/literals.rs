@@ -9,8 +9,13 @@ use crate::{
 #[derive(Default)]
 pub(crate) struct LiteralsState {
     huffman_table: Option<HuffmanDTable>,
+    valid: bool,
 }
-impl LiteralsState {}
+impl LiteralsState {
+    pub(crate) const fn reset(&mut self) {
+        self.valid = false;
+    }
+}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct CompressedLiteralsHeader {
     header_size: usize,
@@ -140,15 +145,23 @@ fn decode_huffman_literals_into<'a>(
             )
         };
         match result {
-            Ok(table_size) => table_size,
+            Ok(table_size) => {
+                state.valid = true;
+                table_size
+            }
             Err(error) => {
-                state.huffman_table = None;
+                state.valid = false;
                 return Err(error);
             }
         }
     } else {
         0
     };
+    if !state.valid {
+        return Err(Error::Corruption(
+            "treeless literals require a prior Huff0 table",
+        ));
+    }
     let dtable = state.huffman_table.as_ref().ok_or(Error::Corruption(
         "treeless literals require a prior Huff0 table",
     ))?;

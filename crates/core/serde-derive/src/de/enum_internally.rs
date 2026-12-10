@@ -34,8 +34,8 @@ pub(super) fn deserialize(
             }
         });
 
-    let expecting = format!("internally tagged enum {}", params.type_name());
-    let expecting = cattrs.expecting().unwrap_or(&expecting);
+    let default_expecting = format!("internally tagged enum {}", params.type_name());
+    let expecting = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "enum");
 
     quote_block! {
         #variant_visitor

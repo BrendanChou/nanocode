@@ -6,6 +6,7 @@ const HASH_READ_SIZE: usize = 8;
 const LONG_MATCH: u32 = 8;
 const REPEAT_OFFSETS_START: [u32; 3] = [1, 4, 8];
 pub(crate) const MATCH_MIN: usize = 3;
+pub(crate) type SparseEntries = Vec<(u16, u16)>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum Strategy {
@@ -14,16 +15,16 @@ pub(crate) enum Strategy {
     Lazy,
 }
 
-#[inline]
+#[inline(always)]
 fn read32(data: &[u8], at: usize) -> u32 {
-    let word: [u8; 4] = data[at..at + 4].try_into().expect("four bytes");
-    u32::from_le_bytes(word)
+    let w = &data[at..at + 4];
+    u32::from_le_bytes([w[0], w[1], w[2], w[3]])
 }
 
-#[inline]
+#[inline(always)]
 fn read64(data: &[u8], at: usize) -> u64 {
-    let word: [u8; 8] = data[at..at + 8].try_into().expect("eight bytes");
-    u64::from_le_bytes(word)
+    let w = &data[at..at + 8];
+    u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]])
 }
 
 #[inline]
@@ -33,15 +34,55 @@ const fn hash(word: u64, bytes: u32, log: u32) -> usize {
 
 #[inline(always)]
 fn common(data: &[u8], earlier: usize, current: usize, end: usize) -> usize {
+    let max_len = end - current;
+    let a = &data[earlier..earlier + max_len];
+    let b = &data[current..end];
     let mut length = 0;
-    while current + length + 8 <= end {
-        let difference = read64(data, earlier + length) ^ read64(data, current + length);
-        if difference != 0 {
-            return length + (difference.trailing_zeros() / 8) as usize;
+
+    if max_len >= 8 {
+        let d0 = u64::from_le_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
+            ^ u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
+        if d0 != 0 {
+            return (d0.trailing_zeros() >> 3) as usize;
         }
-        length += 8;
+        length = 8;
+
+        #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+        if max_len >= 24 {
+            use core::arch::wasm32::{u64x2, u8x16_bitmask, u8x16_eq};
+            let (a_chunks, _) = a[8..].as_chunks::<16>();
+            let (b_chunks, _) = b[8..].as_chunks::<16>();
+            for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
+                let av = u64x2(
+                    u64::from_le_bytes([ac[0], ac[1], ac[2], ac[3], ac[4], ac[5], ac[6], ac[7]]),
+                    u64::from_le_bytes([ac[8], ac[9], ac[10], ac[11], ac[12], ac[13], ac[14], ac[15]]),
+                );
+                let bv = u64x2(
+                    u64::from_le_bytes([bc[0], bc[1], bc[2], bc[3], bc[4], bc[5], bc[6], bc[7]]),
+                    u64::from_le_bytes([bc[8], bc[9], bc[10], bc[11], bc[12], bc[13], bc[14], bc[15]]),
+                );
+                let mask = u8x16_bitmask(u8x16_eq(av, bv));
+                if mask != 0xFFFF {
+                    return length + (mask ^ 0xFFFF).trailing_zeros() as usize;
+                }
+                length += 16;
+            }
+        }
+
+        let (a_words, _) = a[length..].as_chunks::<8>();
+        let (b_words, _) = b[length..].as_chunks::<8>();
+        for (aw, bw) in a_words.iter().zip(b_words.iter()) {
+            let difference = u64::from_le_bytes(*aw) ^ u64::from_le_bytes(*bw);
+            if difference != 0 {
+                return length + (difference.trailing_zeros() >> 3) as usize;
+            }
+            length += 8;
+        }
     }
-    while current + length < end && data[earlier + length] == data[current + length] {
+    for (&x, &y) in a[length..].iter().zip(&b[length..]) {
+        if x != y {
+            break;
+        }
         length += 1;
     }
     length
@@ -81,13 +122,15 @@ impl Emitter {
 
     #[inline(always)]
     fn emit(&mut self, data: &[u8], anchor: usize, start: usize, offset: usize, length: usize) {
-        assert!(anchor <= start, "a match starts after its literals");
-        assert!(length >= MATCH_MIN, "a match is at least {MATCH_MIN} bytes");
-        assert!(
+        debug_assert!(anchor <= start, "a match starts after its literals");
+        debug_assert!(length >= MATCH_MIN, "a match is at least {MATCH_MIN} bytes");
+        debug_assert!(
             offset >= 1 && offset <= start,
             "a match reaches back into the history"
         );
-        self.literals.extend_from_slice(&data[anchor..start]);
+        if anchor < start {
+            self.literals.extend_from_slice(&data[anchor..start]);
+        }
         let literal_length = (start - anchor) as u32;
         let offset_base = self.offset_base(offset as u32, literal_length == 0);
         self.sequences.push(Sequence {
@@ -257,7 +300,7 @@ impl Matcher {
         }
     }
 
-    pub(crate) fn collect_sparse(&self) -> (Vec<(u16, u16)>, Vec<(u16, u16)>) {
+    pub(crate) fn collect_sparse(&self) -> (SparseEntries, SparseEntries) {
         let base = self.base;
         let mut long_entries = Vec::new();
         for (slot, &val) in self.long.iter().enumerate() {
@@ -285,24 +328,47 @@ impl Matcher {
         if start >= last {
             return;
         }
-        for position in start..last {
-            let word = read64(data, position);
-            match self.strategy {
-                Strategy::Fast => {
-                    self.long[hash(word, self.match_bytes, self.hash_log)] =
+        let hash_log = self.hash_log;
+        let chain_log = self.chain_log;
+        let match_bytes = self.match_bytes;
+        match self.strategy {
+            Strategy::Fast => {
+                let long = &mut self.long[..];
+                assert!(long.len().is_power_of_two());
+                let long_mask = long.len() - 1;
+                for position in start..last {
+                    let word = read64(data, position);
+                    long[hash(word, match_bytes, hash_log) & long_mask] =
                         (position as u32).wrapping_add(base);
                 }
-                Strategy::DoubleFast => {
-                    self.long[hash(word, LONG_MATCH, self.hash_log)] =
+            }
+            Strategy::DoubleFast => {
+                let long = &mut self.long[..];
+                let short = &mut self.short[..];
+                assert!(long.len().is_power_of_two());
+                assert!(short.len().is_power_of_two());
+                let long_mask = long.len() - 1;
+                let short_mask = short.len() - 1;
+                for position in start..last {
+                    let word = read64(data, position);
+                    long[hash(word, LONG_MATCH, hash_log) & long_mask] =
                         (position as u32).wrapping_add(base);
-                    self.short[hash(word, self.match_bytes, self.chain_log)] =
+                    short[hash(word, match_bytes, chain_log) & short_mask] =
                         (position as u32).wrapping_add(base);
                 }
-                Strategy::Lazy => {
-                    let chain_mask = self.short.len() - 1;
-                    let slot = hash(word, self.match_bytes, self.hash_log);
-                    self.short[position & chain_mask] = self.long[slot];
-                    self.long[slot] = (position as u32).wrapping_add(base);
+            }
+            Strategy::Lazy => {
+                let long = &mut self.long[..];
+                let short = &mut self.short[..];
+                assert!(long.len().is_power_of_two());
+                assert!(short.len().is_power_of_two());
+                let long_mask = long.len() - 1;
+                let chain_mask = short.len() - 1;
+                for position in start..last {
+                    let word = read64(data, position);
+                    let slot = hash(word, match_bytes, hash_log) & long_mask;
+                    short[position & chain_mask] = long[slot];
+                    long[slot] = (position as u32).wrapping_add(base);
                 }
             }
         }
@@ -339,7 +405,8 @@ impl Matcher {
         let (mut position, mut anchor) = (start, start);
         while position < limit {
             let searched = position;
-            let slot = hash(read64(data, position), bytes, hash_log);
+            let word = read64(data, position);
+            let slot = hash(word, bytes, hash_log);
             let candidate = long[slot & long_mask].wrapping_sub(base) as usize;
             long[slot & long_mask] = (position as u32).wrapping_add(base);
             let first = emitter.repeats[0];
@@ -350,7 +417,7 @@ impl Matcher {
                 emitter.emit(data, anchor, at, first as usize, length);
                 position = at + length;
             } else if reaches(self.distance_max, candidate, position)
-                && read32(data, candidate) == read32(data, position)
+                && read32(data, candidate) == word as u32
             {
                 let mut length = 4 + common(data, candidate + 4, position + 4, end);
                 let (mut earlier, mut at) = (candidate, position);
@@ -423,7 +490,7 @@ impl Matcher {
                     8 + common(data, long_candidate + 8, position + 8, end),
                 )
             } else if reaches(distance_max, short_candidate, position)
-                && read32(data, short_candidate) == read32(data, position)
+                && read32(data, short_candidate) == word as u32
             {
                 let next = position + 1;
                 let next_word = read64(data, next);
@@ -492,17 +559,20 @@ impl Matcher {
 
     fn lazy(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
         const MAX_DEPTH: usize = 48;
+        let data = &data[..end];
         let mut anchor = start;
         let mut position = start;
         let limit = end.saturating_sub(HASH_READ_SIZE);
         let head_log = self.hash_log;
-        let head_mask = self.long.len() - 1;
-        let chain_mask = self.short.len() - 1;
+        let head = &mut self.long[..];
+        let chain = &mut self.short[..];
+        assert!(head.len().is_power_of_two());
+        assert!(chain.len().is_power_of_two());
+        let head_mask = head.len() - 1;
+        let chain_mask = chain.len() - 1;
         let bytes = self.match_bytes;
         let distance_max = self.distance_max;
         let base = self.base;
-        let head = &mut self.long;
-        let chain = &mut self.short;
         let min_m = bytes as usize;
 
         let find_best = |pos: usize,
@@ -598,7 +668,7 @@ impl Matcher {
                 continue;
             }
             let mut match_pos = position;
-            while match_pos + 1 <= limit && len < 64 {
+            while match_pos < limit && len < 64 {
                 let (len2, off2) = find_best(
                     match_pos + 1,
                     head,

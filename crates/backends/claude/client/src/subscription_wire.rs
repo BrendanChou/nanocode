@@ -401,7 +401,7 @@ fn restringify(raw: &str, out: &mut Vec<u8>) -> Result<(), ClaudeError> {
         Some(b'{') => {
             let RawEntries(mut entries) = serde_json::from_str(raw)?;
             if sorted_maps() {
-                entries.sort_by(|left, right| left.0.cmp(&right.0));
+                nanocode_sync::sort::sort_by(&mut entries, |left, right| left.0.cmp(&right.0));
             }
             out.push(b'{');
             let mut first = true;

@@ -261,10 +261,15 @@ impl GateSession {
             if let Some(row) = pending.iter().find(|row| row.hash == *hash) {
                 out.push(row.clone());
             } else if let Some((row, compressed)) = self.recent_chunk(hash) {
+                let body = if compressed.is_none() {
+                    row.body.clone()
+                } else {
+                    chunk_body(row, *compressed)
+                        .map_err(|error| GatesError::Facts(error.to_string()))?
+                };
                 out.push(ChunkRow {
                     hash: row.hash,
-                    body: chunk_body(row, *compressed)
-                        .map_err(|error| GatesError::Facts(error.to_string()))?,
+                    body,
                 });
             } else if let Some(key) = live.chunk(hash) {
                 keys.push(key);
@@ -336,7 +341,7 @@ impl GateSession {
                     .map_err(|failure| GatesError::Facts(failure.to_string()))?;
                 let bytes = blob.bytes().to_vec();
                 if !crate::sim::mutated(crate::sim::Mutation::ViewUnverified)
-                    && (WorkspaceDigest::of(&bytes) != digest || bytes.len() as u64 != *len)
+                    && (bytes.len() as u64 != *len || WorkspaceDigest::of(&bytes) != digest)
                 {
                     return Err(GatesError::Facts(
                         "a workspace view does not match its hash and length".to_owned(),

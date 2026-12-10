@@ -1,6 +1,7 @@
 use crate::error::{Error, ErrorCode, Result};
 use alloc::vec::Vec;
 use core::cmp;
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 use core::mem;
 use core::ops::Deref;
 use core::str;
@@ -307,10 +308,43 @@ where
     }
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn scan_to_escape<const FORBID_CONTROL_CHARACTERS: bool>(
+    rest: &[u8],
+) -> core::result::Result<usize, usize> {
+    use core::arch::wasm32::*;
+
+    let quote = u8x16_splat(b'"');
+    let backslash = u8x16_splat(b'\\');
+    let control = u8x16_splat(0x20);
+
+    let mut offset = 0;
+    let len = rest.len();
+    let ptr = rest.as_ptr();
+    while offset + 16 <= len {
+        let chunk = unsafe { v128_load(ptr.add(offset).cast()) };
+        let mut found = v128_or(u8x16_eq(chunk, quote), u8x16_eq(chunk, backslash));
+        if FORBID_CONTROL_CHARACTERS {
+            found = v128_or(found, u8x16_lt(chunk, control));
+        }
+        let mask = i8x16_bitmask(found);
+        if mask != 0 {
+            return Ok(offset + mask.trailing_zeros() as usize);
+        }
+        offset += 16;
+    }
+    Err(offset)
+}
+
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 type Chunk = u64;
 
+#[cfg(not(all(target_arch = "wasm32", target_feature = "simd128")))]
 #[inline(always)]
-fn scan_to_escape<const FORBID_CONTROL_CHARACTERS: bool>(rest: &[u8]) -> core::result::Result<usize, usize> {
+fn scan_to_escape<const FORBID_CONTROL_CHARACTERS: bool>(
+    rest: &[u8],
+) -> core::result::Result<usize, usize> {
     const STEP: usize = mem::size_of::<Chunk>();
     const ONE_BYTES: Chunk = Chunk::MAX / 255;
 
@@ -766,7 +800,59 @@ where
     Err(Error::syntax(reason, position.line, position.column))
 }
 
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(never)]
+fn is_ascii_simd(slice: &[u8]) -> bool {
+    use core::arch::wasm32::*;
+
+    let len = slice.len();
+    let ptr = slice.as_ptr();
+    if len >= 16 {
+        let mut offset = 0;
+        while offset + 64 <= len {
+            let v0 = unsafe { v128_load(ptr.add(offset).cast()) };
+            let v1 = unsafe { v128_load(ptr.add(offset + 16).cast()) };
+            let v2 = unsafe { v128_load(ptr.add(offset + 32).cast()) };
+            let v3 = unsafe { v128_load(ptr.add(offset + 48).cast()) };
+            let combined = v128_or(v128_or(v0, v1), v128_or(v2, v3));
+            if u8x16_bitmask(combined) != 0 {
+                return false;
+            }
+            offset += 64;
+        }
+        let mut acc = u8x16_splat(0);
+        while offset + 16 <= len {
+            acc = v128_or(acc, unsafe { v128_load(ptr.add(offset).cast()) });
+            offset += 16;
+        }
+        if offset < len {
+            acc = v128_or(acc, unsafe { v128_load(ptr.add(len - 16).cast()) });
+        }
+        return u8x16_bitmask(acc) == 0;
+    }
+    let mut i = 0;
+    if len >= 8 {
+        let word = u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ]);
+        if word & 0x8080_8080_8080_8080 != 0 {
+            return false;
+        }
+        i = 8;
+    }
+    let mut acc = 0u8;
+    while i < len {
+        acc |= slice[i];
+        i += 1;
+    }
+    acc < 0x80
+}
+
 fn as_str<'de, 's, R: Read<'de>>(read: &R, slice: &'s [u8]) -> Result<&'s str> {
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if is_ascii_simd(slice) {
+        return Ok(unsafe { str::from_utf8_unchecked(slice) });
+    }
     str::from_utf8(slice).or_else(|_| error(read, ErrorCode::InvalidUnicodeCodePoint))
 }
 

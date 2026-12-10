@@ -22,7 +22,7 @@ const fn table_log_min(total: usize, max_symbol: usize) -> u32 {
 }
 
 pub(crate) fn optimal_table_log(table_log_max: u32, total: usize, max_symbol: usize) -> u32 {
-    assert!(total > 1, "a distribution of {total} symbols has no table");
+    debug_assert!(total > 1, "a distribution of {total} symbols has no table");
     let from_total = i64::from(highbit((total - 1) as u32)) - 2;
     let mut table_log = i64::from(table_log_max).min(from_total);
     table_log = table_log.max(i64::from(table_log_min(total, max_symbol)));
@@ -37,8 +37,8 @@ pub(crate) fn normalize(
     max_symbol: usize,
     low_probability: bool,
 ) {
-    assert!((TABLE_LOG_MIN..=TABLE_LOG_MAX).contains(&table_log));
-    assert!(table_log >= table_log_min(total, max_symbol));
+    debug_assert!((TABLE_LOG_MIN..=TABLE_LOG_MAX).contains(&table_log));
+    debug_assert!(table_log >= table_log_min(total, max_symbol));
     let low_count: i16 = if low_probability { -1 } else { 1 };
     let scale = 62 - u64::from(table_log);
     let step = (1_u64 << 62) / total as u64;
@@ -49,7 +49,7 @@ pub(crate) fn normalize(
     let low_threshold = (total >> table_log) as u64;
     for symbol in 0..=max_symbol {
         let count = u64::from(counts[symbol]);
-        assert!(count < total as u64, "a single-symbol distribution is RLE");
+        debug_assert!(count < total as u64, "a single-symbol distribution is RLE");
         if count == 0 {
             norm[symbol] = 0;
             continue;
@@ -77,12 +77,11 @@ pub(crate) fn normalize(
     } else {
         norm[largest] += to_distribute as i16;
     }
-    let sum: i32 = norm[..=max_symbol]
-        .iter()
-        .map(|&n| i32::from(n.abs()))
-        .sum();
-    assert_eq!(
-        sum,
+    debug_assert_eq!(
+        norm[..=max_symbol]
+            .iter()
+            .map(|&n| i32::from(n.abs()))
+            .sum::<i32>(),
         1 << table_log,
         "a normalized distribution sums to its table size"
     );
@@ -159,7 +158,7 @@ fn normalize_slow(
         if norm[symbol] == UNASSIGNED {
             let end = running + u64::from(counts[symbol]) * step;
             let weight = (end >> step_log) - (running >> step_log);
-            assert!(weight >= 1, "a symbol was normalized to nothing");
+            debug_assert!(weight >= 1, "a symbol was normalized to nothing");
             norm[symbol] = weight as i16;
             running = end;
         }
@@ -194,7 +193,7 @@ pub(crate) fn write_description(
             while symbol < alphabet && norm[symbol] == 0 {
                 symbol += 1;
             }
-            assert!(
+            debug_assert!(
                 symbol < alphabet,
                 "probability remains past the last symbol"
             );
@@ -225,14 +224,14 @@ pub(crate) fn write_description(
         count_bits += bits;
         count_bits -= i32::from(count < max);
         previous_zero = count == 1;
-        assert!(remaining >= 1, "a distribution overran its table");
+        debug_assert!(remaining >= 1, "a distribution overran its table");
         while remaining < threshold {
             bits -= 1;
             threshold >>= 1;
         }
         flush(out, &mut stream, &mut count_bits);
     }
-    assert_eq!(remaining, 1, "a distribution fills its table exactly");
+    debug_assert_eq!(remaining, 1, "a distribution fills its table exactly");
     let tail = ((count_bits + 7) / 8) as usize;
     out.extend_from_slice(&stream.to_le_bytes()[..tail]);
 }
@@ -253,13 +252,22 @@ impl Default for CTable {
     fn default() -> Self {
         Self {
             table_log: 0,
-            states: Vec::with_capacity(1 << TABLE_LOG_MAX),
+            states: Vec::new(),
             transforms: [Transform::default(); SYMBOLS_MAX],
         }
     }
 }
 
 impl CTable {
+    pub(crate) fn with_max_log(max_log: u32) -> Self {
+        debug_assert!(max_log <= TABLE_LOG_MAX);
+        Self {
+            table_log: 0,
+            states: Vec::with_capacity(1 << max_log),
+            transforms: [Transform::default(); SYMBOLS_MAX],
+        }
+    }
+
     pub(crate) fn rle(&mut self, symbol: u8) {
         self.table_log = 0;
         self.states.clear();
@@ -274,7 +282,7 @@ impl CTable {
         table_log: u32,
         spread: &mut Vec<u8>,
     ) {
-        assert!(table_log <= TABLE_LOG_MAX);
+        debug_assert!(table_log <= TABLE_LOG_MAX);
         let table_size = 1_usize << table_log;
         let mask = table_size - 1;
         let step = (table_size >> 1) + (table_size >> 3) + 3;
@@ -291,7 +299,7 @@ impl CTable {
                 cumulative[symbol + 1] = cumulative[symbol] + norm[symbol].max(0) as u32;
             }
         }
-        assert_eq!(cumulative[max_symbol + 1] as usize, table_size);
+        debug_assert_eq!(cumulative[max_symbol + 1] as usize, table_size);
         let mut position = 0;
         for symbol in 0..=max_symbol {
             for _ in 0..norm[symbol].max(0) {
@@ -302,7 +310,7 @@ impl CTable {
                 }
             }
         }
-        assert_eq!(position, 0, "the spread visits every cell once");
+        debug_assert_eq!(position, 0, "the spread visits every cell once");
         self.table_log = table_log;
         self.states.clear();
         self.states.resize(table_size, 0);
@@ -345,7 +353,9 @@ impl CState {
         let bits_out = (transform.delta_bits + (1 << 15)) >> 16;
         let value = (bits_out << 16).wrapping_sub(transform.delta_bits);
         let index = ((value >> bits_out) as i32 + transform.delta_state) as usize;
-        Self(u32::from(table.states[index]))
+        let len = table.states.len();
+        debug_assert!(len.is_power_of_two() && index < len);
+        Self(u32::from(table.states[index & (len - 1)]))
     }
 
     #[inline]
@@ -354,7 +364,9 @@ impl CState {
         let bits_out = (self.0 + transform.delta_bits) >> 16;
         bits.add(u64::from(self.0), bits_out);
         let index = ((self.0 >> bits_out) as i32 + transform.delta_state) as usize;
-        self.0 = u32::from(table.states[index]);
+        let len = table.states.len();
+        debug_assert!(len.is_power_of_two() && index < len);
+        self.0 = u32::from(table.states[index & (len - 1)]);
     }
 
     pub(crate) fn flush(&self, bits: &mut BitWriter<'_>, table: &CTable) {
@@ -362,13 +374,39 @@ impl CState {
     }
 }
 
+const fn build_log2_q16() -> [u32; 513] {
+    let mut table = [0_u32; 513];
+    let mut n: usize = 1;
+    while n <= 512 {
+        let int_part = 31 - (n as u32).leading_zeros();
+        let mut x = (n as u128) << (60 - int_part);
+        let mut frac: u32 = 0;
+        let mut bit = 0;
+        while bit < 17 {
+            x = (x * x) >> 60;
+            frac <<= 1;
+            if x >= (2_u128 << 60) {
+                x >>= 1;
+                frac |= 1;
+            }
+            bit += 1;
+        }
+        table[n] = (int_part << 16) + ((frac + 1) >> 1);
+        n += 1;
+    }
+    table
+}
+
+const LOG2_Q16: [u32; 513] = build_log2_q16();
+
 pub(crate) fn cost_bits(
     counts: &[u32],
     max_symbol: usize,
     norm: &[i16],
     table_log: u32,
-) -> Option<f64> {
-    let mut cost = 0.0;
+) -> Option<u64> {
+    let table_log_q16 = table_log << 16;
+    let mut cost = 0_u64;
     for symbol in 0..=max_symbol {
         let count = counts[symbol];
         if count == 0 {
@@ -376,9 +414,11 @@ pub(crate) fn cost_bits(
         }
         let probability = match norm.get(symbol).copied() {
             None | Some(0) => return None,
-            Some(n) => f64::from(n.max(1)),
+            Some(n) => n.max(1) as usize,
         };
-        cost += f64::from(count) * (f64::from(table_log) - probability.log2());
+        debug_assert!(probability < LOG2_Q16.len());
+        let log2_p = LOG2_Q16[probability.min(512)];
+        cost += u64::from(count) * u64::from(table_log_q16.saturating_sub(log2_p));
     }
     Some(cost)
 }
