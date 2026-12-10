@@ -279,25 +279,40 @@ thread_local! {
     static STATE: RefCell<Option<State>> = const { RefCell::new(None) };
 }
 
-pub struct Entered;
+pub struct Entered {
+    previous: Option<State>,
+    left: bool,
+}
 
 impl Entered {
-    pub fn leave(self) -> State {
+    pub fn leave(mut self) -> State {
+        self.left = true;
+        let previous = self.previous.take();
         STATE
-            .with_borrow_mut(Option::take)
+            .with_borrow_mut(|slot| std::mem::replace(slot, previous))
             .expect("a run leaves the state it entered")
     }
 }
 
 impl Drop for Entered {
     fn drop(&mut self) {
-        STATE.with_borrow_mut(|state| *state = None);
+        if !self.left {
+            let previous = self.previous.take();
+            let _ = STATE.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut() {
+                    *slot = previous;
+                }
+            });
+        }
     }
 }
 
 pub fn enter(state: State) -> Entered {
-    STATE.with_borrow_mut(|slot| *slot = Some(state));
-    Entered
+    let previous = STATE.with_borrow_mut(|slot| slot.replace(state));
+    Entered {
+        previous,
+        left: false,
+    }
 }
 
 fn with<T>(run: impl FnOnce(&mut State) -> io::Result<T>) -> io::Result<T> {
