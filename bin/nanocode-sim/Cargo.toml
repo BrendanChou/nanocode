@@ -57,7 +57,7 @@ rustls.workspace = true
 nanocode-sync.workspace = true
 nanocode-repo-cache.workspace = true
 nanocode-shell.workspace = true
-nanocode-workspace-fs.workspace = true
+nanocode-workspace-fs = { workspace = true, features = ["shell"] }
 nanocode-sys.workspace = true
 nanocode-tls.workspace = true
 nanocode-turnlog.workspace = true
