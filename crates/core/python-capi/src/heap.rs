@@ -23,6 +23,7 @@ pub struct Header {
     pub kind: Cell<Kind>,
     pub queued: Cell<bool>,
     pub parked: Cell<bool>,
+    pub tracked: Cell<bool>,
     pub link: Cell<*const PyObject>,
 }
 
@@ -53,6 +54,7 @@ pub fn allocate(size: usize, zeroed: bool) -> *mut c_void {
             kind: Cell::new(Kind::Plain),
             queued: Cell::new(false),
             parked: Cell::new(false),
+            tracked: Cell::new(false),
             link: Cell::new(std::ptr::null()),
         });
         base.add(HEADER).cast()
@@ -191,6 +193,7 @@ pub unsafe fn header<'a, T>(pointer: *mut T) -> &'a Header {
                     kind: Cell::new(Kind::Plain),
                     queued: Cell::new(false),
                     parked: Cell::new(false),
+                    tracked: Cell::new(false),
                     link: Cell::new(std::ptr::null()),
                 }))
             })
@@ -204,7 +207,11 @@ pub unsafe fn release(pointer: *mut c_void) {
         return;
     }
     let base = unsafe { pointer.cast::<u8>().sub(HEADER) };
-    let size = unsafe { (*base.cast::<Header>()).size };
+    let header = unsafe { &*base.cast::<Header>() };
+    if header.tracked.replace(false) {
+        crate::bridge::untrack_gc(pointer);
+    }
+    let size = header.size;
     if let Some(layout) = layout(size) {
         unsafe { dealloc(base, layout) };
     }

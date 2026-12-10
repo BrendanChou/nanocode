@@ -641,6 +641,8 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
                 else:
                     data = _host.read(target)
                     file.data = data if access == O_RDONLY else bytearray(data)
+    if len(_files) >= 1024:
+        raise _fail(_errno.EMFILE, path)
     fd = _next
     _next += 1
     _files[fd] = file
@@ -685,6 +687,8 @@ def dup(fd):
         target = _fd_redirect.get(fd, _StdioSlot(fd))
     else:
         target = _file(fd)
+    if len(_files) >= 1024:
+        raise _fail(_errno.EMFILE)
     copy = _next
     _next += 1
     _files[copy] = target
@@ -704,6 +708,8 @@ def dup2(fd, fd2, inheritable=True):
     if fd2 < 3:
         _fd_redirect[fd2] = target
     else:
+        if fd2 not in _files and len(_files) >= 1024:
+            raise _fail(_errno.EMFILE)
         _files[fd2] = target
         if fd2 >= _next:
             _next = fd2 + 1

@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
-    ffi::{CStr, CString, c_char, c_int, c_ulong},
+    ffi::{CStr, CString, c_char, c_int, c_ulong, c_void},
     mem::{offset_of, size_of},
     ptr::{NonNull, addr_of, null, null_mut},
     slice,
@@ -1758,6 +1758,142 @@ fn idle_link(address: usize) -> Option<NonNull<PyObject>> {
 
 thread_local! {
     static SWEEPING: Cell<bool> = const { Cell::new(false) };
+    static GC_TRACKED: RefCell<std::collections::BTreeSet<usize>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+}
+
+pub fn track_gc(pointer: *mut c_void) {
+    if pointer.is_null() || heap::is_static(pointer) {
+        return;
+    }
+    let header = unsafe { heap::header(pointer) };
+    if !header.tracked.replace(true) {
+        let _ = GC_TRACKED.try_with(|set| {
+            if let Ok(mut set) = set.try_borrow_mut() {
+                set.insert(pointer as usize);
+            }
+        });
+    }
+}
+
+pub fn untrack_gc(pointer: *mut c_void) {
+    if pointer.is_null() || heap::is_static(pointer) {
+        return;
+    }
+    let header = unsafe { heap::header(pointer) };
+    header.tracked.set(false);
+    let _ = GC_TRACKED.try_with(|set| {
+        if let Ok(mut set) = set.try_borrow_mut() {
+            set.remove(&(pointer as usize));
+        }
+    });
+}
+
+type VisitProc = unsafe extern "C" fn(*mut Object, *mut c_void) -> c_int;
+type TraverseProc = unsafe extern "C" fn(*mut Object, VisitProc, *mut c_void) -> c_int;
+type ClearProc = unsafe extern "C" fn(*mut Object) -> c_int;
+
+unsafe extern "C" fn sub_gc_ref(child: *mut Object, arg: *mut c_void) -> c_int {
+    if !child.is_null() {
+        let refs = unsafe { &mut *(arg.cast::<std::collections::HashMap<usize, isize>>()) };
+        if let Some(count) = refs.get_mut(&(child as usize)) {
+            *count -= 1;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn mark_reachable(child: *mut Object, arg: *mut c_void) -> c_int {
+    if !child.is_null() {
+        let state = unsafe {
+            &mut *(arg.cast::<(
+                &std::collections::HashMap<usize, isize>,
+                &mut std::collections::HashSet<usize>,
+                &mut Vec<usize>,
+            )>())
+        };
+        let addr = child as usize;
+        if state.0.contains_key(&addr) && state.1.insert(addr) {
+            state.2.push(addr);
+        }
+    }
+    0
+}
+
+fn collect_c_cycles() {
+    let candidates: Vec<usize> = match GC_TRACKED.try_with(|set| {
+        set.try_borrow()
+            .map(|set| set.iter().copied().collect())
+            .unwrap_or_default()
+    }) {
+        Ok(list) => list,
+        Err(_) => return,
+    };
+    if candidates.is_empty() {
+        return;
+    }
+    let mut gc_refs = std::collections::HashMap::with_capacity(candidates.len());
+    for addr in candidates {
+        let ptr = addr as *mut Object;
+        let header = unsafe { heap::header(ptr) };
+        if header.kind.get() != Kind::Plain {
+            continue;
+        }
+        let refcnt = unsafe { (*ptr).refcnt };
+        let ty = unsafe { (*ptr).ty };
+        if refcnt > 0 && !ty.is_null() && !unsafe { (*ty).traverse }.is_null() {
+            gc_refs.insert(addr, refcnt);
+        }
+    }
+    if gc_refs.is_empty() {
+        return;
+    }
+    let addrs: Vec<usize> = gc_refs.keys().copied().collect();
+    for &addr in &addrs {
+        let ptr = addr as *mut Object;
+        let traverse = unsafe { (*(*ptr).ty).traverse };
+        if !traverse.is_null() {
+            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
+            let _ = unsafe { traverse(ptr, sub_gc_ref, (&raw mut gc_refs).cast()) };
+        }
+    }
+    let mut reachable = std::collections::HashSet::new();
+    let mut queue = Vec::new();
+    for (&addr, &count) in &gc_refs {
+        if count > 0 && reachable.insert(addr) {
+            queue.push(addr);
+        }
+    }
+    while let Some(addr) = queue.pop() {
+        let ptr = addr as *mut Object;
+        let traverse = unsafe { (*(*ptr).ty).traverse };
+        if !traverse.is_null() {
+            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
+            let mut state = (&gc_refs, &mut reachable, &mut queue);
+            let _ = unsafe { traverse(ptr, mark_reachable, (&raw mut state).cast()) };
+        }
+    }
+    let garbage: Vec<*mut Object> = addrs
+        .into_iter()
+        .filter(|addr| !reachable.contains(addr))
+        .map(|addr| addr as *mut Object)
+        .collect();
+    for &ptr in &garbage {
+        untrack_gc(ptr.cast());
+        unsafe { incref(ptr) };
+    }
+    for &ptr in &garbage {
+        let ty = unsafe { (*ptr).ty };
+        if !ty.is_null() {
+            let clear = unsafe { (*ty).clear };
+            if !clear.is_null() {
+                let clear: ClearProc = unsafe { std::mem::transmute(clear) };
+                let _ = unsafe { clear(ptr) };
+            }
+        }
+    }
+    for ptr in garbage {
+        unsafe { decref(ptr) };
+    }
 }
 
 fn idle() -> Vec<usize> {
@@ -1794,6 +1930,7 @@ fn release_parked(dead: &dyn Fn(NonNull<PyObject>) -> bool) {
         })
         .collect();
     if released.is_empty() {
+        collect_c_cycles();
         return;
     }
     let gone: std::collections::BTreeSet<usize> = released
@@ -1831,6 +1968,7 @@ fn release_parked(dead: &dyn Fn(NonNull<PyObject>) -> bool) {
     for (_, link) in released {
         unsafe { disown(link) };
     }
+    collect_c_cycles();
 }
 
 fn sweep() {
@@ -1940,10 +2078,57 @@ pub fn check(_vm: &VirtualMachine, result: isize) -> PyResult<isize> {
     Ok(result)
 }
 
-#[pyclass(module = "_capi", name = "object")]
+#[pyclass(module = "_capi", name = "object", traverse = "manual")]
 #[derive(Debug, PyPayload)]
 pub struct CObject {
     pointer: AtomicPtr<Object>,
+}
+
+unsafe extern "C" fn visit_cobject_child(child: *mut Object, arg: *mut c_void) -> c_int {
+    if child.is_null() || heap::is_static(child) {
+        return 0;
+    }
+    let link = unsafe { heap::header(child) }.link.get();
+    if !link.is_null() {
+        let tracer = unsafe { &mut *(arg.cast::<&mut rustpython_vm::object::TraverseFn<'_>>()) };
+        tracer(unsafe { &*link });
+    }
+    0
+}
+
+unsafe impl rustpython_vm::object::Traverse for CObject {
+    fn traverse(&self, tracer_fn: &mut rustpython_vm::object::TraverseFn<'_>) {
+        let pointer = self.pointer();
+        if pointer.is_null() || heap::is_static(pointer) {
+            return;
+        }
+        let ty = unsafe { (*pointer).ty };
+        if ty.is_null() {
+            return;
+        }
+        let traverse = unsafe { (*ty).traverse };
+        if !traverse.is_null() {
+            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
+            let mut slot: &mut rustpython_vm::object::TraverseFn<'_> = tracer_fn;
+            let _ = unsafe { traverse(pointer, visit_cobject_child, (&raw mut slot).cast()) };
+        }
+    }
+
+    fn clear(&mut self, _out: &mut Vec<PyObjectRef>) {
+        let pointer = self.pointer();
+        if pointer.is_null() || heap::is_static(pointer) {
+            return;
+        }
+        let ty = unsafe { (*pointer).ty };
+        if ty.is_null() {
+            return;
+        }
+        let clear = unsafe { (*ty).clear };
+        if !clear.is_null() {
+            let clear: ClearProc = unsafe { std::mem::transmute(clear) };
+            let _ = unsafe { clear(pointer) };
+        }
+    }
 }
 
 #[pyclass(flags(BASETYPE))]

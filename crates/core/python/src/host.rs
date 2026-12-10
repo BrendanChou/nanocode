@@ -61,7 +61,7 @@ impl State {
             steps: 0,
             slice: 0,
             held: held(),
-            credit: run.limits.memory.unwrap_or(0),
+            credit: 0,
             importing: (0, 0),
             grace: false,
             stdout: Vec::new(),

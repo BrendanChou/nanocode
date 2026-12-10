@@ -77,15 +77,31 @@ impl Files for Shell {
 
 fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
     thread_local! {
+        static HAS_PYTHON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static PYTHON: RefCell<Option<Python>> = const { RefCell::new(None) };
     }
-    PYTHON.with_borrow_mut(|kept| {
-        let python = match kept {
-            Some(python) => python,
-            None => kept.insert(Python::new()?),
-        };
-        Ok(python.run(run, Rc::new(Shell(files))))
-    })
+    let mut python = if HAS_PYTHON.get() {
+        HAS_PYTHON.set(false);
+        PYTHON.with_borrow_mut(Option::take)
+    } else {
+        None
+    };
+    let vm = match python.take() {
+        Some(vm) => vm,
+        None => Python::new()?,
+    };
+    let ran = vm.run(run, Rc::new(Shell(files)));
+    if !matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
+        let _ = PYTHON.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(vm);
+                HAS_PYTHON.set(true);
+            }
+        });
+    }
+    Ok(ran)
 }
 
 #[cfg(target_family = "wasm")]
@@ -121,7 +137,13 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
             let (jobs, queue) = mpsc::channel::<Job>();
             let owner = move || {
                 for job in queue {
-                    let _ = job.reply.send(kept(job.run, SyncFiles::on(job.native)));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        kept(job.run, SyncFiles::on(job.native))
+                    }));
+                    let _ = job.reply.send(match res {
+                        Ok(ran) => ran,
+                        Err(_) => Err(io::Error::other("the interpreter thread panicked")),
+                    });
                 }
             };
             std::thread::Builder::new()

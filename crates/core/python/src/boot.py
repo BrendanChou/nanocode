@@ -847,6 +847,7 @@ _int_digits_base = 4300
 _gc_collect_fn = None
 _gc_enable_fn = None
 _gc_threshold_fn = None
+_gc_runs = 0
 
 
 def _start(argv, first, flags=0):
@@ -1037,11 +1038,13 @@ def _finish(stopped):
     linecache = sys.modules.get('linecache')
     if linecache is not None:
         linecache.clearcache()
+    global _gc_runs, _unfinished
     _dir_cache.clear()
+    _gc_runs += 1
+    gen = 2 if stopped or (_gc_runs & 15) == 0 else 0
     if _gc_collect_fn is not None:
-        _gc_collect_fn()
+        _gc_collect_fn(gen)
     else:
         import gc
-        gc.collect()
-    global _unfinished
+        gc.collect(gen)
     _unfinished = stopped
