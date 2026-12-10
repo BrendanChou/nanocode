@@ -15,10 +15,10 @@ pub mod console;
 #[cfg(target_os = "macos")]
 pub mod core_foundation;
 pub mod crc32;
-pub mod environment;
 mod decimal;
 #[cfg(all(target_os = "linux", target_env = "gnu"))]
 pub mod entry;
+pub mod environment;
 mod exclusive;
 mod grow;
 mod inline;
@@ -40,6 +40,7 @@ pub mod sha1;
 pub mod sha256;
 pub mod sha512;
 mod stack;
+pub mod steal;
 mod swap;
 pub mod teddy;
 mod tip;

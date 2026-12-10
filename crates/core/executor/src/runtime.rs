@@ -13,7 +13,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nanocode_sys::{SwapOption, queue::Consumer};
+use nanocode_sys::{
+    SwapOption,
+    queue::Consumer,
+    steal::{Owner, Ring},
+};
 
 use crate::{
     blocking::{self, KEEP_ALIVE, MAX_BLOCKING_THREADS, Pool},
@@ -26,11 +30,14 @@ use crate::{
 
 const WORKER_THREAD: &str = "nanocode-worker";
 const EVENT_INTERVAL: u32 = 61;
+const LOCAL_CAPACITY: usize = 256;
+const LIFO_POLLS: u8 = 3;
 
 const RUNNING: u8 = 0;
 const PARKED: u8 = 1;
 const DRIVING: u8 = 2;
 const ABSENT: u8 = 3;
+const SEARCHING: u8 = 4;
 
 const NO_RUNTIME: &str =
     "there is no reactor running, must be called from the context of a nanocode runtime";
@@ -54,6 +61,18 @@ impl Slot {
             thread.unpark();
         }
     }
+
+    fn is_idle(&self) -> bool {
+        matches!(self.state.load(Ordering::SeqCst), PARKED | DRIVING)
+    }
+
+    fn claim(&self, from: u8) -> bool {
+        self.state.load(Ordering::SeqCst) == from
+            && self
+                .state
+                .compare_exchange(from, SEARCHING, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -64,6 +83,7 @@ enum Kind {
 
 pub(crate) struct Shared {
     queue: Queue<Arc<dyn Runnable>>,
+    locals: Box<[Ring<Arc<dyn Runnable>>]>,
     slots: Box<[Slot]>,
     kind: Kind,
     shutdown: AtomicBool,
@@ -71,6 +91,8 @@ pub(crate) struct Shared {
     registered: AtomicUsize,
     live: AtomicUsize,
     running: AtomicUsize,
+    idle: AtomicUsize,
+    searching: AtomicBool,
     waiter: SwapOption<Thread>,
     blocking: Arc<Pool>,
     reactor: &'static Reactor,
@@ -91,32 +113,113 @@ impl Shared {
             task.cancel();
             return;
         }
-        self.queue.push(task);
-        self.notify();
+        let notify = match self.local(task, !DEFERRING.with(Cell::get)) {
+            Ok(notify) => {
+                if notify {
+                    fence(Ordering::SeqCst);
+                }
+                notify
+            }
+            Err(task) => {
+                self.queue.push(task);
+                true
+            }
+        };
+        if notify {
+            self.notify();
+        }
+    }
+
+    pub(crate) fn reschedule(&self, task: Arc<dyn Runnable>) {
+        let _deferring = Deferring::enter();
+        self.schedule(task);
+    }
+
+    fn address(&self) -> usize {
+        std::ptr::from_ref(self).addr()
+    }
+
+    fn local(&self, task: Arc<dyn Runnable>, lifo: bool) -> Result<bool, Arc<dyn Runnable>> {
+        WORKER.with(|worker| {
+            let mut worker = worker.borrow_mut();
+            let Some(worker) = worker
+                .as_mut()
+                .filter(|worker| worker.shared == self.address())
+            else {
+                return Err(task);
+            };
+            let task = if lifo {
+                match worker.lifo.replace(task) {
+                    Some(previous) => previous,
+                    None => return Ok(false),
+                }
+            } else {
+                task
+            };
+            self.locals[worker.index]
+                .push(&mut worker.owner, task)
+                .map(|()| true)
+        })
+    }
+
+    fn has_work(&self) -> bool {
+        fence(Ordering::SeqCst);
+        self.queue.len() > 0 || self.locals.iter().any(|ring| !ring.is_empty())
     }
 
     fn notify(&self) {
-        let mut driving = false;
-        for slot in &self.slots {
-            match slot.state.load(Ordering::SeqCst) {
-                RUNNING => return,
-                PARKED => {
-                    if slot
-                        .state
-                        .compare_exchange(PARKED, RUNNING, Ordering::SeqCst, Ordering::SeqCst)
-                        .is_ok()
-                    {
-                        slot.unpark();
-                        return;
-                    }
-                }
-                DRIVING => driving = true,
-                _ => {}
+        loop {
+            if self.searching.load(Ordering::SeqCst) || self.idle.load(Ordering::SeqCst) == 0 {
+                return;
+            }
+            if self
+                .searching
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return;
+            }
+            if let Some(slot) = self.slots.iter().find(|slot| slot.claim(PARKED)) {
+                slot.unpark();
+                return;
+            }
+            if self.slots.iter().any(|slot| slot.claim(DRIVING)) {
+                self.reactor.wake();
+                return;
+            }
+            self.searching.store(false, Ordering::SeqCst);
+            if !self.slots.iter().any(Slot::is_idle) {
+                return;
             }
         }
-        if driving {
-            self.reactor.wake();
+    }
+
+    fn release(&self, searching: &mut bool, chain: bool) {
+        if !std::mem::take(searching) {
+            return;
         }
+        self.searching.store(false, Ordering::SeqCst);
+        if chain && self.has_work() {
+            self.notify();
+        }
+    }
+
+    fn settle(&self, searching: &mut bool) {
+        self.release(searching, false);
+        if !sim::mutated(Mutation::UnchainedSearch) && self.has_work() {
+            self.notify();
+        }
+    }
+
+    fn rest(&self, slot: &Slot, state: u8) {
+        slot.state.store(state, Ordering::SeqCst);
+        self.idle.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn resume(&self, slot: &Slot) -> bool {
+        let searching = slot.state.swap(RUNNING, Ordering::SeqCst) == SEARCHING;
+        self.idle.fetch_sub(1, Ordering::SeqCst);
+        searching
     }
 
     fn notify_all(&self) {
@@ -161,6 +264,85 @@ impl Shared {
         for task in self.queue.try_drain() {
             task.cancel();
         }
+        for ring in &self.locals {
+            while let Some(task) = ring.steal() {
+                task.cancel();
+            }
+        }
+    }
+
+    fn pop_global(&self, held: Option<&mut Consumer>) -> Option<Arc<dyn Runnable>> {
+        match held {
+            Some(consumer) => self.queue.pop_held(consumer),
+            None => self.queue.pop(),
+        }
+    }
+
+    fn pop_local(&self) -> Option<Arc<dyn Runnable>> {
+        WORKER.with(|worker| {
+            let mut worker = worker.borrow_mut();
+            let worker = worker
+                .as_mut()
+                .filter(|worker| worker.shared == self.address())?;
+            let ring = &self.locals[worker.index];
+            if let Some(task) = worker.lifo.take() {
+                if worker.streak < LIFO_POLLS {
+                    worker.streak += 1;
+                    return Some(task);
+                }
+                if let Err(task) = ring.push(&mut worker.owner, task) {
+                    self.queue.push(task);
+                }
+            }
+            worker.streak = 0;
+            ring.pop(&mut worker.owner)
+        })
+    }
+
+    fn steal(&self, searching: &mut bool) -> Option<Arc<dyn Runnable>> {
+        if self.locals.len() < 2 {
+            return None;
+        }
+        if !*searching {
+            if self
+                .searching
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                return None;
+            }
+            *searching = true;
+        }
+        WORKER.with(|worker| {
+            let mut worker = worker.borrow_mut();
+            let worker = worker
+                .as_mut()
+                .filter(|worker| worker.shared == self.address())?;
+            let own = &self.locals[worker.index];
+            let count = self.locals.len();
+            (1..count)
+                .map(|offset| (worker.index + offset) % count)
+                .find_map(|victim| self.locals[victim].steal_into(own, &mut worker.owner))
+        })
+    }
+
+    fn next(
+        &self,
+        mut held: Option<&mut Consumer>,
+        ticks: u32,
+        searching: &mut bool,
+    ) -> Option<Arc<dyn Runnable>> {
+        if self.locals.is_empty() {
+            return self.pop_global(held);
+        }
+        if ticks == 0
+            && let Some(task) = self.pop_global(held.as_deref_mut())
+        {
+            return Some(task);
+        }
+        self.pop_local()
+            .or_else(|| self.pop_global(held))
+            .or_else(|| self.steal(searching))
     }
 
     fn worker_exited(&self) {
@@ -171,7 +353,12 @@ impl Shared {
         }
     }
 
-    fn run_queue(&self, mut held: Option<&mut Consumer>, ticks: &mut u32) -> bool {
+    fn run_queue(
+        &self,
+        mut held: Option<&mut Consumer>,
+        ticks: &mut u32,
+        searching: &mut bool,
+    ) -> bool {
         let mut ran = false;
         if sim::mutated(Mutation::UncountedPolls) {
             *ticks = 0;
@@ -180,17 +367,14 @@ impl Shared {
             if self.is_shutdown() {
                 return true;
             }
-            let next = match held.as_deref_mut() {
-                Some(consumer) => self.queue.pop_held(consumer),
-                None => self.queue.pop(),
-            };
-            let Some(task) = next else {
+            let Some(task) = self.next(held.as_deref_mut(), *ticks, searching) else {
                 if DEFERRED.with(|deferred| !deferred.borrow().is_empty()) {
                     *ticks = 0;
                     self.reactor.try_turn(Some(Duration::ZERO), || false, || {});
                 }
                 return wake_deferred() || ran;
             };
+            self.release(searching, !sim::mutated(Mutation::UnchainedSearch));
             task.run();
             ran = true;
             *ticks += 1;
@@ -201,47 +385,44 @@ impl Shared {
         true
     }
 
-    fn idle(&self, slot: &Slot, main: Option<&AtomicBool>) {
+    fn idle(&self, slot: &Slot, main: Option<&AtomicBool>, searching: &mut bool) {
         let pending = || {
             self.queue.len() > 0
                 || self.is_shutdown()
                 || main.is_some_and(|main| main.load(Ordering::SeqCst))
         };
-        if !self.drives {
-            slot.state.store(PARKED, Ordering::SeqCst);
+        if !self.drives || self.reactor.caller_prefers() {
+            self.rest(slot, PARKED);
+            self.settle(searching);
             if !pending() {
                 std::thread::park();
             }
-            slot.state.store(RUNNING, Ordering::SeqCst);
+            *searching = self.resume(slot);
             return;
         }
-        if self.reactor.caller_prefers() {
-            slot.state.store(PARKED, Ordering::SeqCst);
-            if !pending() {
-                std::thread::park();
-            }
-            slot.state.store(RUNNING, Ordering::SeqCst);
-            return;
-        }
-        slot.state.store(DRIVING, Ordering::SeqCst);
+        self.rest(slot, DRIVING);
+        self.settle(searching);
         if pending() {
-            slot.state.store(RUNNING, Ordering::SeqCst);
+            *searching = self.resume(slot);
             return;
         }
         sim::pause();
         let ready = || !sim::mutated(Mutation::UncheckedDrive) && pending();
-        if self
-            .reactor
-            .try_turn(None, ready, || slot.state.store(RUNNING, Ordering::SeqCst))
+        let woken = || {
+            let _ =
+                slot.state
+                    .compare_exchange(DRIVING, RUNNING, Ordering::SeqCst, Ordering::SeqCst);
+        };
+        if !self.reactor.try_turn(None, ready, woken)
+            && slot
+                .state
+                .compare_exchange(DRIVING, PARKED, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            && !pending()
         {
-            slot.state.store(RUNNING, Ordering::SeqCst);
-            return;
-        }
-        slot.state.store(PARKED, Ordering::SeqCst);
-        if !pending() {
             self.reactor.park_for_driver(pending);
         }
-        slot.state.store(RUNNING, Ordering::SeqCst);
+        *searching = self.resume(slot);
     }
 
     fn work(self: &Arc<Self>, index: usize, mut held: Option<Box<Consumer>>) {
@@ -250,13 +431,34 @@ impl Shared {
         let _context = handle.enter();
         let _driving = Driving::enter(self.reactor, self.drives);
         let mut ticks = 0;
+        let mut searching = false;
+        WORKER.with(|worker| {
+            *worker.borrow_mut() =
+                self.locals
+                    .get(index)
+                    .and_then(Ring::owner)
+                    .map(|owner| Worker {
+                        shared: self.address(),
+                        index,
+                        owner,
+                        lifo: None,
+                        streak: 0,
+                    });
+        });
         loop {
             if self.is_shutdown() {
                 break;
             }
-            if !self.run_queue(held.as_deref_mut(), &mut ticks) {
-                self.idle(slot, None);
+            if !self.run_queue(held.as_deref_mut(), &mut ticks, &mut searching) {
+                self.idle(slot, None, &mut searching);
             }
+        }
+        self.release(&mut searching, false);
+        if let Some(task) = WORKER
+            .with(|worker| worker.borrow_mut().take())
+            .and_then(|worker| worker.lifo)
+        {
+            self.queue.push(task);
         }
         slot.state.store(ABSENT, Ordering::SeqCst);
         if let Some(consumer) = held {
@@ -270,6 +472,30 @@ thread_local! {
     static CONTEXT: RefCell<Option<Handle>> = const { RefCell::new(None) };
     static BLOCKING_THREAD: Cell<bool> = const { Cell::new(false) };
     static DEFERRED: RefCell<Vec<Waker>> = const { RefCell::new(Vec::new()) };
+    static WORKER: RefCell<Option<Worker>> = const { RefCell::new(None) };
+    static DEFERRING: Cell<bool> = const { Cell::new(false) };
+}
+
+struct Worker {
+    shared: usize,
+    index: usize,
+    owner: Owner,
+    lifo: Option<Arc<dyn Runnable>>,
+    streak: u8,
+}
+
+struct Deferring(bool);
+
+impl Deferring {
+    fn enter() -> Self {
+        Self(DEFERRING.with(|deferring| deferring.replace(true)))
+    }
+}
+
+impl Drop for Deferring {
+    fn drop(&mut self) {
+        DEFERRING.with(|deferring| deferring.set(self.0));
+    }
 }
 
 pub(crate) fn defer(waker: &Waker) -> bool {
@@ -283,6 +509,7 @@ pub(crate) fn defer(waker: &Waker) -> bool {
 fn wake_deferred() -> bool {
     let woken = DEFERRED.with(|deferred| std::mem::take(&mut *deferred.borrow_mut()));
     let any = !woken.is_empty();
+    let _deferring = Deferring::enter();
     for waker in woken.into_iter().rev() {
         waker.wake();
     }
@@ -422,6 +649,7 @@ impl Handle {
         let mut core = Core {
             shared,
             consumer: Some(consumer),
+            searching: false,
         };
         let _driving = Driving::enter(shared.reactor, shared.drives);
         let mut ticks = 0;
@@ -436,8 +664,12 @@ impl Handle {
                     }
                     ticks += 1;
                 }
-                if !shared.run_queue(core.consumer.as_deref_mut(), &mut ticks) {
-                    shared.idle(slot, Some(&main.woken));
+                if !shared.run_queue(
+                    core.consumer.as_deref_mut(),
+                    &mut ticks,
+                    &mut core.searching,
+                ) {
+                    shared.idle(slot, Some(&main.woken), &mut core.searching);
                 }
             }
         }
@@ -447,6 +679,7 @@ impl Handle {
 struct Core<'a> {
     shared: &'a Shared,
     consumer: Option<Box<Consumer>>,
+    searching: bool,
 }
 
 impl Drop for Core<'_> {
@@ -457,6 +690,7 @@ impl Drop for Core<'_> {
         if let Some(consumer) = self.consumer.take() {
             self.shared.queue.give_back(consumer);
         }
+        self.shared.release(&mut self.searching, false);
         if self.shared.queue.len() > 0 {
             self.shared.notify();
         }
@@ -660,6 +894,10 @@ impl Builder {
         };
         let shared = Arc::new(Shared {
             queue: Queue::new(),
+            locals: match self.kind {
+                Kind::CurrentThread => Box::default(),
+                Kind::MultiThread => (0..workers).map(|_| Ring::new(LOCAL_CAPACITY)).collect(),
+            },
             slots: (0..workers).map(|_| Slot::new(initial)).collect(),
             kind: self.kind,
             shutdown: AtomicBool::new(false),
@@ -667,6 +905,8 @@ impl Builder {
             registered: AtomicUsize::new(0),
             live: AtomicUsize::new(0),
             running: AtomicUsize::new(0),
+            idle: AtomicUsize::new(0),
+            searching: AtomicBool::new(false),
             waiter: SwapOption::new(None),
             blocking: Arc::new(Pool::new(
                 self.max_blocking,

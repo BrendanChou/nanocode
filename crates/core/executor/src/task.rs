@@ -326,7 +326,7 @@ where
                     .is_err()
                 {
                     self.state.store(SCHEDULED, Ordering::Release);
-                    self.shared.schedule(self.clone());
+                    self.shared.reschedule(self.clone());
                 }
             }
             Err(payload) => {

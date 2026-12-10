@@ -38,6 +38,9 @@ const NAP_US_MIN: u64 = 50;
 const NAP_US_MAX: u64 = 1_000;
 const ROUNDS_MIN: u64 = 16;
 const ROUNDS_MAX: u64 = 64;
+const SPREAD_WORKERS_MIN: u64 = 2;
+const SPREAD_WORKERS_MAX: u64 = 8;
+const SPREAD_SETTLE: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Busy {
@@ -57,6 +60,73 @@ pub struct Threads {
 pub struct Sleepers {
     pub naps: Vec<Vec<u64>>,
     pub rounds: u64,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Spread {
+    pub workers: u64,
+}
+
+pub fn spread_of(rng: &mut Rng) -> Spread {
+    Spread {
+        workers: rng.range(SPREAD_WORKERS_MIN, SPREAD_WORKERS_MAX),
+    }
+}
+
+impl Spread {
+    pub fn describe(self) -> String {
+        format!("spread={}", self.workers)
+    }
+}
+
+pub fn spread(plan: Spread) -> Result<(), String> {
+    let workers = usize::try_from(plan.workers).expect("a worker count fits in usize");
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(workers)
+        .build()
+        .expect("a multi-thread runtime builds");
+    std::thread::sleep(SPREAD_SETTLE);
+    let arrived = Arc::new(AtomicU64::new(0));
+    let met = Arc::new(AtomicU64::new(0));
+    let gave_up = Arc::new(AtomicBool::new(false));
+    let (spawned_arrived, spawned_met, spawned_gave_up) =
+        (Arc::clone(&arrived), Arc::clone(&met), Arc::clone(&gave_up));
+    let spawner = runtime.spawn(async move {
+        let tasks: Vec<_> = (0..plan.workers)
+            .map(|_| {
+                let (arrived, met, gave_up) = (
+                    Arc::clone(&spawned_arrived),
+                    Arc::clone(&spawned_met),
+                    Arc::clone(&spawned_gave_up),
+                );
+                nanocode_executor::spawn(async move {
+                    arrived.fetch_add(1, Ordering::SeqCst);
+                    let started = Instant::now();
+                    while arrived.load(Ordering::SeqCst) < plan.workers {
+                        if gave_up.load(Ordering::SeqCst) || started.elapsed() >= STALL {
+                            gave_up.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        std::thread::yield_now();
+                    }
+                    met.fetch_add(1, Ordering::SeqCst);
+                })
+            })
+            .collect();
+        for task in tasks {
+            task.await.expect("a spread task ends");
+        }
+    });
+    runtime.block_on(spawner).expect("the spread spawner ends");
+    let met = met.load(Ordering::SeqCst);
+    if met == plan.workers {
+        Ok(())
+    } else {
+        Err(format!(
+            "only {met} of {} tasks spawned onto {} idle workers ran at once within {STALL:?}: queued work did not wake an idle worker",
+            plan.workers, plan.workers
+        ))
+    }
 }
 
 pub fn sleepers_of(rng: &mut Rng) -> Option<Sleepers> {
