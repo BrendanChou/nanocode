@@ -3,6 +3,8 @@ mod http;
 mod json;
 mod plan;
 mod project;
+#[doc(hidden)]
+pub mod sim;
 mod sse;
 mod subscription;
 mod wire;

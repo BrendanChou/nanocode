@@ -23,7 +23,9 @@ nanocode-io.workspace = true
 nanocode = { path = "../../crates/nanocode", default-features = false, features = ["code-mode", "local-cells", "subagents"] }
 nanocode-agent-core.workspace = true
 nanocode-agent-types.workspace = true
+nanocode-types-core.workspace = true
 nanocode-backend-antigravity.workspace = true
+nanocode-backend-antigravity-client.workspace = true
 nanocode-backend-antigravity-tools.workspace = true
 nanocode-backend-pi.workspace = true
 nanocode-backend-pi-tools.workspace = true

@@ -119,10 +119,12 @@ pub enum AntigravityMutation {
     ClearingSkipped,
     CompactionAdvancesOnResume,
     CodeModeReminded,
+    RetryHintKept,
+    ModelRetriesKeepsStale,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 52] = [
+    const ALL: [Self; 54] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -175,6 +177,8 @@ impl AntigravityMutation {
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
         Self::CodeModeReminded,
+        Self::RetryHintKept,
+        Self::ModelRetriesKeepsStale,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -237,6 +241,8 @@ impl AntigravityMutation {
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
+            Self::RetryHintKept => "antigravity_retry_hint_kept",
+            Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
         }
     }
 
@@ -280,7 +286,9 @@ impl AntigravityMutation {
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::CodeModeReminded => Production::CodeModeReminded,
-            Self::Gemini4OffersNone
+            Self::RetryHintKept
+            | Self::ModelRetriesKeepsStale
+            | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
             | Self::IgnorePlacementResolver
             | Self::CloseEndsWholeShell
@@ -302,6 +310,24 @@ impl AntigravityMutation {
             Self::RedispatchOnResume => nanocode_gates::sim::Mutation::RedispatchOnResume,
             Self::RecoverSkipped => nanocode_gates::sim::Mutation::RecoverSkipped,
             _ => nanocode_gates::sim::Mutation::None,
+        }
+    }
+
+    const fn client(self) -> nanocode_backend_antigravity_client::sim::Mutation {
+        match self {
+            Self::RetryHintKept => {
+                nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
+            }
+            _ => nanocode_backend_antigravity_client::sim::Mutation::None,
+        }
+    }
+
+    const fn types_core(self) -> nanocode_types_core::sim::Mutation {
+        match self {
+            Self::ModelRetriesKeepsStale => {
+                nanocode_types_core::sim::Mutation::ModelRetriesKeepsStale
+            }
+            _ => nanocode_types_core::sim::Mutation::None,
         }
     }
 
@@ -358,7 +384,9 @@ impl AntigravityMutation {
             | Self::SessionPathsBeforeInstructions
             | Self::ClearingSkipped
             | Self::CompactionAdvancesOnResume
-            | Self::CodeModeReminded => Types::None,
+            | Self::CodeModeReminded
+            | Self::RetryHintKept
+            | Self::ModelRetriesKeepsStale => Types::None,
         }
     }
 
@@ -1350,7 +1378,9 @@ struct Outcome {
 
 fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     nanocode_backend_antigravity::sim::mutate(mutation.production());
+    nanocode_backend_antigravity_client::sim::mutate(mutation.client());
     nanocode_agent_types::sim::mutate(mutation.types());
+    nanocode_types_core::sim::mutate(mutation.types_core());
     nanocode_backend_antigravity_tools::sim::mutate(mutation.tools());
     nanocode_gates::sim::mutate(mutation.gates());
     let mut rng = Rng::derive(seed, "antigravity_durable cases");
@@ -1469,7 +1499,11 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
     nanocode_backend_antigravity::sim::mutate(Production::None);
+    nanocode_backend_antigravity_client::sim::mutate(
+        nanocode_backend_antigravity_client::sim::Mutation::None,
+    );
     nanocode_agent_types::sim::mutate(Types::None);
+    nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
     nanocode_backend_antigravity_tools::sim::mutate(ToolsMutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
     Outcome {
