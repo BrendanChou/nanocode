@@ -318,7 +318,7 @@ async fn set_rematch(vp: &mut Vp, elems: std::collections::BTreeMap<i64, Vec<u8>
             return;
         }
     }
-    vp.vars.entry(name).value = Value::Indexed(elems);
+    vp.vars.entry(name).value = Value::Indexed(elems.into());
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]

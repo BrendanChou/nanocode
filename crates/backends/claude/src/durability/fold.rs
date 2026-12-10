@@ -3626,7 +3626,6 @@ impl ClaudeFold {
         Some((take_count, prev_system, has_system))
     }
 
-    #[cfg(test)]
     fn append_wire_body_bytes(
         section: &nanocode_sync::SectionBytes,
         expected_messages: usize,

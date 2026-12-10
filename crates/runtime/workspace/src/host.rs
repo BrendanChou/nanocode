@@ -83,6 +83,10 @@ fn status(finished: &Finished) -> (i32, Option<String>) {
             126,
             Some("the command ran past this workspace's step limit".to_owned()),
         ),
+        Ended::Refused(Limit::Memory) => (
+            126,
+            Some("the command held more memory than this workspace allows".to_owned()),
+        ),
         Ended::Refused(Limit::Operations) => (
             126,
             Some("the command made more file operations than this workspace allows".to_owned()),

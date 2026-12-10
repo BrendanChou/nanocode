@@ -1,10 +1,10 @@
 {
   "package": "@anthropic-ai/claude-code",
-  "version": "2.1.337",
+  "version": "2.1.341",
   "platform_package": "@anthropic-ai/claude-code-linux-x64",
-  "platform_tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.337.tgz",
-  "platform_integrity": "sha512-Wce/AADPVSsX4txVsbtajQ8dHgqUZo5JP6DskT91BUHEMsnzlO4oodZMXpc8skllMfIdj6s3sd6ClGQ6ebnOAg==",
-  "executable_sha256": "e102f5752019657477a0f39f9c8eed2bab7bf99e6adbbe4be10f939a8990e282",
+  "platform_tarball": "https://registry.npmjs.org/@anthropic-ai/claude-code-linux-x64/-/claude-code-linux-x64-2.1.341.tgz",
+  "platform_integrity": "sha512-/RFy7Mpgfj+RNDr8u8FAIYMvC/utAAmJHJ5fvMIi6lkOr7WRV7i+AnbqChSvqWhRfC2kvo7e/nPIKXx1aDB6zQ==",
+  "executable_sha256": "7ed575937424744e244f16560d71438c1f4e77f3d1487b24d153d2750eb4baaa",
   "model": "claude-opus-5-5",
   "capture_flags": [
     "-p",
@@ -51,7 +51,7 @@
     },
     {
       "path": "tools/src/tools/upstream.json",
-      "sha256": "5887757bcd981ce3e7ac9d4c45b1c622179b570a7c01fd6aee442003b92e4f70"
+      "sha256": "6d31136af2122a0b2c62c072121fc117de30b8fb0ffcc487dcc0abae0df6b579"
     },
     {
       "path": "prompts/bash-first.json",

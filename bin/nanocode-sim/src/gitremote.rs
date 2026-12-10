@@ -1943,6 +1943,7 @@ fn simulate(seed: u64, mutation: GitRemoteMutation) -> GitRemoteOutcome {
             file: 1 << 26,
             operations: u64::MAX / 4,
             depth: 64,
+            memory: u64::MAX,
         },
         env: [
             ("HOME", "/home"),

@@ -188,6 +188,9 @@ impl Vp {
             let pairs = items.first().is_some_and(|i| i.key.is_none());
             let mut pending_key: Option<Vec<u8>> = None;
             for item in items {
+                if self.core.sched.exceeded() {
+                    break;
+                }
                 let (key, value, app) = match item.key {
                     // An empty key skips its element with a warning (bash).
                     Some(k) if k.is_empty() => {
@@ -241,10 +244,13 @@ impl Vp {
             true => {
                 to_indexed(&mut var.value);
             }
-            false => var.value = Value::Indexed(BTreeMap::new()),
+            false => var.value = Value::Indexed(crate::vars::Array::new()),
         }
         let mut next = self.max_index(&name).map_or(0, |k| k + 1);
         for item in items {
+            if self.core.sched.exceeded() {
+                break;
+            }
             let item = rescan_indexed(item);
             let i = match &item.key {
                 // A bad subscript skips its element with a warning (bash).
@@ -461,13 +467,13 @@ fn rescan_indexed(item: ArrayItem) -> ArrayItem {
 }
 
 /// Makes a value an indexed array (a scalar becomes element 0) and returns its map.
-pub(crate) fn to_indexed(v: &mut Value) -> &mut BTreeMap<i64, Vec<u8>> {
+pub(crate) fn to_indexed(v: &mut Value) -> &mut crate::vars::Array {
     if !matches!(v, Value::Indexed(_)) {
         let m = match std::mem::take(v) {
             Value::Str(s) => BTreeMap::from([(0, s)]),
             _ => BTreeMap::new(),
         };
-        *v = Value::Indexed(m);
+        *v = Value::Indexed(m.into());
     }
     match v {
         Value::Indexed(m) => m,

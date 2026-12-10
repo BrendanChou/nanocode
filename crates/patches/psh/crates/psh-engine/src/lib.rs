@@ -105,6 +105,7 @@ pub struct ShellConfig {
     /// The nesting limit for subshells and substitutions (D1050). Each level costs
     /// native stack while it is polled; see [`ShellConfig::STACK_PER_LEVEL`].
     pub max_depth: u32,
+    pub max_memory: u64,
     /// What happens to background jobs (`cmd &`) still running when the script ends.
     /// `None`: they are released and outlive the shell, as in bash. `Some(grace)`: the
     /// shell waits up to `grace` for them, then abandons them (TERM, KILL): for
@@ -154,6 +155,7 @@ impl ShellConfig {
             stdout: None,
             stderr: None,
             max_depth: ShellConfig::DEFAULT_MAX_DEPTH,
+            max_memory: u64::MAX,
             exit_grace: None,
             utilities: util::UtilPolicy::default(),
             nested_shells: true,
@@ -220,6 +222,10 @@ impl ControlHandle {
         self.shared.control.load(Ordering::SeqCst) & CANCEL != 0
     }
 
+    pub fn exceeded(&self) -> bool {
+        self.shared.exceeded.load(Ordering::SeqCst)
+    }
+
     /// Sends signal `sig` (Linux numbering, as `kill -l`) to the shell (D1284): at its
     /// next safepoint the shell runs the trap for it, ignores it (`trap '' SIG`), or
     /// takes the default action: the EXIT trap, then the run ends with `128+sig`. Unlike
@@ -281,7 +287,7 @@ impl Shell {
         let shared = Arc::new(Shared::new());
         let core = Rc::new(Core {
             host: cfg.host.clone(),
-            sched: Rc::new(Sched::new(shared.clone())),
+            sched: Rc::new(Sched::new(shared.clone(), cfg.max_memory)),
             max_depth: cfg.max_depth,
             jobs: Cell::new(0),
             release_on_drop: Cell::new(false),
@@ -306,7 +312,7 @@ impl Shell {
                     .is_some_and(|i| v[i..].iter().any(|&b| matches!(b, b'$' | b'`')))
             })),
         });
-        let (mut vars, foreign) = initial_vars(&*cfg.host, &cfg.env, &cfg.cwd);
+        let (mut vars, foreign) = initial_vars(&core.sched, &*cfg.host, &cfg.env, &cfg.cwd);
         vars.insert("BASH", Var::scalar(state::bash_path(&core)));
         let opts = options::inherited(&vars);
         let mut fds = FdTable::default();
@@ -453,6 +459,7 @@ impl Shell {
         assert!(self.main.is_none(), "a script is already running");
         self.shared.control.store(0, Ordering::SeqCst);
         self.shared.signals.store(0, Ordering::SeqCst);
+        self.shared.exceeded.store(false, Ordering::SeqCst);
         self.core.sched.forget_signal_waiters();
         self.core.died_of.set(None);
         let mut vp = self.vp.take().expect("shell state");
@@ -686,8 +693,13 @@ type Env = Vec<(Vec<u8>, Vec<u8>)>;
 /// [`Shell::new`] sets up, and what a shell psh starts afresh gets from its exported
 /// variables (D1300, D1410). Names that are not shell names stay in the second list,
 /// passed on to externals unchanged.
-pub(crate) fn initial_vars(host: &dyn Host, env: &[(Vec<u8>, Vec<u8>)], cwd: &[u8]) -> (Vars, Env) {
-    let mut vars = Vars::default();
+pub(crate) fn initial_vars(
+    sched: &Rc<Sched>,
+    host: &dyn Host,
+    env: &[(Vec<u8>, Vec<u8>)],
+    cwd: &[u8],
+) -> (Vars, Env) {
+    let mut vars = Vars::new(sched);
     let mut foreign = Vec::new();
     for (k, v) in env {
         match std::str::from_utf8(k) {
@@ -794,7 +806,7 @@ pub(crate) fn initial_vars(host: &dyn Host, env: &[(Vec<u8>, Vec<u8>)], cwd: &[u
     vars.insert(
         "BASH_VERSINFO",
         Var {
-            value: vars::Value::Indexed(versinfo),
+            value: vars::Value::Indexed(versinfo.into()),
             readonly: true,
             ..Var::default()
         },

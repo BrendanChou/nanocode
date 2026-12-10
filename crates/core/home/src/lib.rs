@@ -31,6 +31,10 @@ pub use instructions::{
     GlobalInstructions, InstructionKind, InstructionSource, MAX_INSTRUCTION_FILE_BYTES,
     PROJECT_DOC_SEPARATOR, combine_instructions, global_instructions,
 };
+#[cfg(not(target_family = "wasm"))]
+pub use instructions::{INSTRUCTION_CACHE_TTL, global_instructions_cached};
+#[cfg(not(target_family = "wasm"))]
+pub use project::project_instructions_cached;
 pub use project::{InstructionFile, ProjectHome, ProjectInstructions};
 pub use scoped::{PROJECT_INSTRUCTION_FILES, instruction_candidates, instruction_scopes};
 pub use session_environment::SessionEnvironment;

@@ -414,7 +414,7 @@ const ZONES: &[(&[u8], &[u8])] = &[
 
 pub(crate) async fn load(
     host: &dyn crate::Host,
-    sched: &crate::sched::Sched,
+    sched: &std::rc::Rc<crate::sched::Sched>,
     tz: Option<&[u8]>,
 ) -> Option<Zone> {
     let files: Vec<Vec<u8>> = match tz {

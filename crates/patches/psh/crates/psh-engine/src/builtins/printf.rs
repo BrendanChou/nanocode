@@ -85,6 +85,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     // bash reports a pass's errors as they happen and writes its output at the end of
     // each pass through the format.
     let sched = vp.core.sched.clone();
+    let held = crate::sched::Lease::new(&sched);
     let mut granted = 0;
     let mut status = 0;
     let mut write_st = 0;
@@ -92,7 +93,9 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         let before = f.next;
         let lost = f.lost;
         f.pass_start = f.out.len();
-        f.room = granted.max(sched.budget() as usize);
+        f.room = granted
+            .max(sched.budget() as usize)
+            .min(usize::try_from(sched.headroom()).unwrap_or(usize::MAX));
         f.run(format);
         if let Some(need) = f.starved.take() {
             f.next = before;
@@ -103,11 +106,14 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             f.failed = false;
             f.stop = false;
             sched.charge(need);
+            let room = crate::sched::Lease::of(&sched, need);
             crate::sched::checkpoint(&sched).await;
+            drop(room);
             granted = need;
             continue;
         }
         sched.charge(f.out.len() - f.pass_start);
+        held.set(f.out.len());
         status |= i32::from(std::mem::take(&mut f.failed));
         for e in std::mem::take(&mut f.errors) {
             vp.error(&format!("printf: {e}")).await;
@@ -124,6 +130,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         }
         if var.is_none() && !f.out.is_empty() && write_st == 0 {
             write_st = out(vp, "printf", &std::mem::take(&mut f.out)).await?;
+            held.set(0);
         }
         if f.stop || f.next >= f.args.len() || f.next == before {
             break;

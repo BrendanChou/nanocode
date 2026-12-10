@@ -8653,15 +8653,11 @@ pub fn check_claude_parity(timeout_float: f64) -> std::result::Result<ClaudePari
         && retarget_req.max_tokens == 128_000;
     let compaction_threshold_1m = headless_state.compaction_threshold();
     let bf = crate::upstream::bash_first();
-    let bash_first_covers_models = [
-        "claude-fable-5-1",
-        "claude-fable-5-2",
-        "claude-mythos-5-2",
-        "claude-sonnet-5-5",
-        "claude-opus-5-5",
-    ]
-    .iter()
-    .all(|m| bf.models.iter().any(|entry| entry.model == *m));
+    let bash_first_covers_models = bf
+        .models
+        .iter()
+        .map(|entry| entry.model.as_str())
+        .eq(["claude-fable-5-1", "claude-opus-5-5"]);
     let image_reply = crate::claude_tools::reply(
         nanocode_tools::ToolOutputBody::Content(vec![
             nanocode_tools::ToolOutputContent::InputImage {

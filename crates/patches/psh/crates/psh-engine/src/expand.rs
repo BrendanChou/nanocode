@@ -16,7 +16,7 @@ use psh_syntax::{
 use crate::exec;
 use crate::options::{SetOpt, Shopt};
 use crate::pattern::{self, Pattern, ReplaceMode};
-use crate::sched::{LocalBoxFuture, Sched};
+use crate::sched::{Lease, LocalBoxFuture};
 use crate::state::{Code, Unwind, Vp, is_name};
 
 /// One field under construction.
@@ -42,7 +42,7 @@ enum Pending {
 
 /// The fields of the words being expanded.
 pub(crate) struct Fields {
-    sched: Rc<Sched>,
+    lease: Lease,
     pub out: Vec<Field>,
     cur: Field,
     pending: Pending,
@@ -104,7 +104,7 @@ impl Fields {
             ifs = single;
         }
         Fields {
-            sched: vp.core.sched.clone(),
+            lease: Lease::new(&vp.core.sched),
             out: Vec::new(),
             cur: Field::default(),
             pending: Pending::None,
@@ -122,10 +122,20 @@ impl Fields {
         }
     }
 
+    fn hold(&self, len: usize) -> bool {
+        match self.text_only {
+            true => self.lease.grow(len),
+            false => self.lease.grow(len.saturating_mul(2)),
+        }
+    }
+
     fn push_cur(&mut self) {
-        self.sched.charge(size_of::<Field>());
         let f = std::mem::take(&mut self.cur);
+        let before = self.out.capacity();
         self.out.push(f);
+        let _ = self
+            .lease
+            .grow((self.out.capacity() - before) * size_of::<Field>());
     }
 
     fn begin(&mut self) {
@@ -140,7 +150,9 @@ impl Fields {
 
     /// Quoted text: no splitting, no globbing; even empty, it makes a field.
     pub(crate) fn quoted(&mut self, s: &[u8]) {
-        self.sched.charge(s.len());
+        if !self.hold(s.len()) {
+            return;
+        }
         self.begin();
         self.cur.text.extend_from_slice(s);
         if self.text_only {
@@ -159,7 +171,9 @@ impl Fields {
 
     /// Unquoted text from the source: not split, but its pattern chars are live.
     pub(crate) fn literal(&mut self, s: &[u8]) {
-        self.sched.charge(s.len());
+        if !self.hold(s.len()) {
+            return;
+        }
         self.begin();
         self.cur.text.extend_from_slice(s);
         if !self.text_only {
@@ -173,7 +187,9 @@ impl Fields {
 
     /// An extglob group (D1321): its text and its pattern, never split.
     pub(crate) fn pattern(&mut self, text: &[u8], pat: &[u8]) {
-        self.sched.charge(text.len());
+        if !self.hold(text.len().max(pat.len())) {
+            return;
+        }
         self.begin();
         self.cur.text.extend_from_slice(text);
         if !self.text_only {
@@ -191,7 +207,9 @@ impl Fields {
             }
             return;
         }
-        self.sched.charge(s.len());
+        if !self.hold(s.len()) {
+            return;
+        }
         let mut i = 0;
         while i < s.len() {
             let b = s[i];
@@ -1303,7 +1321,7 @@ pub(crate) fn single_now_after(
         return single_now(vp, code, w);
     }
     let mut f = Fields {
-        sched: vp.core.sched.clone(),
+        lease: Lease::new(&vp.core.sched),
         out: Vec::new(),
         cur: Field::default(),
         pending: Pending::None,
@@ -1334,7 +1352,7 @@ pub(crate) fn single_now_after(
 
 pub(crate) fn single_now(vp: &mut Vp, code: &Rc<Code>, w: &Word) -> Result<Vec<u8>, String> {
     let mut f = Fields {
-        sched: vp.core.sched.clone(),
+        lease: Lease::new(&vp.core.sched),
         out: Vec::new(),
         cur: Field::default(),
         pending: Pending::None,
@@ -3243,6 +3261,7 @@ fn change_case(s: &[u8], kind: CaseKind, pat: &Pattern, utf8: bool) -> Vec<u8> {
 async fn built(vp: &Vp, bytes: usize) {
     let sched = vp.core.sched.clone();
     sched.charge(bytes);
+    let _held = Lease::of(&sched, bytes);
     crate::sched::checkpoint(&sched).await;
 }
 

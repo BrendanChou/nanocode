@@ -214,12 +214,18 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     };
     // The bytes read, each with whether a backslash escaped it.
     let mut line: Vec<(u8, bool)> = Vec::new();
+    let held = crate::sched::Lease::new(&vp.core.sched);
+    let mut starved = false;
     let mut chars = 0usize;
     let mut escape = false;
     let mut status = 0;
     let exact = matches!(o.count, Some((_, true)));
     let crlf = o.delim == b'\n' && o.count.is_none() && vp.host().strips_crlf();
-    loop {
+    'bytes: loop {
+        if !held.grow(size_of::<(u8, bool)>()) {
+            starved = true;
+            break;
+        }
         if let Some((n, _)) = o.count
             && chars >= n
         {
@@ -304,6 +310,10 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             };
             let escaped = line.last().is_some_and(|l| l.1);
             for _ in 0..more {
+                if !held.grow(size_of::<(u8, bool)>()) {
+                    starved = true;
+                    break 'bytes;
+                }
                 match input.next().await {
                     Got::Byte(c) if (0x80..0xc0).contains(&c) => line.push((c, escaped)),
                     Got::Byte(c) => {
@@ -317,6 +327,10 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         chars += 1;
     }
     input.give_back();
+    if starved {
+        crate::sched::checkpoint(&vp.core.sched).await;
+        return Ok(1);
+    }
 
     let ifs = vp.var("IFS").map(<[u8]>::to_vec);
     let ifs = ifs.as_deref().unwrap_or(b" \t\n");

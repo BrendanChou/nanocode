@@ -31,6 +31,7 @@ pub(crate) struct Shared {
     pub(crate) control: AtomicU32,
     /// Signals sent to the shell and not delivered yet (bit n = signal n, D1284).
     pub(crate) signals: std::sync::atomic::AtomicU64,
+    pub(crate) exceeded: AtomicBool,
 }
 
 impl Shared {
@@ -41,6 +42,7 @@ impl Shared {
             in_step: AtomicBool::new(false),
             control: AtomicU32::new(0),
             signals: std::sync::atomic::AtomicU64::new(0),
+            exceeded: AtomicBool::new(false),
         }
     }
 
@@ -99,6 +101,7 @@ struct Slot {
     queued: bool,
     /// Taken out for polling (the slot is not free).
     busy: bool,
+    bytes: usize,
 }
 
 pub(crate) struct Sched {
@@ -114,6 +117,8 @@ pub(crate) struct Sched {
     signal_waiters: RefCell<Vec<Waker>>,
     children: Cell<u32>,
     pub(crate) chld_trap: Cell<bool>,
+    held: Cell<u64>,
+    memory: u64,
 }
 
 /// What [`Sched::run`] stopped on.
@@ -129,7 +134,7 @@ pub(crate) enum RunEnd {
 }
 
 impl Sched {
-    pub(crate) fn new(shared: Arc<Shared>) -> Sched {
+    pub(crate) fn new(shared: Arc<Shared>, memory: u64) -> Sched {
         Sched {
             slots: RefCell::new(Vec::new()),
             free: RefCell::new(Vec::new()),
@@ -141,11 +146,15 @@ impl Sched {
             signal_waiters: RefCell::new(Vec::new()),
             children: Cell::new(0),
             chld_trap: Cell::new(false),
+            held: Cell::new(0),
+            memory,
         }
     }
 
     /// Starts a task; it is polled on the next round. Returns its id.
     pub(crate) fn spawn_task(&self, fut: LocalBoxFuture<'static, ()>) -> usize {
+        let bytes = size_of_val(&*fut);
+        self.take(bytes);
         let id = match self.free.borrow_mut().pop() {
             Some(id) => id,
             None => {
@@ -163,6 +172,7 @@ impl Sched {
             waker,
             queued: true,
             busy: false,
+            bytes,
         });
         self.ready.borrow_mut().push_back(id);
         id
@@ -177,6 +187,7 @@ impl Sched {
             match slots.get_mut(id) {
                 Some(Some(slot)) if !slot.busy => {
                     let fut = slot.fut.take();
+                    self.release(slot.bytes);
                     slots[id] = None;
                     self.free.borrow_mut().push(id);
                     fut
@@ -309,7 +320,11 @@ impl Sched {
             let mut slots = self.slots.borrow_mut();
             let futs = slots
                 .iter_mut()
-                .filter_map(|s| s.take().and_then(|s| s.fut))
+                .filter_map(|s| s.take())
+                .filter_map(|s| {
+                    self.release(s.bytes);
+                    s.fut
+                })
                 .collect();
             slots.clear();
             futs
@@ -331,6 +346,9 @@ impl Sched {
         for (id, slot) in slots.iter_mut().enumerate() {
             if slot.as_ref().is_some_and(|s| s.busy) {
                 continue;
+            }
+            if let Some(s) = slot.as_ref() {
+                self.release(s.bytes);
             }
             std::mem::forget(slot.take());
             free.push(id);
@@ -399,6 +417,9 @@ impl Sched {
                 let mut slots = self.slots.borrow_mut();
                 match poll {
                     Poll::Ready(()) => {
+                        if let Some(Some(slot)) = slots.get(id) {
+                            self.release(slot.bytes);
+                        }
                         slots[id] = None;
                         self.free.borrow_mut().push(id);
                     }
@@ -450,6 +471,53 @@ impl Sched {
             .set(u32::try_from(u64::from(self.budget.get()).saturating_sub(bytes)).unwrap_or(0));
     }
 
+    pub(crate) fn hold(&self, bytes: usize) -> bool {
+        let held = u64::try_from(bytes)
+            .ok()
+            .and_then(|bytes| self.held.get().checked_add(bytes));
+        match held {
+            Some(held) if held <= self.memory => {
+                self.held.set(held);
+                true
+            }
+            _ => {
+                self.exceed();
+                false
+            }
+        }
+    }
+
+    pub(crate) fn take(&self, bytes: usize) {
+        let held = self
+            .held
+            .get()
+            .saturating_add(u64::try_from(bytes).unwrap_or(u64::MAX));
+        self.held.set(held);
+        if held > self.memory {
+            self.exceed();
+        }
+    }
+
+    pub(crate) fn release(&self, bytes: usize) {
+        let bytes = u64::try_from(bytes).expect("held bytes fit in u64");
+        let held = self.held.get();
+        assert!(bytes <= held, "released more memory than was held");
+        self.held.set(held - bytes);
+    }
+
+    pub(crate) fn headroom(&self) -> u64 {
+        self.memory.saturating_sub(self.held.get())
+    }
+
+    pub(crate) fn exceeded(&self) -> bool {
+        self.shared.exceeded.load(Ordering::SeqCst)
+    }
+
+    fn exceed(&self) {
+        self.shared.exceeded.store(true, Ordering::SeqCst);
+        self.shared.control.fetch_or(CANCEL, Ordering::SeqCst);
+    }
+
     /// Gives back the unit the last `pass` took, for a command that will take it again.
     pub(crate) fn refund(&self) {
         self.budget.set(self.budget.get() + 1);
@@ -468,6 +536,62 @@ impl Sched {
             }
             true
         }
+    }
+}
+
+pub(crate) struct Lease {
+    sched: Rc<Sched>,
+    bytes: Cell<usize>,
+}
+
+impl Lease {
+    pub(crate) fn new(sched: &Rc<Sched>) -> Lease {
+        Lease {
+            sched: sched.clone(),
+            bytes: Cell::new(0),
+        }
+    }
+
+    pub(crate) fn of(sched: &Rc<Sched>, bytes: usize) -> Option<Lease> {
+        let lease = Lease::new(sched);
+        lease.grow(bytes).then_some(lease)
+    }
+
+    pub(crate) fn bytes(&self) -> usize {
+        self.bytes.get()
+    }
+
+    pub(crate) fn grow(&self, bytes: usize) -> bool {
+        if !self.sched.hold(bytes) {
+            return false;
+        }
+        self.bytes.set(self.bytes.get() + bytes);
+        true
+    }
+
+    pub(crate) fn set(&self, bytes: usize) {
+        let was = self.bytes.replace(bytes);
+        if bytes > was {
+            self.sched.take(bytes - was);
+        } else {
+            self.sched.release(was - bytes);
+        }
+    }
+}
+
+impl Clone for Lease {
+    fn clone(&self) -> Lease {
+        self.sched.take(self.bytes.get());
+        Lease {
+            sched: self.sched.clone(),
+            bytes: Cell::new(self.bytes.get()),
+        }
+    }
+}
+
+impl Drop for Lease {
+    fn drop(&mut self) {
+        self.sched.release(self.bytes.get());
     }
 }
 

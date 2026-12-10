@@ -1219,8 +1219,8 @@ fn check_extended_parity(
         ));
     }
 
-    if !nanocode::claude::upstream::PROVENANCE.contains("\"version\": \"2.1.337\"") {
-        return Err("upstream Claude prompt provenance is not pinned to 2.1.337".to_owned());
+    if !nanocode::claude::upstream::PROVENANCE.contains("\"version\": \"2.1.341\"") {
+        return Err("upstream Claude prompt provenance is not pinned to 2.1.341".to_owned());
     }
     let sys_blocks = nanocode::claude::upstream::system_blocks();
     let sys_text = sys_blocks
@@ -1229,13 +1229,13 @@ fn check_extended_parity(
         .collect::<Vec<_>>()
         .join("\n");
     if !sys_text.contains("<pasted_content>") {
-        return Err("upstream 2.1.337 system prompt missing <pasted_content> guidance".to_owned());
+        return Err("upstream 2.1.341 system prompt missing <pasted_content> guidance".to_owned());
     }
     let bash_desc = nanocode::claude::upstream::tool_definition("Bash")
         .map(|tool| tool.description.as_ref())
         .unwrap_or("");
     if !bash_desc.contains("credentials.json") {
-        return Err("upstream 2.1.337 Bash tool missing secrets-commit guidance".to_owned());
+        return Err("upstream 2.1.341 Bash tool missing secrets-commit guidance".to_owned());
     }
 
     let (ts_count, notify_count) =
@@ -1330,7 +1330,7 @@ fn check_extended_parity(
         ));
     }
     if !probe.bash_first_covers_models {
-        return Err("prompts/bash-first.json missing claude-fable-5-2, claude-mythos-5-2, or claude-sonnet-5-5".to_owned());
+        return Err("prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5".to_owned());
     }
     if !probe.image_block_wire_forwarded {
         return Err(
@@ -1554,12 +1554,12 @@ fn check_extended_parity(
             ));
         }
     }
-    if nanocode::claude::upstream::VERSION != "2.1.337"
-        || nanocode::claude::subscription_wire::CLAUDE_CODE_VERSION != "2.1.337"
+    if nanocode::claude::upstream::VERSION != "2.1.341"
+        || nanocode::claude::subscription_wire::CLAUDE_CODE_VERSION != "2.1.341"
         || nanocode::claude::subscription_wire::CLAUDE_CODE_SDK_VERSION != "0.128.0"
     {
         return Err(
-            "Claude upstream/subscription version constants drifted from 2.1.337 / 0.128.0"
+            "Claude upstream/subscription version constants drifted from 2.1.341 / 0.128.0"
                 .to_owned(),
         );
     }
@@ -1605,7 +1605,7 @@ fn check_extended_parity(
     }
     if !probe.total_tokens_2_1_337_parity {
         return Err(format!(
-            "Claude total_tokens_reminder drifted from 2.1.337 model list: {probe:?}"
+            "Claude total_tokens_reminder drifted from 2.1.341 model list: {probe:?}"
         ));
     }
     let mut req_floor = req_release.clone();

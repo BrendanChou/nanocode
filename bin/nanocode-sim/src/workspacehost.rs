@@ -233,6 +233,7 @@ fn start(seed: u64) -> Workspace {
             file: u64::MAX,
             operations: u64::MAX,
             depth: DEPTH,
+            memory: u64::MAX,
         },
         env: Vec::new(),
         without: Vec::new(),

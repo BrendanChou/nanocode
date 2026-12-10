@@ -807,6 +807,7 @@ async fn psh_on(
             file: u64::MAX,
             operations: u64::MAX,
             depth: DEPTH,
+            memory: u64::MAX,
         },
         env: Vec::new(),
         cwd: ROOT.as_bytes().to_vec(),

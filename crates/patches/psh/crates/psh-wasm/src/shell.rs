@@ -31,6 +31,7 @@ const ENDED_FUEL: u32 = 2;
 const ENDED_MISSING: u32 = 3;
 const ENDED_OPERATIONS: u32 = 4;
 const ENDED_UNANSWERED: u32 = 5;
+const ENDED_MEMORY: u32 = 6;
 
 thread_local! {
     static SHELLS: RefCell<Vec<Option<Entry>>> = const { RefCell::new(Vec::new()) };
@@ -55,7 +56,7 @@ impl Wake for WakeShell {
 /// The stack the module links with (build.rs) and the nesting limit it allows: each
 /// level may take up to 16 KiB (psh-engine's `ShellConfig::STACK_PER_LEVEL`); a quarter
 /// of the stack stays free for the rest of the call chain.
-const STACK: usize = 16 * 1024 * 1024;
+const STACK: usize = 4 * 1024 * 1024;
 const STACK_PER_LEVEL: usize = 16 * 1024;
 pub const MAX_DEPTH: u32 = (STACK * 3 / 4 / STACK_PER_LEVEL) as u32;
 
@@ -77,6 +78,7 @@ fn new_shell(cfg: &[u8]) -> Option<Shell> {
             0 => MAX_DEPTH,
             n => n.min(MAX_DEPTH),
         },
+        memory: u64::MAX,
     };
     let strict = r.u32()? != 0;
     let (uid, pid) = (r.u32()?, r.u32()?);
@@ -304,7 +306,8 @@ export! {
 export! {
     /// Puts the last finished run into the output buffer: how it ended (0 exited, 1
     /// cancelled, 2 out of fuel, 3 a missing command, 4 too many file operations, 5
-    /// something whose answer on the machine the shell stands in for is not known), the
+    /// something whose answer on the machine the shell stands in for is not known, 6 more
+    /// memory held than its limit), the
     /// exit status, whether output was cut at its limit (u32 each), the fuel and the file
     /// operations it used (f64 each), stdout, stderr, the names of the commands that
     /// were not found (a count, then each), and what had no answer (empty unless 5).
@@ -320,6 +323,7 @@ export! {
             Ended::Refused(Limit::Fuel) => (ENDED_FUEL, 126),
             Ended::Refused(Limit::Missing) => (ENDED_MISSING, 127),
             Ended::Refused(Limit::Operations) => (ENDED_OPERATIONS, 126),
+            Ended::Refused(Limit::Memory) => (ENDED_MEMORY, 126),
             Ended::Unanswered(what) => {
                 unanswered = what;
                 (ENDED_UNANSWERED, 127)

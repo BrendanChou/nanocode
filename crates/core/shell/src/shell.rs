@@ -70,11 +70,13 @@ pub struct Limits {
     pub file: u64,
     pub operations: u64,
     pub depth: u32,
+    pub memory: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     Fuel,
+    Memory,
     Missing,
     Operations,
 }
@@ -256,6 +258,7 @@ impl Shell {
         engine.stdout = Some(stdout.clone() as Rc<dyn HostFile>);
         engine.stderr = Some(stderr.clone() as Rc<dyn HostFile>);
         engine.max_depth = config.limits.depth;
+        engine.max_memory = config.limits.memory;
         engine.utilities = UtilPolicy {
             entries: utilities,
             sandbox: true,
@@ -350,7 +353,12 @@ impl Shell {
         self.vfs.slice.set(budget);
         let _stepping = Stepping::with(self.network.clone());
         match self.engine.step(slice) {
-            psh_engine::Step::Done(status) => Step::Done(Box::new(self.ran(status))),
+            psh_engine::Step::Done(status) => {
+                if self.engine.control().exceeded() {
+                    self.vfs.refuse(Limit::Memory);
+                }
+                Step::Done(Box::new(self.ran(status)))
+            }
             psh_engine::Step::Blocked => Step::Blocked,
             psh_engine::Step::Yield => Step::Yield,
             psh_engine::Step::Idle => Step::Idle,

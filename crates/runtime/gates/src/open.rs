@@ -650,6 +650,7 @@ impl GateSession {
         Ok((facts, walk.state, waypoints))
     }
 
+    #[inline(never)]
     pub(crate) async fn walked(
         &mut self,
         walk: &mut Walk,
