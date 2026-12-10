@@ -1,5 +1,12 @@
 use std::path::{Path, PathBuf};
+#[cfg(not(target_family = "wasm"))]
+use std::{
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
+#[cfg(not(target_family = "wasm"))]
+use nanocode_sync::Kept;
 use serde::Serialize;
 
 use crate::{
@@ -8,6 +15,9 @@ use crate::{
 };
 
 pub const MAX_INSTRUCTION_FILE_BYTES: usize = 32 * 1024;
+
+#[cfg(not(target_family = "wasm"))]
+pub const INSTRUCTION_CACHE_TTL: Duration = Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -93,6 +103,17 @@ pub(crate) fn load_candidate(
             return Loaded::Missing;
         }
     };
+    load_resolved(path, canonical, scope, kind, limit, diagnostics)
+}
+
+pub(crate) fn load_resolved(
+    path: &Path,
+    canonical: PathBuf,
+    scope: Scope,
+    kind: InstructionKind,
+    limit: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Loaded {
     match read_bounded(&canonical, limit) {
         Ok((text, truncated)) => {
             if truncated {
@@ -170,8 +191,24 @@ pub fn global_instructions(nanocode_home: &Path) -> GlobalInstructions {
     result
 }
 
+#[cfg(not(target_family = "wasm"))]
+pub fn global_instructions_cached(nanocode_home: &Path) -> Arc<GlobalInstructions> {
+    static CACHE: OnceLock<Kept<PathBuf, Arc<GlobalInstructions>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Kept::new(INSTRUCTION_CACHE_TTL, 64));
+    let key = nanocode_home.to_path_buf();
+    let Ok(cached) = cache.get_or_try(&key, || {
+        Ok::<_, std::convert::Infallible>(Arc::new(global_instructions(nanocode_home)))
+    });
+    cached
+}
+
 impl AgentHome {
     pub fn global_instructions(&self) -> GlobalInstructions {
         global_instructions(self.nanocode_home())
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn global_instructions_cached(&self) -> Arc<GlobalInstructions> {
+        global_instructions_cached(self.nanocode_home())
     }
 }

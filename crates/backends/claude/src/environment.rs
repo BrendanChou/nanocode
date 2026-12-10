@@ -463,8 +463,8 @@ pub(crate) fn project_instructions(workspace: &str) -> Option<String> {
     }
     let global = nanocode_home::AgentHome::from_env()
         .ok()
-        .map(|home| home.global_instructions());
-    let project = nanocode_home::ProjectHome::discover(workspace).read_instructions();
+        .map(|home| home.global_instructions_cached());
+    let project = nanocode_home::project_instructions_cached(workspace);
     for diagnostic in global
         .iter()
         .flat_map(|global| &global.diagnostics)
@@ -493,9 +493,18 @@ pub(crate) const fn project_instructions(_workspace: &str) -> Option<String> {
 
 #[cfg(not(target_family = "wasm"))]
 fn is_git_repository(workspace: &str) -> bool {
-    std::path::Path::new(workspace)
-        .ancestors()
-        .any(|directory| directory.join(".git").exists())
+    static CACHE: std::sync::OnceLock<nanocode_sync::Kept<std::path::PathBuf, bool>> =
+        std::sync::OnceLock::new();
+    let cache =
+        CACHE.get_or_init(|| nanocode_sync::Kept::new(nanocode_home::INSTRUCTION_CACHE_TTL, 256));
+    let key = std::path::PathBuf::from(workspace);
+    let Ok(found) = cache.get_or_try(&key, || {
+        Ok::<_, std::convert::Infallible>(
+            key.ancestors()
+                .any(|directory| directory.join(".git").exists()),
+        )
+    });
+    found
 }
 
 #[cfg(target_family = "wasm")]

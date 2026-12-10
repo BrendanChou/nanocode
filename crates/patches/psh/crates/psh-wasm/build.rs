@@ -18,7 +18,7 @@ fn main() {
     if target == "wasm32" {
         println!(
             "cargo:rustc-link-arg-cdylib=-zstack-size={}",
-            16 * 1024 * 1024
+            4 * 1024 * 1024
         );
     }
     println!("cargo:rerun-if-changed=build.rs");

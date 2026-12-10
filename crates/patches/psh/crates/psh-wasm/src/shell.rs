@@ -56,7 +56,7 @@ impl Wake for WakeShell {
 /// The stack the module links with (build.rs) and the nesting limit it allows: each
 /// level may take up to 16 KiB (psh-engine's `ShellConfig::STACK_PER_LEVEL`); a quarter
 /// of the stack stays free for the rest of the call chain.
-const STACK: usize = 16 * 1024 * 1024;
+const STACK: usize = 4 * 1024 * 1024;
 const STACK_PER_LEVEL: usize = 16 * 1024;
 pub const MAX_DEPTH: u32 = (STACK * 3 / 4 / STACK_PER_LEVEL) as u32;
 

@@ -1,15 +1,21 @@
+#[cfg(not(target_family = "wasm"))]
+use std::sync::{Arc, OnceLock};
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
 
+#[cfg(not(target_family = "wasm"))]
+use nanocode_sync::Kept;
 use serde::Serialize;
 
+#[cfg(not(target_family = "wasm"))]
+use crate::instructions::INSTRUCTION_CACHE_TTL;
 use crate::{
     Diagnostic, Scope,
     fs_util::{PathState, path_state},
     instructions::{
-        InstructionKind, InstructionSource, Loaded, combine, load_candidate, push_unique,
+        InstructionKind, InstructionSource, Loaded, combine, load_resolved, push_unique,
     },
     skills::SkillRoot,
 };
@@ -130,8 +136,9 @@ impl ProjectHome {
         let (files, mut diagnostics) = self.instruction_files();
         let mut sources = Vec::new();
         for file in files {
-            if let Loaded::Source(source) = load_candidate(
+            if let Loaded::Source(source) = load_resolved(
                 &file.path,
+                file.canonical_path,
                 Scope::Project,
                 file.kind,
                 usize::MAX,
@@ -156,4 +163,15 @@ impl ProjectHome {
         }
         roots
     }
+}
+
+#[cfg(not(target_family = "wasm"))]
+pub fn project_instructions_cached(workspace: impl AsRef<Path>) -> Arc<ProjectInstructions> {
+    static CACHE: OnceLock<Kept<PathBuf, Arc<ProjectInstructions>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Kept::new(INSTRUCTION_CACHE_TTL, 256));
+    let key = workspace.as_ref().to_path_buf();
+    let Ok(cached) = cache.get_or_try(&key, || {
+        Ok::<_, std::convert::Infallible>(Arc::new(ProjectHome::discover(&key).read_instructions()))
+    });
+    cached
 }
