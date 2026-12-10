@@ -612,6 +612,7 @@ async fn reparse_compound(
         line_base: vp.line.saturating_sub(1),
         arith: Default::default(),
         flat: Default::default(),
+        _held: None,
     });
     let (items, _) = crate::expand::expand_array_lit(vp, &code, &lit)
         .await

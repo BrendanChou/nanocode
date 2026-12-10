@@ -644,10 +644,11 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             _ => name.to_vec(),
         }
     };
+    let text_held = ctx.held();
     let mut text = Vec::new();
     let source = o.input.clone().unwrap_or_else(|| b"-".to_vec());
     let read = match Input::open(ctx, &source).await {
-        Ok(input) => input.read_to_end(ctx, &mut text).await,
+        Ok(input) => input.read_to_end(ctx, &mut text, &text_held).await,
         Err(e) => Err(e),
     };
     if let Err(e) = read {
@@ -771,9 +772,10 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             .or_else(|| renamed_to.clone())
             .unwrap_or_else(|| target.clone());
         let out_path = at(&o, &out_name);
+        let held = ctx.held();
         let mut data = Vec::new();
         let existed = match Input::open(ctx, &path).await {
-            Ok(input) => input.read_to_end(ctx, &mut data).await.is_ok(),
+            Ok(input) => input.read_to_end(ctx, &mut data, &held).await.is_ok(),
             Err(_) => false,
         };
         let mut reverse = o.reverse;

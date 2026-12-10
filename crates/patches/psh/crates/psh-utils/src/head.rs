@@ -180,9 +180,10 @@ async fn copy(
             // left just after what was printed.
         }
         Amount::AllButLastLines(n) | Amount::AllButLastBytes(n) => {
+            let held = ctx.held();
             let mut all = Vec::new();
             input
-                .read_to_end(ctx, &mut all)
+                .read_to_end(ctx, &mut all, &held)
                 .await
                 .map_err(Failure::Read)?;
             let end = if matches!(amount, Amount::AllButLastBytes(_)) {

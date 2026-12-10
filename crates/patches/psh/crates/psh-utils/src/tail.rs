@@ -158,8 +158,9 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 continue;
             }
             None => {
+                let held = ctx.held();
                 let mut data = Vec::new();
-                if let Err(e) = input.read_to_end(ctx, &mut data).await {
+                if let Err(e) = input.read_to_end(ctx, &mut data, &held).await {
                     common::file_error(ctx, name, &e).await;
                     status = 1;
                     continue;
@@ -215,8 +216,9 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             let Ok(input) = Input::open(ctx, &name).await else {
                 continue;
             };
+            let held = ctx.held();
             let mut data = Vec::new();
-            if input.read_to_end(ctx, &mut data).await.is_err() {
+            if input.read_to_end(ctx, &mut data, &held).await.is_err() {
                 continue;
             }
             let from = if data.len() < done { 0 } else { done };

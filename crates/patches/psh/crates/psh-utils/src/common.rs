@@ -4,7 +4,7 @@
 use std::io;
 
 use psh_engine::host::{FileKind, OpenOptions, error_text};
-use psh_engine::util::{UtilCtx, UtilFile};
+use psh_engine::util::{Held, UtilCtx, UtilFile};
 
 use crate::opts::{OptError, Parsed, Spec};
 
@@ -192,10 +192,15 @@ impl Input {
         }
     }
 
-    pub async fn read_to_end(&self, ctx: &mut UtilCtx<'_>, out: &mut Vec<u8>) -> io::Result<()> {
+    pub async fn read_to_end(
+        &self,
+        ctx: &mut UtilCtx<'_>,
+        out: &mut Vec<u8>,
+        held: &Held,
+    ) -> io::Result<()> {
         match self {
-            Input::Stdin => ctx.read_to_end(out).await,
-            Input::File(f) => f.read_to_end(out).await,
+            Input::Stdin => ctx.read_to_end(out, held).await,
+            Input::File(f) => f.read_to_end(out, held).await,
         }
     }
 }

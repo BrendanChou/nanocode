@@ -283,6 +283,7 @@ pub(crate) struct Code {
     pub arith: SpanMap<Rc<crate::arith::Literal>>,
     /// The loops of this chunk compiled to flat code (`flat::compiled`), by span.
     pub flat: SpanMap<Option<Rc<crate::flat::Prog>>>,
+    pub _held: Option<(crate::sched::Lease, Rc<crate::sched::Lease>)>,
 }
 
 impl Code {
@@ -382,6 +383,8 @@ pub(crate) struct Vp {
     pub foreign_env: Rc<Vec<(Vec<u8>, Vec<u8>)>>,
     pub arg0: Vec<u8>,
     pub args: Vec<Vec<u8>>,
+    pub args_held: crate::sched::Lease,
+    pub frames_held: crate::sched::Lease,
     /// The logical working directory, absolute.
     pub cwd: Vec<u8>,
     pub fds: FdTable,
@@ -435,6 +438,7 @@ pub(crate) struct Vp {
     /// The last words of the simple commands running, innermost last: `$_` once each
     /// completes.
     pub last_args: Vec<Vec<u8>>,
+    pub last_held: crate::sched::Lease,
     /// `$BASH_SUBSHELL`
     pub subshell_level: u32,
     /// The last arithmetic evaluation failed on an unset variable under `set -u`: the
@@ -460,6 +464,7 @@ pub(crate) struct Vp {
     pub script_args: Vec<Vec<u8>>,
     /// `alias` definitions; a subshell's own (bash keeps them per process).
     pub aliases: psh_syntax::Aliases,
+    pub alias_held: Option<Rc<crate::sched::Lease>>,
     /// `shopt expand_aliases`: off, as in non-interactive bash.
     pub expand_aliases: bool,
     /// Running function calls and `source`d files, innermost last (`caller`, and
@@ -583,6 +588,20 @@ pub(crate) struct Frame {
     pub from_temp: Vec<String>,
     pub builtin: bool,
     pub getopts: Option<(i64, usize)>,
+    pub bytes: usize,
+}
+
+pub(crate) fn args_bytes(capacity: usize, args: &[Vec<u8>]) -> usize {
+    args.iter().fold(
+        crate::sched::heap(capacity.saturating_mul(size_of::<Vec<u8>>())),
+        |n, a| n.saturating_add(crate::sched::heap(a.capacity())),
+    )
+}
+
+pub(crate) fn saved_bytes(name: &str, old: Option<&Var>) -> usize {
+    size_of::<(String, Option<Var>)>()
+        .saturating_add(crate::sched::heap(name.len()))
+        .saturating_add(old.map_or(0, Var::bytes))
 }
 
 impl Vp {
@@ -851,11 +870,28 @@ impl Vp {
         if let Some(k) = self.local_frame(name)
             && !self.frames[k].saved.iter().any(|(n, _)| n == name)
         {
+            let bytes = saved_bytes(name, old.as_ref());
+            self.frames_held.set(self.frames_held.bytes().saturating_add(bytes));
+            self.frames[k].bytes = self.frames[k].bytes.saturating_add(bytes);
             self.frames[k].saved.push((name.to_string(), old));
             if name == "OPTIND" {
                 self.frames[k].getopts = Some(std::mem::take(&mut self.getopts));
             }
         }
+    }
+
+    pub(crate) fn push_frame(&mut self, mut frame: Frame) {
+        frame.bytes = frame.saved.iter().fold(frame.bytes, |n, (name, old)| {
+            n.saturating_add(saved_bytes(name, old.as_ref()))
+        });
+        self.frames_held.set(self.frames_held.bytes().saturating_add(frame.bytes));
+        self.frames.push(frame);
+    }
+
+    pub(crate) fn pop_frame(&mut self) -> Option<Frame> {
+        let frame = self.frames.pop()?;
+        self.frames_held.set(self.frames_held.bytes() - frame.bytes);
+        Some(frame)
     }
 
     pub(crate) fn local_frame(&self, name: &str) -> Option<usize> {

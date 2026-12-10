@@ -25,6 +25,7 @@ pub struct ParseError {
     /// A syntax error in the list of a `$(…)`: bash's `-c` and `eval` text then end
     /// the shell with status 127.
     pub in_comsub: bool,
+    pub memory: Option<usize>,
 }
 
 impl fmt::Display for ParseError {

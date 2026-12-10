@@ -22,7 +22,7 @@ use crate::host::{ChildFd, OpenOptions, SpawnSpec, error_text};
 use crate::now::Now;
 use crate::options::{SetOpt, Shopt};
 use crate::pipe;
-use crate::sched::{Join, LocalBoxFuture, safepoint};
+use crate::sched::{Join, LocalBoxFuture, held, safepoint};
 use crate::state::{Code, Frame, Func, R, Unwind, Vp, is_name};
 
 pub(crate) const DEFAULT_PATH: &[u8] = b"/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin";
@@ -32,7 +32,9 @@ pub(crate) fn run_list<'a>(
     code: &'a Rc<Code>,
     id: ListId,
 ) -> LocalBoxFuture<'a, R> {
-    Box::pin(async move {
+    let sched = vp.core.sched.clone();
+    held(&sched, move |lease| async move {
+        let _lease = lease;
         let list = code.ast.list(id);
         let mut status = vp.status;
         for (i, item) in list.items.iter().enumerate() {
@@ -284,6 +286,7 @@ async fn fork_copy(vp: &mut Vp, job: bool) -> Option<i32> {
                     .or_insert_with(|| trap::Trap {
                         action: Rc::from(&b""[..]),
                         active: true,
+                        held: None,
                     });
             }
             vp.traps = Rc::new(traps);
@@ -931,7 +934,9 @@ fn run_command_with<'a>(
 ) -> LocalBoxFuture<'a, R> {
     // Keep this body lean: its poll frame is on the stack once per nesting level
     // (D1059). Traps and errexit go through the boxed helpers below.
-    Box::pin(async move {
+    let sched = vp.core.sched.clone();
+    held(&sched, move |lease| async move {
+        let _lease = lease;
         safepoint(&vp.core.sched).await;
         // A job sent a signal that ends processes ends here (D1900).
         if let Some(sig) = vp.job.as_ref().and_then(|j| j.killed()) {
@@ -968,6 +973,11 @@ fn run_command_with<'a>(
             }
         }
         if vp.last_args.len() > last_args {
+            let done = vp.last_args[last_args..]
+                .iter()
+                .map(|a| size_of::<Vec<u8>>() + crate::sched::heap(a.capacity()))
+                .fold(0, usize::saturating_add);
+            vp.last_held.set(vp.last_held.bytes() - done);
             let last = vp.last_args.swap_remove(last_args);
             vp.last_args.truncate(last_args);
             if !set_underscore(vp, last) {
@@ -1138,11 +1148,19 @@ async fn with_redirects(vp: &mut Vp, code: &Rc<Code>, cmd: &Command) -> R {
 /// Dispatches a compound command to its own boxed future: a plain function, so it adds
 /// no frame of its own to the stack (D1050).
 fn run_compound<'a>(vp: &'a mut Vp, code: &'a Rc<Code>, cmd: &'a Command) -> LocalBoxFuture<'a, R> {
+    let sched = vp.core.sched.clone();
     match &cmd.kind {
         CommandKind::Brace(list) => run_list(vp, code, *list),
-        CommandKind::Subshell(list) => Box::pin(run_subshell(vp, code, *list)),
-        CommandKind::If(c) => Box::pin(run_if(vp, code, c)),
-        CommandKind::While(w) => Box::pin(async move {
+        CommandKind::Subshell(list) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            run_subshell(vp, code, *list).await
+        }),
+        CommandKind::If(c) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            run_if(vp, code, c).await
+        }),
+        CommandKind::While(w) => held(&sched, move |lease| async move {
+            let _lease = lease;
             vp.loops += 1;
             let r = match crate::flat::compiled(code, cmd) {
                 Some(prog) => crate::flat::run(vp, code, &prog).await,
@@ -1151,9 +1169,16 @@ fn run_compound<'a>(vp: &'a mut Vp, code: &'a Rc<Code>, cmd: &'a Command) -> Loc
             vp.loops -= 1;
             r
         }),
-        CommandKind::For(f) => Box::pin(run_for(vp, code, cmd, f)),
-        CommandKind::Select(f) => Box::pin(run_select(vp, code, cmd, f)),
-        CommandKind::ArithFor(f) => Box::pin(async move {
+        CommandKind::For(f) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            run_for(vp, code, cmd, f).await
+        }),
+        CommandKind::Select(f) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            run_select(vp, code, cmd, f).await
+        }),
+        CommandKind::ArithFor(f) => held(&sched, move |lease| async move {
+            let _lease = lease;
             vp.line = code.line(cmd.span.start);
             vp.loops += 1;
             let r = match crate::flat::compiled(code, cmd) {
@@ -1163,9 +1188,16 @@ fn run_compound<'a>(vp: &'a mut Vp, code: &'a Rc<Code>, cmd: &'a Command) -> Loc
             vp.loops -= 1;
             r
         }),
-        CommandKind::Case(c) => Box::pin(run_case(vp, code, cmd, c)),
-        CommandKind::Cond(e) => Box::pin(crate::cond::run(vp, code, cmd, e)),
-        CommandKind::Arith(w) => Box::pin(async move {
+        CommandKind::Case(c) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            run_case(vp, code, cmd, c).await
+        }),
+        CommandKind::Cond(e) => held(&sched, move |lease| async move {
+            let _lease = lease;
+            crate::cond::run(vp, code, cmd, e).await
+        }),
+        CommandKind::Arith(w) => held(&sched, move |lease| async move {
+            let _lease = lease;
             vp.line = code.line(cmd.span.end.saturating_sub(1));
             match arith_command(vp, code, w, "((: ", false).await? {
                 Some(v) => Ok(i32::from(v == 0)),
@@ -1814,28 +1846,36 @@ pub(crate) async fn call_function(
         .await;
         return Err(Unwind::Abort(1));
     }
-    let held = argv
-        .iter()
-        .map(|a| size_of::<Vec<u8>>() + a.len())
-        .fold(0, usize::saturating_add);
-    let Some(_held) = crate::sched::Lease::of(&vp.core.sched, held.saturating_mul(2)) else {
+    let argv0 = argv[0].clone();
+    let mut args: Vec<Vec<u8>> = argv.into_iter().skip(1).collect();
+    let call = crate::state::args_bytes(args.len(), &args)
+        .saturating_add(size_of::<Frame>() + size_of::<crate::state::Call>())
+        .saturating_add(crate::sched::heap(argv0.len()).saturating_mul(2))
+        .saturating_add(crate::sched::heap(f.source.len()));
+    let Some(args_held) = crate::sched::Lease::of(
+        &vp.core.sched,
+        crate::state::args_bytes(args.capacity(), &args).saturating_add(call),
+    ) else {
         crate::sched::checkpoint(&vp.core.sched).await;
         return Err(Unwind::Abort(1));
     };
-    let argv0 = argv[0].clone();
-    let mut args: Vec<Vec<u8>> = argv.into_iter().skip(1).collect();
+    args_held.set(args_held.bytes() - call);
+    let args_held = std::mem::replace(&mut vp.args_held, args_held);
     std::mem::swap(&mut vp.args, &mut args);
     let loops = std::mem::take(&mut vp.loops);
     vp.depth += 1;
     // Assignments in front of a function call last for the call, like locals.
-    let mut frame = Frame::default();
+    let mut frame = Frame {
+        bytes: call,
+        ..Frame::default()
+    };
     for (n, _) in &assigns {
         if !frame.saved.iter().any(|(s, _)| s == n) {
             frame.saved.push((n.clone(), vp.vars.get(n).cloned()));
             frame.temps.push(n.clone());
         }
     }
-    vp.frames.push(frame);
+    vp.push_frame(frame);
     vp.calls.push(crate::state::Call {
         func: String::from_utf8_lossy(&argv0).into_owned(),
         source: f.source.clone(),
@@ -1890,7 +1930,7 @@ pub(crate) async fn call_function(
         return r;
     }
     vp.calls.pop();
-    if let Some(frame) = vp.frames.pop() {
+    if let Some(frame) = vp.pop_frame() {
         if let Some(getopts) = frame.getopts {
             vp.getopts = getopts;
         }
@@ -1914,6 +1954,7 @@ pub(crate) async fn call_function(
     vp.depth -= 1;
     vp.loops = loops;
     vp.args = args;
+    vp.args_held = args_held;
     let r = match r {
         Err(Unwind::Return(s)) => Ok(s),
         Err(Unwind::Break(_) | Unwind::Continue(_)) => Ok(vp.status),
@@ -1959,15 +2000,8 @@ async fn prefix_assigns(
         let name = code.ast.text(a.name);
         let r = match (&a.index, &a.value) {
             (None, AssignValue::Array(lit)) if argv.is_empty() => {
-                let (items, st) = Box::pin(expand::expand_array_lit(vp, code, lit)).await?;
-                let held = items
-                    .iter()
-                    .map(|i| size_of::<crate::arrays::ArrayItem>() + i.value.capacity())
-                    .fold(0, usize::saturating_add);
-                let Some(_held) = crate::sched::Lease::of(&vp.core.sched, held) else {
-                    crate::sched::checkpoint(&vp.core.sched).await;
-                    return Err(Unwind::Abort(1));
-                };
+                let (items, st, _held) =
+                    Box::pin(expand::expand_array_items(vp, code, lit)).await?;
                 *subst_status = st.or(*subst_status);
                 if let Some(msg) = vp.drop_nameref(&vp.resolve(name)) {
                     vp.error(&msg).await;
@@ -2254,18 +2288,16 @@ async fn prepare_simple(
         .filter(|t| !vp.disabled.iter().any(|d| d.as_slice() == t.as_bytes()))
         .and_then(|t| builtins::declare::Which::from_name(t.as_bytes()));
     let mut decl_args = None;
-    let (argv, mut subst_status) = if decl.is_some() {
+    let (argv, mut subst_status, held) = if decl.is_some() {
         let (name, args, st) =
             Box::pin(expand::expand_decl_args(vp, code, &s.words[via..])).await?;
         decl_args = Some(args);
-        (vec![name], st)
+        (vec![name], st, crate::sched::Lease::new(&vp.core.sched))
     } else {
         let fields = Box::pin(expand::expand_words(vp, code, &s.words)).await?;
         let st = fields.subst_status;
-        (
-            fields.out.into_iter().map(|f| f.text).collect::<Vec<_>>(),
-            st,
-        )
+        let (argv, held) = fields.texts();
+        (argv, st, held)
     };
 
     // Assignments, expanded after the words.
@@ -2303,7 +2335,7 @@ async fn prepare_simple(
 
     // `$_` becomes the last word once the command completes (an assignment-only
     // command clears it); `run_command_with` applies it.
-    vp.last_args.push(match (&decl_args, argv.len()) {
+    let last = match (&decl_args, argv.len()) {
         (Some(args), _) => match args.last() {
             Some(builtins::declare::DeclArg::Word(w)) => w.clone(),
             Some(builtins::declare::DeclArg::Assign { name, value, .. }) => {
@@ -2317,7 +2349,13 @@ async fn prepare_simple(
         },
         (None, 0) => Vec::new(),
         (None, _) => argv[argv.len() - 1].clone(),
-    });
+    };
+    vp.last_held.set(
+        vp.last_held
+            .bytes()
+            .saturating_add(size_of::<Vec<u8>>() + crate::sched::heap(last.capacity())),
+    );
+    vp.last_args.push(last);
     if argv.is_empty() {
         let status = subst_status.unwrap_or(0);
         if cmd.redirects.is_empty() {
@@ -2331,12 +2369,12 @@ async fn prepare_simple(
     if let (Some(which), Some(args)) = (decl, decl_args) {
         return Ok(Prepared::Decl(which, args, assigns, via > 0));
     }
-    Ok(Prepared::Run(argv, assigns))
+    Ok(Prepared::Run(argv, assigns, held))
 }
 
 enum Prepared {
     Done(i32),
-    Run(Vec<Vec<u8>>, Vec<(String, Vec<u8>)>),
+    Run(Vec<Vec<u8>>, Vec<(String, Vec<u8>)>, crate::sched::Lease),
     /// A declaration builtin with its arguments (D1262).
     Decl(
         builtins::declare::Which,
@@ -2352,7 +2390,9 @@ fn run_simple<'a>(
     cmd: &'a Command,
     s: &'a SimpleCommand,
 ) -> LocalBoxFuture<'a, R> {
-    Box::pin(async move {
+    let sched = vp.core.sched.clone();
+    held(&sched, move |lease| async move {
+        let _lease = lease;
         // Only the stage's own command is the vproc's last act, not what it runs or a
         // trap that runs before it (D1902).
         let tail = vp.exec_tail == Some(std::ptr::from_ref(cmd) as usize);
@@ -2364,13 +2404,13 @@ fn run_simple<'a>(
         if prepared.is_err() && vp.own_simple == Some(std::ptr::from_ref(cmd) as usize) {
             trap::arm_inherited_exit(vp);
         }
-        let (argv, assigns) = match prepared? {
+        let (argv, assigns, _held) = match prepared? {
             Prepared::Done(status) => return Ok(status),
-            Prepared::Run(argv, assigns) => {
+            Prepared::Run(argv, assigns, held) => {
                 if vp.opts.get(SetOpt::Xtrace) {
                     Box::pin(xtrace_command(vp, &assigns, &argv)).await;
                 }
-                (argv, assigns)
+                (argv, assigns, held)
             }
             Prepared::Decl(which, args, assigns, via) => {
                 if vp.opts.get(SetOpt::Xtrace) {
@@ -2619,7 +2659,11 @@ fn run_argv(
         let mut argv = argv;
         argv.insert(0, resume.as_bytes().to_vec());
         vp.exec_now = false;
-        return Box::pin(run_builtin(vp, argv, assigns));
+        let sched = vp.core.sched.clone();
+        return held(&sched, move |lease| async move {
+            lease.set(lease.bytes() + crate::state::args_bytes(argv.capacity(), &argv));
+            run_builtin(vp, argv, assigns).await
+        });
     }
     if std::mem::take(&mut vp.fork_job) {
         return Box::pin(run_job_argv(vp, argv, assigns));
@@ -2627,7 +2671,11 @@ fn run_argv(
     let name = &argv[0];
     if builtins::is_special(vp, name) {
         vp.exec_now = false;
-        return Box::pin(run_builtin(vp, argv, assigns));
+        let sched = vp.core.sched.clone();
+        return held(&sched, move |lease| async move {
+            lease.set(lease.bytes() + crate::state::args_bytes(argv.capacity(), &argv));
+            run_builtin(vp, argv, assigns).await
+        });
     }
     // Functions come first, even before special builtins (bash outside POSIX mode).
     if let Some(f) = std::str::from_utf8(name)
@@ -2636,15 +2684,25 @@ fn run_argv(
         .cloned()
     {
         vp.exec_now = false;
-        return Box::pin(call_function(vp, f, argv, assigns));
+        let sched = vp.core.sched.clone();
+        return held(&sched, move |lease| async move {
+            let _lease = lease;
+            call_function(vp, f, argv, assigns).await
+        });
     }
     if builtins::get(vp, name).is_some() {
         vp.exec_now = false;
-        return Box::pin(run_builtin(vp, argv, assigns));
+        let sched = vp.core.sched.clone();
+        return held(&sched, move |lease| async move {
+            lease.set(lease.bytes() + crate::state::args_bytes(argv.capacity(), &argv));
+            run_builtin(vp, argv, assigns).await
+        });
     }
     // Utilities after builtins, before PATH (D1080). They run in-process: never as the
     // shell's exec tail.
     Box::pin(async move {
+        let _held = crate::sched::Lease::new(&vp.core.sched);
+        _held.set(crate::state::args_bytes(argv.capacity(), &argv));
         match crate::util::lookup(vp, &argv[0]).await {
             Some(e) if !reads_own_process(vp, &argv).await => {
                 vp.exec_now = false;
@@ -2703,7 +2761,7 @@ pub(crate) async fn run_builtin(
             );
         if scoped {
             let temps = saved.iter().map(|(n, _)| n.clone()).collect();
-            vp.frames.push(Frame {
+            vp.push_frame(Frame {
                 builtin: true,
                 saved: std::mem::take(&mut saved),
                 temps,
@@ -2719,7 +2777,7 @@ pub(crate) async fn run_builtin(
         vp.bad_assign = false;
         vp.decl_temps.clear();
         let r = builtins::call(vp, b, &argv).await;
-        if scoped && let Some(frame) = vp.frames.pop() {
+        if scoped && let Some(frame) = vp.pop_frame() {
             saved = frame.saved;
         }
         let keep = builtins::is_special(vp, &name);
@@ -3310,6 +3368,8 @@ async fn run_in_shell(
         shown.as_bytes().to_vec()
     };
     sub.args = argv.collect();
+    sub.args_held
+        .set(crate::state::args_bytes(sub.args.capacity(), &sub.args));
     let (status, _) = Box::pin(crate::run_script(sub, crate::Input::Text(source))).await;
     Ok(status)
 }
@@ -3371,10 +3431,12 @@ fn start_afresh_from(sub: &mut Vp, mut env: Vec<(Vec<u8>, Vec<u8>)>) {
     sub.xtrace_level = 1;
     sub.frames.clear();
     sub.calls.clear();
+    sub.frames_held.set(0);
     sub.loops = 0;
     sub.status = 0;
     sub.last_bg = None;
     sub.last_args.clear();
+    sub.last_held.set(0);
     sub.getopts = (0, 0);
     sub.hash = Default::default();
     sub.disabled = Default::default();
@@ -3576,6 +3638,11 @@ async fn redirect_fd(vp: &mut Vp, code: &Rc<Code>, r: &Redirect, fd: u32) -> Res
                 // the shell, unless the command forks, which only fails
                 // (`cat <<EOF || …`).
                 Box::pin(expand::expand_heredoc(vp, code, &doc.body)).await?
+            };
+            let Some(_body) =
+                crate::sched::Lease::of(&vp.core.sched, crate::sched::heap(body.capacity()))
+            else {
+                return Err(crate::builtins::eval::refuse(vp).await);
             };
             if !doc.terminated {
                 // The input ended before the delimiter: the last line gets its newline,
@@ -3829,7 +3896,8 @@ async fn clobber_check(vp: &mut Vp, target: &[u8]) -> Option<OpenOptions> {
 
 /// The body of a quoted here-document: its text, without the stripped tabs.
 fn literal_body(code: &Code, body: &psh_syntax::Word) -> Vec<u8> {
-    let mut out = Vec::new();
+    let len = body.parts.iter().map(|p| p.span.range().len()).sum();
+    let mut out = Vec::with_capacity(len);
     for p in &body.parts {
         out.extend_from_slice(code.ast.bytes(p.span));
     }
@@ -3860,6 +3928,7 @@ pub(crate) async fn command_subst(
         line_base: code.line_base.wrapping_add(delta),
         arith: Default::default(),
         flat: Default::default(),
+        _held: None,
     });
     subst(vp, shifted, list).await
 }
@@ -3925,6 +3994,7 @@ async fn subst_now(
     id: CmdId,
     reader: &FdObj,
     out: &mut Vec<u8>,
+    held: &crate::sched::Lease,
 ) -> Option<i32> {
     let r = match crate::now::command(sub, code, id, true)? {
         Now::Done(r) => r,
@@ -3932,7 +4002,7 @@ async fn subst_now(
             let mut buf = [0u8; 8192];
             poll_fn(|cx| {
                 while let Poll::Ready(Ok(n)) = reader.poll_read(cx, &mut buf) {
-                    if n == 0 {
+                    if n == 0 || !held.reserve(out, n) {
                         break;
                     }
                     out.extend_from_slice(&buf[..n]);
@@ -4005,14 +4075,15 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
     let reader = FdObj::PipeRead(r);
     let sched = vp.core.sched.clone();
     let mut out = Vec::new();
+    let held = crate::sched::Lease::new(&sched);
     let status = match single_command(&code, list) {
-        Some(id) => subst_now(&mut sub, &code, id, &reader, &mut out).await,
+        Some(id) => subst_now(&mut sub, &code, id, &reader, &mut out, &held).await,
         None => None,
     };
     let status = match status {
         Some(status) => {
             drop(sub);
-            let _ = reader.read_to_end(&sched, &mut out).await;
+            let _ = reader.read_into(&sched, &mut out, &held).await;
             status
         }
         None => {
@@ -4020,7 +4091,7 @@ async fn subst(vp: &mut Vp, code: Rc<Code>, list: ListId) -> Result<(Vec<u8>, i3
             // The substitution's output and status, unless a signal that ends the shell
             // comes first (D1306): the shell then ends at its next safepoint.
             let collected = crate::signals::or_signal(vp, crate::signals::Gives::Fatal, async {
-                let _ = reader.read_to_end(&sched, &mut out).await;
+                let _ = reader.read_into(&sched, &mut out, &held).await;
                 drop(reader);
                 join.await
             })
@@ -4223,11 +4294,20 @@ pub(crate) async fn command_subst_text(
 ) -> Result<(Vec<u8>, i32), Unwind> {
     crate::arith::gate(&vp.core, text);
     let aliases = vp.expand_aliases.then_some(&vp.aliases);
-    match psh_syntax::parse_bytes_with_aliases(text, psh_syntax::Options::default(), aliases) {
+    let budget = crate::builtins::eval::budget(vp);
+    match psh_syntax::parse_bytes_within(text, psh_syntax::Options::default(), aliases, budget) {
+        Err(e) if e.memory.is_some() => Err(crate::builtins::eval::refuse(vp).await),
         Ok(ast) => {
             let root = ast.root();
             // The line table of the text itself, not of alias texts after it.
             let script = &ast.source_bytes()[..ast.script_len() as usize];
+            let h = crate::sched::heap;
+            let kept = ast.heap_bytes(h)
+                + ast.source_info().heap_bytes(h)
+                + crate::builtins::eval::line_bytes(script);
+            let Some(kept) = crate::sched::Lease::of(&vp.core.sched, kept) else {
+                return Err(crate::builtins::eval::refuse(vp).await);
+            };
             let inner = Rc::new(Code {
                 lines: Rc::new(psh_syntax::LineIndex::from_bytes(script)),
                 ast: Arc::new(ast),
@@ -4236,6 +4316,7 @@ pub(crate) async fn command_subst_text(
                 line_base: vp.line.max(1) - 1,
                 arith: Default::default(),
                 flat: Default::default(),
+                _held: Some((kept, Rc::new(crate::sched::Lease::new(&vp.core.sched)))),
             });
             warn(vp, inner.ast.warnings(), |o| inner.line(o)).await;
             subst(vp, inner, root).await

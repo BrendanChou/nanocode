@@ -8,7 +8,7 @@ mod compgen;
 mod complete;
 pub(crate) mod declare;
 pub(crate) mod dirs;
-mod eval;
+pub(crate) mod eval;
 pub(crate) mod hash;
 mod help;
 mod jobs;
@@ -1089,6 +1089,8 @@ async fn shift(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         return Ok(1);
     }
     vp.args.drain(..n);
+    vp.args_held
+        .set(crate::state::args_bytes(vp.args.capacity(), &vp.args));
     Ok(0)
 }
 

@@ -95,6 +95,7 @@ impl TrapKey {
 pub(crate) struct Trap {
     pub action: Rc<[u8]>,
     pub active: bool,
+    pub held: Option<Rc<crate::sched::Lease>>,
 }
 
 /// A vproc's traps.
@@ -126,6 +127,7 @@ impl Traps {
                 Trap {
                     action: Rc::from(&b""[..]),
                     active: true,
+                    held: None,
                 },
             );
         }
@@ -529,6 +531,7 @@ pub(crate) async fn trap(vp: &mut Vp, args: &[Vec<u8>]) -> R {
                 Trap {
                     action: Rc::from(&b""[..]),
                     active: true,
+                    held: None,
                 },
             );
         }
@@ -578,6 +581,10 @@ pub(crate) async fn trap(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     } else {
         (Some(&rest[0]), &rest[1..])
     };
+    let set = match action {
+        Some(a) => Some(share(vp, a).await?),
+        None => None,
+    };
     let mut status = 0;
     let traps = Rc::make_mut(&mut vp.traps);
     // The first change in a subshell: the parent's traps that do not run here go.
@@ -586,14 +593,15 @@ pub(crate) async fn trap(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     for spec in specs {
         match TrapKey::parse(spec) {
             Some(TrapKey::Signal(n)) if traps.locked & (1u64 << n) != 0 => {}
-            Some(k) => match action {
-                Some(a) => {
+            Some(k) => match &set {
+                Some((a, held)) => {
                     traps.fn_hidden.remove(&k);
                     traps.map.insert(
                         k,
                         Trap {
-                            action: a.into(),
+                            action: a.clone(),
                             active: true,
+                            held: held.clone(),
                         },
                     );
                 }
@@ -616,6 +624,23 @@ pub(crate) async fn trap(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         status = invalid_spec(vp, &spec).await;
     }
     Ok(status)
+}
+
+async fn share(vp: &Vp, a: &[u8]) -> Result<(Rc<[u8]>, Option<Rc<crate::sched::Lease>>), Unwind> {
+    let found = vp
+        .traps
+        .map
+        .values()
+        .chain(vp.traps.fn_hidden.values())
+        .find(|t| *t.action == *a);
+    if let Some(t) = found {
+        return Ok((t.action.clone(), t.held.clone()));
+    }
+    let bytes = crate::sched::heap(a.len() + 2 * size_of::<usize>());
+    match crate::sched::Lease::of(&vp.core.sched, bytes) {
+        Some(l) => Ok((Rc::from(a), Some(Rc::new(l)))),
+        None => Err(super::eval::refuse(vp).await),
+    }
 }
 
 async fn invalid_spec(vp: &Vp, spec: &[u8]) -> i32 {

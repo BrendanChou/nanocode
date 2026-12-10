@@ -11,7 +11,7 @@ use std::cmp::Ordering;
 use std::hash::{BuildHasher, Hasher};
 
 use psh_engine::host::{OpenOptions, error_text};
-use psh_engine::util::UtilCtx;
+use psh_engine::util::{UtilCtx, heap_of};
 
 use crate::common;
 use crate::opts::{Spec, both, flag, long};
@@ -928,6 +928,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         let o = String::from_utf8_lossy(&names[1]).into_owned();
         return common::usage(ctx, &format!("extra operand '{o}' not allowed with -c")).await;
     }
+    let held = ctx.held();
     let mut data = Vec::new();
     for name in &names {
         let input = match common::Input::open(ctx, name).await {
@@ -943,7 +944,7 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
         };
         let start = data.len();
-        if let Err(e) = input.read_to_end(ctx, &mut data).await {
+        if let Err(e) = input.read_to_end(ctx, &mut data, &held).await {
             common::file_error(ctx, name, &e).await;
             return 2;
         }
@@ -952,11 +953,13 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         }
         ctx.check().await;
     }
-    let mut lines: Vec<&[u8]> = if data.is_empty() {
-        Vec::new()
-    } else {
-        data[..data.len() - 1].split(|&b| b == eol).collect()
+    let count = data.iter().filter(|&&b| b == eol).count();
+    let Ok(mut lines) = held.vec::<&[u8]>(count) else {
+        return 2;
     };
+    if !data.is_empty() {
+        lines.extend(data[..data.len() - 1].split(|&b| b == eol));
+    }
 
     if let Some(quiet) = check {
         for i in 1..lines.len() {
@@ -986,28 +989,32 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         && whole(k)
         && plain(&k.order)
     {
+        let scratch = ctx.held();
+        let Ok(mut keyed) = scratch.vec::<(u64, &[u8])>(lines.len()) else {
+            return 2;
+        };
         if lines.iter().all(|l| l.len() < 8) {
-            let mut keyed: Vec<(u64, &[u8])> = lines
-                .iter()
-                .map(|l| (((prefix(l) >> 64) as u64) | l.len() as u64, *l))
-                .collect();
+            keyed.extend(
+                lines
+                    .iter()
+                    .map(|l| (((prefix(l) >> 64) as u64) | l.len() as u64, *l)),
+            );
             keyed.sort_unstable_by_key(|a| a.0);
-            if k.order.reverse {
-                keyed.reverse();
-            }
-            lines = keyed.into_iter().map(|(_, l)| l).collect();
         } else {
-            let mut keyed: Vec<(u64, &[u8])> = lines
-                .iter()
-                .map(|l| ((prefix(l) >> 64) as u64, *l))
-                .collect();
+            keyed.extend(lines.iter().map(|l| ((prefix(l) >> 64) as u64, *l)));
             keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(b.1)));
-            if k.order.reverse {
-                keyed.reverse();
-            }
-            lines = keyed.into_iter().map(|(_, l)| l).collect();
+        }
+        if k.order.reverse {
+            keyed.reverse();
+        }
+        for (slot, (_, l)) in lines.iter_mut().zip(keyed) {
+            *slot = l;
         }
     } else if sorter.keys.iter().all(whole) {
+        let scratch = ctx.held();
+        if scratch.grow(heap_of(&lines)).is_err() {
+            return 2;
+        }
         lines.sort_by(|a, b| sorter.cmp(a, b));
     } else {
         let n = sorter.keys.len();
@@ -1015,25 +1022,51 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             && matches!(k.order.kind, Kind::Numeric)
             && u32::try_from(lines.len()).is_ok()
         {
-            let mut recs: Vec<Num> = lines
-                .iter()
-                .enumerate()
-                .map(|(i, l)| Num::new(i, l, k, sorter.tab))
-                .collect();
+            let scratch = ctx.held();
+            let Ok(mut recs) = scratch.vec::<Num>(lines.len()) else {
+                return 2;
+            };
+            recs.extend(
+                lines
+                    .iter()
+                    .enumerate()
+                    .map(|(i, l)| Num::new(i, l, k, sorter.tab)),
+            );
             let cmp = |a: &Num, b: &Num| sorter.cmp_num(k, a, b, &lines);
             if sorter.last_resort {
                 recs.sort_unstable_by(cmp);
             } else {
+                if scratch.grow(heap_of(&recs)).is_err() {
+                    return 2;
+                }
                 recs.sort_by(cmp);
             }
-            lines = recs.into_iter().map(|r| lines[r.line as usize]).collect();
+            let Ok(mut sorted) = scratch.vec::<&[u8]>(lines.len()) else {
+                return 2;
+            };
+            sorted.extend(recs.into_iter().map(|r| lines[r.line as usize]));
+            lines.copy_from_slice(&sorted);
         } else {
-            let keyed: Vec<KeyPart<'_>> = lines
-                .iter()
-                .flat_map(|l| sorter.keys.iter().map(|k| sorter.keyed(l, k)))
-                .collect();
-            let pre: Vec<u64> = lines.iter().map(|l| (prefix(l) >> 64) as u64).collect();
-            let mut order: Vec<usize> = (0..lines.len()).collect();
+            let scratch = ctx.held();
+            let Some(parts) = lines.len().checked_mul(n) else {
+                return 2;
+            };
+            let Ok(mut keyed) = scratch.vec::<KeyPart<'_>>(parts) else {
+                return 2;
+            };
+            keyed.extend(
+                lines
+                    .iter()
+                    .flat_map(|l| sorter.keys.iter().map(|k| sorter.keyed(l, k))),
+            );
+            let Ok(mut pre) = scratch.vec::<u64>(lines.len()) else {
+                return 2;
+            };
+            pre.extend(lines.iter().map(|l| (prefix(l) >> 64) as u64));
+            let Ok(mut order) = scratch.vec::<usize>(lines.len()) else {
+                return 2;
+            };
+            order.extend(0..lines.len());
             let cmp = |&a: &usize, &b: &usize| {
                 sorter.cmp_keyed(
                     &keyed[a * n..][..n],
@@ -1045,23 +1078,35 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             if sorter.last_resort {
                 order.sort_unstable_by(cmp);
             } else {
+                if scratch.grow(heap_of(&order)).is_err() {
+                    return 2;
+                }
                 order.sort_by(cmp);
             }
-            lines = order.into_iter().map(|i| lines[i]).collect();
+            let Ok(mut sorted) = scratch.vec::<&[u8]>(lines.len()) else {
+                return 2;
+            };
+            sorted.extend(order.into_iter().map(|i| lines[i]));
+            lines.copy_from_slice(&sorted);
         }
     }
     ctx.check().await;
     if unique {
         lines.dedup_by(|b, a| sorter.cmp_keys(a, b) == Ordering::Equal);
     }
-    let mut out = Vec::with_capacity(data.len());
-    for l in &lines {
-        out.extend_from_slice(l);
-        out.push(eol);
-    }
+    let whole_line = |l: &[u8]| {
+        let at = l.as_ptr() as usize - data.as_ptr() as usize;
+        &data[at..=at + l.len()]
+    };
     // -o may name an input: everything is read before it is opened.
     if let Some(o) = p.last(&SPEC, "output") {
         let o = o.to_vec();
+        let Ok(mut out) = held.vec(data.len()) else {
+            return 2;
+        };
+        for l in &lines {
+            out.extend_from_slice(whole_line(l));
+        }
         let r = match ctx.open(&o, OpenOptions::write()).await {
             Ok(f) => f.write_all(&out).await,
             Err(e) => Err(e),
@@ -1077,8 +1122,13 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         }
         return 0;
     }
-    if let Err(e) = ctx.write(&out).await {
-        return common::write_failed(ctx, &e).await;
+    for l in &lines {
+        let l = whole_line(l);
+        if !ctx.write_now(l)
+            && let Err(e) = ctx.write(l).await
+        {
+            return common::write_failed(ctx, &e).await;
+        }
     }
     0
 }

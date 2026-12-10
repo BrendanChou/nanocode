@@ -108,13 +108,13 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             let name = String::from_utf8_lossy(f).into_owned();
             let data = if f.as_slice() == b"-" {
                 let mut d = Vec::new();
-                let _ = ctx.read_to_end(&mut d).await;
+                let _ = ctx.read_to_end(&mut d, &ctx.held()).await;
                 Ok(d)
             } else {
                 match ctx.open(f, OpenOptions::read()).await {
                     Ok(file) => {
                         let mut d = Vec::new();
-                        file.read_to_end(&mut d).await.map(|()| d)
+                        file.read_to_end(&mut d, &file.held()).await.map(|()| d)
                     }
                     Err(e) => Err(e),
                 }

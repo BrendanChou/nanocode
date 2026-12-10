@@ -8,6 +8,10 @@
 //! generated and real file pairs); they agree on nearly all real edits. Written for psh
 //! from the paper.
 
+use std::io;
+
+use psh_engine::util::Held;
+
 /// One difference: lines `a.0..a.1` of the first sequence are replaced by `b.0..b.1` of
 /// the second (either range may be empty).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,21 +21,21 @@ pub struct Change {
 }
 
 /// The changes turning `a` into `b`, in order.
-pub fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
-    let mut ca = vec![false; a.len()];
-    let mut cb = vec![false; b.len()];
+pub fn diff(a: &[u32], b: &[u32], held: &Held) -> io::Result<Vec<Change>> {
+    let mut ca = filled(held, a.len(), false)?;
+    let mut cb = filled(held, b.len(), false)?;
     let ids = a.iter().chain(b).max().map_or(0, |&m| m as usize + 1);
-    let mut in_a = vec![false; ids];
-    let mut in_b = vec![false; ids];
+    let mut in_a = filled(held, ids, false)?;
+    let mut in_b = filled(held, ids, false)?;
     a.iter().for_each(|&x| in_a[x as usize] = true);
     b.iter().for_each(|&x| in_b[x as usize] = true);
-    let (ka, ia) = matched(a, &in_b, &mut ca);
-    let (kb, ib) = matched(b, &in_a, &mut cb);
-    let mut cka = vec![false; ka.len()];
-    let mut ckb = vec![false; kb.len()];
+    let (ka, ia) = matched(a, &in_b, &mut ca, held)?;
+    let (kb, ib) = matched(b, &in_a, &mut cb, held)?;
+    let mut cka = filled(held, ka.len(), false)?;
+    let mut ckb = filled(held, kb.len(), false)?;
     let n = ka.len().max(kb.len()) * 2 + 2;
-    let mut vf = vec![0isize; n + 2];
-    let mut vb = vec![0isize; n + 2];
+    let mut vf = filled(held, n + 2, 0isize)?;
+    let mut vb = filled(held, n + 2, 0isize)?;
     compare(
         &ka,
         &kb,
@@ -48,12 +52,23 @@ pub fn diff(a: &[u32], b: &[u32]) -> Vec<Change> {
     ib.iter().zip(&ckb).for_each(|(&i, &c)| cb[i] = c);
     compact(a, &mut ca, &cb);
     compact(b, &mut cb, &ca);
-    changes(&ca, &cb)
+    changes(&ca, &cb, held)
 }
 
-fn matched(lines: &[u32], other: &[bool], changed: &mut [bool]) -> (Vec<u32>, Vec<usize>) {
-    let mut kept = Vec::with_capacity(lines.len());
-    let mut at = Vec::with_capacity(lines.len());
+fn filled<T: Clone>(held: &Held, n: usize, v: T) -> io::Result<Vec<T>> {
+    let mut out = held.vec(n)?;
+    out.resize(n, v);
+    Ok(out)
+}
+
+fn matched(
+    lines: &[u32],
+    other: &[bool],
+    changed: &mut [bool],
+    held: &Held,
+) -> io::Result<(Vec<u32>, Vec<usize>)> {
+    let mut kept = held.vec(lines.len())?;
+    let mut at = held.vec(lines.len())?;
     for (i, &x) in lines.iter().enumerate() {
         if other[x as usize] {
             kept.push(x);
@@ -62,7 +77,7 @@ fn matched(lines: &[u32], other: &[bool], changed: &mut [bool]) -> (Vec<u32>, Ve
             changed[i] = true;
         }
     }
-    (kept, at)
+    Ok((kept, at))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -247,7 +262,7 @@ fn compact(lines: &[u32], changed: &mut [bool], other: &[bool]) {
     }
 }
 
-fn changes(ca: &[bool], cb: &[bool]) -> Vec<Change> {
+fn changes(ca: &[bool], cb: &[bool], held: &Held) -> io::Result<Vec<Change>> {
     let mut out = Vec::new();
     let (mut i, mut j) = (0, 0);
     while i < ca.len() || j < cb.len() {
@@ -267,10 +282,13 @@ fn changes(ca: &[bool], cb: &[bool]) -> Vec<Change> {
             // Only one side left, all unchanged: cannot happen with consistent flags.
             break;
         }
-        out.push(Change {
-            a: (si, i),
-            b: (sj, j),
-        });
+        held.push(
+            &mut out,
+            Change {
+                a: (si, i),
+                b: (sj, j),
+            },
+        )?;
     }
-    out
+    Ok(out)
 }

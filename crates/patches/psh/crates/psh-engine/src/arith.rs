@@ -356,6 +356,7 @@ async fn expand_subscript(vp: &mut Vp, text: &[u8]) -> Result<Vec<u8>, crate::st
         line_base: vp.line.saturating_sub(1),
         arith: Default::default(),
         flat: Default::default(),
+        _held: None,
     });
     let (value, _) = Box::pin(crate::expand::expand_single(
         vp,

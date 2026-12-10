@@ -11,7 +11,7 @@ use std::io;
 use std::rc::Rc;
 
 use psh_engine::host::{OpenOptions, error_text};
-use psh_engine::util::{ShellIo, ShellStdio, UtilCtx};
+use psh_engine::util::{Held, ShellIo, ShellStdio, UtilCtx, heap};
 use psh_regex::{ExecOptions, Regex};
 
 use super::array::{ArrRc, Array};
@@ -45,6 +45,10 @@ enum Step {
 
 fn fatal<T>(msg: impl Into<String>) -> R<T> {
     Err(Flow::Fatal(msg.into()))
+}
+
+fn refused<T>() -> R<T> {
+    fatal(error_text(&io::ErrorKind::OutOfMemory.into()))
 }
 
 fn arith(op: BinOp, l: f64, r: f64) -> R<f64> {
@@ -128,6 +132,9 @@ pub struct Interp<'c, 'v> {
     nf: usize,
     /// FS as it was when the record was read (POSIX).
     record_fs: Rc<Fs>,
+    rec_held: Held,
+    fields_held: Held,
+    scratch: Held,
 
     // Special variables.
     pub nr: f64,
@@ -189,8 +196,9 @@ impl<'c, 'v> Interp<'c, 'v> {
         let utf8 = ctx.utf8();
         let globals = vec![Value::Uninit; prog.num_scalars];
         let arrays = (0..prog.num_arrays)
-            .map(|_| Rc::new(RefCell::new(Array::default())))
+            .map(|_| Rc::new(RefCell::new(Array::new(ctx.held()))))
             .collect();
+        let (rec_held, fields_held, scratch) = (ctx.held(), ctx.held(), ctx.held());
         let n_actions = prog.actions.len();
         Interp {
             ctx,
@@ -212,6 +220,9 @@ impl<'c, 'v> Interp<'c, 'v> {
             fields_ok: true,
             nf: 0,
             record_fs: Rc::new(Fs::Space),
+            rec_held,
+            fields_held,
+            scratch,
             nr: 0.0,
             fnr: 0.0,
             fs: s(b" "),
@@ -376,8 +387,20 @@ impl<'c, 'v> Interp<'c, 'v> {
     /// A new record from input ($0 a strnum).
     pub fn set_line(&mut self, line: &[u8]) {
         self.rec.clear();
-        self.rec.extend_from_slice(line);
+        if self.rec_held.extend(&mut self.rec, line).is_err() {
+            self.steps = CHECK_EVERY;
+        }
         self.new_record();
+    }
+
+    fn room(&mut self, bytes: usize) -> R<()> {
+        match self.scratch.grow(bytes) {
+            Ok(()) => {
+                self.scratch.release(bytes);
+                Ok(())
+            }
+            Err(_) => refused(),
+        }
     }
 
     /// The record read last becomes $0: the two buffers change places.
@@ -417,13 +440,22 @@ impl<'c, 'v> Interp<'c, 'v> {
         let mut fields = std::mem::take(&mut self.fields);
         fields.clear();
         let (base, len) = (self.rec.as_ptr() as usize, self.rec.len());
+        let mut full = false;
+        let held = &self.fields_held;
         split_into(&self.rec, &self.record_fs, paragraph, self.utf8, |f| {
+            if full || held.reserve(&mut fields, 1).is_err() {
+                full = true;
+                return;
+            }
             // A field is a part of the line: only its place is kept.
             fields.push(match (f.as_ptr() as usize).checked_sub(base) {
                 Some(at) if at + f.len() <= len => Field::At(at, at + f.len()),
                 _ => Field::Is(Value::strnum(f)),
             })
         });
+        if full {
+            self.steps = CHECK_EVERY;
+        }
         self.fields = fields;
         self.nf = self.fields.len();
     }
@@ -622,6 +654,10 @@ impl<'c, 'v> Interp<'c, 'v> {
         self.ensure_fields();
         self.settle_fields();
         if self.fields.len() < i {
+            let more = i - self.fields.len();
+            if self.fields_held.reserve(&mut self.fields, more).is_err() {
+                return refused();
+            }
             self.fields.resize(i, Field::Is(Value::Uninit));
         }
         // A number stays a number; the record gets its string.
@@ -630,25 +666,31 @@ impl<'c, 'v> Interp<'c, 'v> {
             v => v,
         });
         self.nf = self.fields.len();
-        self.rebuild();
-        Ok(())
+        self.rebuild()
     }
 
-    fn rebuild(&mut self) {
-        let mut line = Vec::new();
+    fn rebuild(&mut self) -> R<()> {
+        let mut line = std::mem::take(&mut self.input);
+        line.clear();
         for (k, f) in self.fields.iter().enumerate() {
-            if k > 0 {
-                line.extend_from_slice(&self.ofs);
-            }
-            match f {
-                Field::At(from, to) => line.extend_from_slice(&self.rec[*from..*to]),
-                Field::Is(v) => line.extend_from_slice(&self.to_str(v)),
+            let built = match f {
+                Field::At(from, to) => self.rec_held.extend(&mut line, &self.rec[*from..*to]),
+                Field::Is(v) => self.rec_held.extend(&mut line, &self.to_str(v)),
+            };
+            let sep = match k + 1 < self.fields.len() {
+                true => self.rec_held.extend(&mut line, &self.ofs),
+                false => Ok(()),
+            };
+            if built.is_err() || sep.is_err() {
+                self.input = line;
+                return refused();
             }
         }
-        self.rec = line;
+        self.input = std::mem::replace(&mut self.rec, line);
         self.line = None;
         self.line_is_str = true;
         self.assigned[5] = None;
+        Ok(())
     }
 
     fn set_nf(&mut self, n: f64) -> R<()> {
@@ -661,10 +703,13 @@ impl<'c, 'v> Interp<'c, 'v> {
         self.ensure_fields();
         self.settle_fields();
         let n = n as usize;
+        let more = n.saturating_sub(self.fields.len());
+        if self.fields_held.reserve(&mut self.fields, more).is_err() {
+            return refused();
+        }
         self.fields.resize(n, Field::Is(Value::Uninit));
         self.nf = n;
-        self.rebuild();
-        Ok(())
+        self.rebuild()
     }
 
     // ---- Special variables.
@@ -1069,8 +1114,11 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let k = self.pop();
                     let k = self.key(&k);
                     let arr = self.array(*a);
-                    let v = arr.borrow_mut().get_or_create(k).clone();
-                    self.push(v);
+                    let v = arr.borrow_mut().get_or_create(k).cloned();
+                    if v.is_none() {
+                        self.steps = CHECK_EVERY;
+                    }
+                    self.push(v.unwrap_or_default());
                 }
                 Op::In(a) => {
                     let k = self.pop();
@@ -1098,7 +1146,9 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let k = self.pop();
                     let k = self.key(&k);
                     let v = self.pop();
-                    self.array(*a).borrow_mut().set(k, v);
+                    if !self.array(*a).borrow_mut().set(k, v) {
+                        return refused();
+                    }
                 }
                 Op::Delete(a) => {
                     let k = self.pop();
@@ -1134,7 +1184,9 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let n = *n as usize;
                     let at = self.stack.len() - n;
                     let parts: Vec<S> = self.stack[at..].iter().map(|v| self.to_str(v)).collect();
-                    let mut out = Vec::with_capacity(parts.iter().map(|p| p.len()).sum());
+                    let len = parts.iter().map(|p| p.len()).sum();
+                    self.room(parts.iter().map(|p| heap(p.len())).sum::<usize>() + 2 * heap(len))?;
+                    let mut out = Vec::with_capacity(len);
                     for p in &parts {
                         out.extend_from_slice(p);
                     }
@@ -1145,6 +1197,7 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let r = self.pop();
                     let l = self.pop();
                     let (l, r) = (self.to_str(&l), self.to_str(&r));
+                    self.room(heap(l.len()) + heap(r.len()) + heap(l.len() + r.len()))?;
                     // Collected straight into one allocation of the joined length.
                     let out: S = l.iter().chain(r.iter()).copied().collect();
                     self.push(Value::Str(out));
@@ -1153,6 +1206,7 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let v = self.pop();
                     let other = self.to_str(&v);
                     let out = self.concat_field(*i as usize, &other, *field_first);
+                    self.room(heap(other.len()) + heap(out.len()))?;
                     self.push(Value::Str(out));
                 }
                 Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Mod | Op::Pow => {
@@ -1276,12 +1330,16 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let mut arr = arr.borrow_mut();
                     arr.clear();
                     let mut n = 0;
+                    let mut full = false;
                     // Newlines separate the fields of a paragraph record, not split()'s.
                     split_into(&text, &fs, false, self.utf8, |f| {
                         n += 1;
-                        arr.set(s(n.to_string().as_bytes()), Value::strnum(f));
+                        full = full || !arr.set(s(n.to_string().as_bytes()), Value::strnum(f));
                     });
                     drop(arr);
+                    if full {
+                        return refused();
+                    }
                     self.push(Value::Num(n as f64));
                 }
                 Op::MatchArray(a) => {
@@ -1341,7 +1399,7 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let f = &prog.funcs[*func as usize];
                     let mut arrs: Vec<ArrRc> = arrays.iter().map(|a| self.array(*a)).collect();
                     while arrs.len() < f.num_arrays {
-                        arrs.push(Rc::new(RefCell::new(Array::default())));
+                        arrs.push(Rc::new(RefCell::new(Array::new(self.ctx.held()))));
                     }
                     self.frames.last_mut().unwrap().ip = ip;
                     let base = self.stack.len() - f.num_scalars;
@@ -1564,7 +1622,7 @@ impl<'c, 'v> Interp<'c, 'v> {
         let Some(reader) = self.main.as_mut() else {
             return false;
         };
-        let Some(rt) = reader.buffered(&self.rs_mode, &mut self.input) else {
+        let Some(rt) = reader.buffered(&self.rs_mode, &mut self.input, &self.rec_held) else {
             return false;
         };
         self.rt = rt;
@@ -1589,7 +1647,10 @@ impl<'c, 'v> Interp<'c, 'v> {
                 }
             }
             let reader = self.main.as_mut().unwrap();
-            match reader.read(self.ctx, &self.rs_mode, &mut self.input).await {
+            match reader
+                .read(self.ctx, &self.rs_mode, &mut self.input, &self.rec_held)
+                .await
+            {
                 Ok(Some(rt)) => {
                     self.rt = rt;
                     self.nr += 1.0;
@@ -1747,7 +1808,10 @@ impl<'c, 'v> Interp<'c, 'v> {
                 } else {
                     self.files_in.get_mut(&*name).unwrap()
                 };
-                match reader.read(self.ctx, &rs, &mut self.input).await {
+                match reader
+                    .read(self.ctx, &rs, &mut self.input, &self.rec_held)
+                    .await
+                {
                     Ok(Some(rt)) => {
                         self.rt = rt;
                         if cmd {
@@ -1787,7 +1851,9 @@ impl<'c, 'v> Interp<'c, 'v> {
             Target::Array(a) => {
                 let k = self.key(&index.unwrap());
                 let value = Value::strnum(&self.input);
-                self.array(a).borrow_mut().set(k, value);
+                if !self.array(a).borrow_mut().set(k, value) {
+                    return refused();
+                }
             }
         }
         self.push(Value::Num(1.0));
@@ -2034,6 +2100,9 @@ impl<'c, 'v> Interp<'c, 'v> {
                 let repl = self.to_str(&args[1]);
                 let text = self.to_str(&args[2]);
                 let (out, count) = substitute(&re, &repl, &text, b == B::Gsub, self.utf8);
+                if let Some(o) = &out {
+                    self.room(heap(text.len()) + 2 * heap(o.len()))?;
+                }
                 self.push(Value::Num(count as f64));
                 match out {
                     Some(o) => Value::Str(Rc::from(o)),
@@ -2051,7 +2120,9 @@ impl<'c, 'v> Interp<'c, 'v> {
                     let n = args[2].num();
                     if n < 1.0 { 1 } else { n as usize }
                 };
-                Value::Str(Rc::from(gensub(&re, &repl, &text, which, self.utf8)))
+                let out = gensub(&re, &repl, &text, which, self.utf8);
+                self.room(heap(text.len()) + 2 * heap(out.len()))?;
+                Value::Str(Rc::from(out))
             }
             B::Systime => Value::Num(self.ctx.now().as_secs() as f64),
             B::Strftime => {

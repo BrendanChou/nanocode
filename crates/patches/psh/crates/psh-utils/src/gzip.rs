@@ -131,8 +131,9 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 continue;
             }
         };
+        let held = ctx.held();
         let mut data = Vec::new();
-        if let Err(e) = input.read_to_end(ctx, &mut data).await {
+        if let Err(e) = input.read_to_end(ctx, &mut data, &held).await {
             ctx.error(&format!("{shown}: {}", error_text(&e))).await;
             status = 1;
             continue;

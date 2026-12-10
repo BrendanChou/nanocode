@@ -2,7 +2,7 @@
 //! [`crate::Parser`] takes the table the shell has when it reads each chunk.
 
 use alloc::collections::BTreeMap;
-use alloc::sync::Arc;
+use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 
 use crate::span::Span;
@@ -56,8 +56,16 @@ impl Aliases {
 
     /// Whether two tables are the same shared table (cheap; equal tables that were
     /// built separately compare false).
-    pub(crate) fn same(&self, other: &Aliases) -> bool {
-        Arc::ptr_eq(&self.map, &other.map)
+    pub(crate) fn same(&self, other: &Weak<BTreeMap<Vec<u8>, Vec<u8>>>) -> bool {
+        core::ptr::eq(Arc::as_ptr(&self.map), other.as_ptr())
+    }
+
+    pub(crate) fn downgrade(&self) -> Weak<BTreeMap<Vec<u8>, Vec<u8>>> {
+        Arc::downgrade(&self.map)
+    }
+
+    pub fn shared(&self) -> bool {
+        Arc::strong_count(&self.map) > 1
     }
 }
 

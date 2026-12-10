@@ -3,22 +3,25 @@
 //! Inputs are read whole, except by fold, which writes each block as it reads.
 
 use psh_engine::host::{OpenOptions, error_text};
-use psh_engine::util::UtilCtx;
+use psh_engine::util::{Held, UtilCtx, heap, heap_of};
 
 use crate::common::{self, Input};
 use crate::opts::{Spec, both, flag, long};
 
-async fn read_all(ctx: &mut UtilCtx<'_>, names: &[Vec<u8>]) -> Result<Vec<u8>, i32> {
+async fn read_all(ctx: &mut UtilCtx<'_>, names: &[Vec<u8>], held: &Held) -> Result<Vec<u8>, i32> {
     let mut data = Vec::new();
     let stdin = [b"-".to_vec()];
     let names = if names.is_empty() { &stdin[..] } else { names };
     let mut status = 0;
     for name in names {
         let read = match Input::open(ctx, name).await {
-            Ok(input) => input.read_to_end(ctx, &mut data).await,
+            Ok(input) => input.read_to_end(ctx, &mut data, held).await,
             Err(e) => Err(e),
         };
         if let Err(e) = read {
+            if e.kind() == std::io::ErrorKind::OutOfMemory {
+                return Err(1);
+            }
             common::file_error(ctx, name, &e).await;
             status = 1;
         }
@@ -65,26 +68,46 @@ pub async fn tac(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     if sep.is_empty() {
         return common::usage(ctx, "separator cannot be empty").await;
     }
-    let mut out = Vec::new();
     let mut status = 0;
     for name in common::operands_or_stdin(&p) {
-        let data = match read_all(ctx, std::slice::from_ref(&name)).await {
+        let held = ctx.held();
+        let data = match read_all(ctx, std::slice::from_ref(&name), &held).await {
             Ok(data) => data,
             Err(st) => {
                 status = st;
                 continue;
             }
         };
+        if let [first] = sep[..] {
+            let mut end = data.len();
+            while end > 0 {
+                let start = if before {
+                    data[..end].iter().rposition(|&b| b == first).unwrap_or(0)
+                } else {
+                    data[..end - 1].iter().rposition(|&b| b == first).map_or(0, |at| at + 1)
+                };
+                if !ctx.write_now(&data[start..end])
+                    && let Err(e) = ctx.write(&data[start..end]).await
+                {
+                    return common::write_failed(ctx, &e).await;
+                }
+                end = start;
+            }
+            continue;
+        }
         // Where each record starts: after a separator, or at one with -b.
-        let mut starts = vec![0];
+        let mut starts = Vec::new();
+        if held.push(&mut starts, 0).is_err() {
+            return 1;
+        }
         let mut at = 0;
         let first = sep[0];
         while let Some(found) = data[at..].iter().position(|&b| b == first) {
             at += found;
             if data[at..].starts_with(&sep) {
                 let cut = if before { at } else { at + sep.len() };
-                if cut != 0 && cut != data.len() {
-                    starts.push(cut);
+                if cut != 0 && cut != data.len() && held.push(&mut starts, cut).is_err() {
+                    return 1;
                 }
                 at += sep.len();
             } else {
@@ -94,37 +117,52 @@ pub async fn tac(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         starts.dedup();
         for (n, &start) in starts.iter().enumerate().rev() {
             let end = starts.get(n + 1).copied().unwrap_or(data.len());
-            out.extend_from_slice(&data[start..end]);
+            if !ctx.write_now(&data[start..end])
+                && let Err(e) = ctx.write(&data[start..end]).await
+            {
+                return common::write_failed(ctx, &e).await;
+            }
         }
     }
-    emit(ctx, &out).await.max(status)
+    status
 }
 
 pub async fn rev(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     let files: Vec<Vec<u8>> = argv[1..].iter().filter(|a| *a != b"--").cloned().collect();
-    let data = match read_all(ctx, &files).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &files, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = Vec::new();
+    let mut chars: Vec<&[u8]> = Vec::new();
     for line in data.split_inclusive(|&b| b == b'\n') {
         let (body, end) = match line.strip_suffix(b"\n") {
             Some(body) => (body, &b"\n"[..]),
             None => (line, &b""[..]),
         };
-        let mut chars: Vec<&[u8]> = Vec::new();
+        chars.clear();
+        out.clear();
+        if held.reserve(&mut out, line.len()).is_err() {
+            return 1;
+        }
         let mut at = 0;
         while at < body.len() {
             let len = char_len(body[at]).min(body.len() - at);
-            chars.push(&body[at..at + len]);
+            if held.push(&mut chars, &body[at..at + len]).is_err() {
+                return 1;
+            }
             at += len;
         }
         for c in chars.iter().rev() {
             out.extend_from_slice(c);
         }
         out.extend_from_slice(end);
+        if let Err(e) = ctx.write(&out).await {
+            return common::write_failed(ctx, &e).await;
+        }
     }
-    emit(ctx, &out).await
+    0
 }
 
 pub const FOLD: Spec = Spec {
@@ -323,14 +361,23 @@ pub async fn expand(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         return 1;
     }
     let initial = p.has(&EXPAND, "initial");
-    let data = match read_all(ctx, &p.operands).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &p.operands, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
-    let mut out = Vec::with_capacity(data.len());
+    let mut out = Vec::new();
     let mut column = 0;
     let mut leading = true;
-    for &b in &data {
+    for line in data.split_inclusive(|&b| b == b'\n') {
+        if let Err(e) = ctx.write(&out).await {
+            return common::write_failed(ctx, &e).await;
+        }
+        out.clear();
+        if held.reserve(&mut out, line.len()).is_err() {
+            return 1;
+        }
+    for &b in line {
         match b {
             b'\n' => {
                 out.push(b);
@@ -339,6 +386,9 @@ pub async fn expand(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
             b'\t' if leading || !initial => {
                 let to = next_stop(&stops, every, column).unwrap_or(column + 1);
+                if held.reserve(&mut out, to - column + line.len()).is_err() {
+                    return 1;
+                }
                 out.resize(out.len() + (to - column), b' ');
                 column = to;
             }
@@ -356,6 +406,7 @@ pub async fn expand(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 }
             }
         }
+    }
     }
     emit(ctx, &out).await
 }
@@ -384,7 +435,8 @@ pub async fn unexpand(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     }
     let all =
         (p.has(&UNEXPAND, "all") || p.has(&UNEXPAND, "tabs")) && !p.has(&UNEXPAND, "first-only");
-    let data = match read_all(ctx, &p.operands).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &p.operands, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
@@ -473,14 +525,20 @@ pub async fn column(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         Ok(p) => p,
         Err(st) => return st,
     };
-    let data = match read_all(ctx, &p.operands).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &p.operands, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
-    let lines: Vec<&[u8]> = data
+    let mut lines: Vec<&[u8]> = Vec::new();
+    for line in data
         .split(|&b| b == b'\n')
         .filter(|l| !l.iter().all(u8::is_ascii_whitespace))
-        .collect();
+    {
+        if held.push(&mut lines, line).is_err() {
+            return 1;
+        }
+    }
     let mut out = Vec::new();
     if p.has(&COLUMN, "table") {
         let seps = p.last(&COLUMN, "separator").map(<[u8]>::to_vec);
@@ -492,12 +550,23 @@ pub async fn column(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             Some(set) => set.contains(&b),
             None => b == b' ' || b == b'\t',
         };
-        let rows: Vec<Vec<&[u8]>> = lines
-            .iter()
-            .map(|l| l.split(|&b| is_sep(b)).filter(|f| !f.is_empty()).collect())
-            .collect();
+        let mut rows: Vec<Vec<&[u8]>> = Vec::new();
+        for l in &lines {
+            let mut row = Vec::new();
+            for f in l.split(|&b| is_sep(b)).filter(|f| !f.is_empty()) {
+                if held.push(&mut row, f).is_err() {
+                    return 1;
+                }
+            }
+            if held.push(&mut rows, row).is_err() {
+                return 1;
+            }
+        }
         let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
-        let mut widths = vec![0; columns];
+        let Ok(mut widths) = held.vec(columns) else {
+            return 1;
+        };
+        widths.resize(columns, 0);
         for row in &rows {
             for (i, field) in row.iter().enumerate() {
                 widths[i] = widths[i].max(width_of(field));
@@ -505,13 +574,21 @@ pub async fn column(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         }
         for row in &rows {
             for (i, field) in row.iter().enumerate() {
-                out.extend_from_slice(field);
+                if held.extend(&mut out, field).is_err() {
+                    return 1;
+                }
                 if i + 1 < row.len() {
-                    out.resize(out.len() + widths[i] - width_of(field), b' ');
+                    let pad = widths[i] - width_of(field);
+                    if held.reserve(&mut out, pad + join.len()).is_err() {
+                        return 1;
+                    }
+                    out.resize(out.len() + pad, b' ');
                     out.extend_from_slice(&join);
                 }
             }
-            out.push(b'\n');
+            if held.push(&mut out, b'\n').is_err() {
+                return 1;
+            }
         }
         return emit(ctx, &out).await;
     }
@@ -533,7 +610,9 @@ pub async fn column(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 col * rows + row
             };
             let Some(entry) = lines.get(at) else { break };
-            out.extend_from_slice(entry);
+            if held.extend(&mut out, entry).is_err() {
+                return 1;
+            }
             written += width_of(entry);
             let more = if across {
                 col + 1 < columns && at + 1 < lines.len()
@@ -543,12 +622,16 @@ pub async fn column(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             if more {
                 let end = (col + 1) * cell;
                 while written < end {
-                    out.push(b'\t');
+                    if held.push(&mut out, b'\t').is_err() {
+                        return 1;
+                    }
                     written = (written + 8) & !7;
                 }
             }
         }
-        out.push(b'\n');
+        if held.push(&mut out, b'\n').is_err() {
+            return 1;
+        }
     }
     emit(ctx, &out).await
 }
@@ -648,11 +731,13 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     let [first, second] = p.operands.as_slice() else {
         return common::usage(ctx, "missing operand").await;
     };
+    let tables_held = ctx.held();
     let mut tables: Vec<Vec<Vec<Vec<u8>>>> = Vec::new();
     // Each row's line number and text, for order errors.
     let mut raws: Vec<Vec<(usize, Vec<u8>)>> = Vec::new();
     for name in [first, second] {
-        let data = match read_all(ctx, std::slice::from_ref(name)).await {
+        let held = ctx.held();
+        let data = match read_all(ctx, std::slice::from_ref(name), &held).await {
             Ok(data) => data,
             Err(st) => return st,
         };
@@ -662,16 +747,35 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         let body = data.strip_suffix(b"\n").unwrap_or(&data);
         let lines = (!data.is_empty()).then(|| body.split(|&b| b == b'\n'));
         for (n, line) in lines.into_iter().flatten().enumerate() {
-            raw.push((n + 1, line.to_vec()));
+            let splits = match sep {
+                Some(s) => line.iter().filter(|&&b| b == s).count(),
+                None => line.iter().filter(|&&b| b == b' ' || b == b'\t').count(),
+            } + 1;
+            let most = heap(line.len())
+                + heap(splits * size_of::<Vec<u8>>())
+                + line.len()
+                + splits * heap(1);
+            if tables_held.grow(most).is_err() {
+                return 1;
+            }
             let fields: Vec<Vec<u8>> = match sep {
                 Some(_) if line.is_empty() => Vec::new(),
-                Some(s) => line.split(|&b| b == s).map(<[u8]>::to_vec).collect(),
+                Some(s) => {
+                    let mut fields = Vec::with_capacity(splits);
+                    fields.extend(line.split(|&b| b == s).map(<[u8]>::to_vec));
+                    fields
+                }
                 None => blank_fields(line),
             };
-            rows.push(fields);
+            let counted = tables_held.push(&mut raw, (n + 1, line.to_vec())).is_ok()
+                && tables_held.push(&mut rows, fields).is_ok();
+            if !counted {
+                return 1;
+            }
         }
-        tables.push(rows);
-        raws.push(raw);
+        if tables_held.push(&mut tables, rows).is_err() || tables_held.push(&mut raws, raw).is_err() {
+            return 1;
+        }
     }
     let key = |row: &[Vec<u8>], side: usize| -> Vec<u8> {
         let k = row.get(keys[side] - 1).cloned().unwrap_or_default();
@@ -687,7 +791,12 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         tables[1].first().map_or(0, Vec::len),
     ];
     let mut out = Vec::new();
+    let out_held = ctx.held();
+    let full = std::cell::Cell::new(false);
     let mut line = |a: Option<&Vec<Vec<u8>>>, b: Option<&Vec<Vec<u8>>>| {
+        if full.get() {
+            return;
+        }
         let mut fields: Vec<Vec<u8>> = Vec::new();
         let get = |row: Option<&Vec<Vec<u8>>>, n: usize| -> Vec<u8> {
             match row.and_then(|r| r.get(n - 1)) {
@@ -730,7 +839,12 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 }
             }
         }
-        out.extend_from_slice(&fields.join(&out_sep));
+        let joined = fields.join(&out_sep);
+        if out_held.reserve(&mut out, joined.len() + 1).is_err() {
+            full.set(true);
+            return;
+        }
+        out.extend_from_slice(&joined);
         out.push(b'\n');
     };
     // GNU's order check: lines are checked as they are read, from the first unpairable
@@ -748,7 +862,7 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         errors: Vec::new(),
     };
     let (mut i, mut j) = (0, 0);
-    while i < tables[0].len() && j < tables[1].len() {
+    while i < tables[0].len() && j < tables[1].len() && !full.get() {
         let (ka, kb) = (key(&tables[0][i], 0), key(&tables[1][j], 1));
         match ka.cmp(&kb) {
             std::cmp::Ordering::Less => {
@@ -783,6 +897,9 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 if !only_unpaired {
                     for a in &tables[0][i..i_end] {
                         for b in &tables[1][j..j_end] {
+                            if full.get() {
+                                break;
+                            }
                             line(Some(a), Some(b));
                         }
                     }
@@ -823,6 +940,9 @@ pub async fn join(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
         }
     }
+    if full.get() {
+        return 1;
+    }
     for e in std::mem::take(&mut order.errors) {
         ctx.error(&e).await;
     }
@@ -843,7 +963,7 @@ fn blank_fields(line: &[u8]) -> Vec<Vec<u8>> {
     let Some(start) = line.iter().position(|b| !blank(b)) else {
         return Vec::new();
     };
-    let mut fields = Vec::new();
+    let mut fields = Vec::with_capacity(line.iter().filter(|b| blank(b)).count() + 1);
     let mut rest = &line[start..];
     loop {
         let end = rest.iter().position(blank).unwrap_or(rest.len());
@@ -948,6 +1068,7 @@ pub async fn shuf(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     } else {
         b'\n'
     };
+    let held = ctx.held();
     let mut items: Vec<Vec<u8>> = if p.has(&SHUF, "echo") {
         p.operands.clone()
     } else if let Some(range) = p.last(&SHUF, "input-range") {
@@ -960,17 +1081,33 @@ pub async fn shuf(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             let range = common::quote(ctx, range);
             return common::usage(ctx, &format!("invalid input range: {range}")).await;
         };
-        (lo..=hi).map(|n| n.to_string().into_bytes()).collect()
+        let mut items = Vec::new();
+        for n in lo..=hi {
+            let item = n.to_string().into_bytes();
+            if held.grow(heap_of(&item)).is_err() || held.push(&mut items, item).is_err() {
+                return 1;
+            }
+        }
+        items
     } else {
         if p.operands.len() > 1 {
             let extra = common::quote(ctx, &p.operands[1]);
             return common::usage(ctx, &format!("extra operand {extra}")).await;
         }
-        let data = match read_all(ctx, &p.operands).await {
+        let data_held = ctx.held();
+        let data = match read_all(ctx, &p.operands, &data_held).await {
             Ok(data) => data,
             Err(st) => return st,
         };
-        let mut items: Vec<Vec<u8>> = data.split(|&b| b == end).map(<[u8]>::to_vec).collect();
+        let mut items: Vec<Vec<u8>> = Vec::new();
+        for item in data.split(|&b| b == end) {
+            let Ok(item) = held.copy(item) else {
+                return 1;
+            };
+            if held.push(&mut items, item).is_err() {
+                return 1;
+            }
+        }
         if items.last().is_some_and(Vec::is_empty) {
             items.pop();
         }
@@ -1009,7 +1146,11 @@ pub async fn shuf(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             return common::usage(ctx, "-r without -n would not end (psh built-in shuf)").await;
         };
         for _ in 0..limit {
-            out.extend_from_slice(&items[random(items.len())]);
+            let item = &items[random(items.len())];
+            if held.reserve(&mut out, item.len() + 1).is_err() {
+                return 1;
+            }
+            out.extend_from_slice(item);
             out.push(end);
         }
     } else {
@@ -1017,6 +1158,9 @@ pub async fn shuf(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         for n in 0..take {
             let pick = n + random(items.len() - n);
             items.swap(n, pick);
+            if held.reserve(&mut out, items[n].len() + 1).is_err() {
+                return 1;
+            }
             out.extend_from_slice(&items[n]);
             out.push(end);
         }
@@ -1065,7 +1209,8 @@ pub async fn split(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     }
     let input: Vec<Vec<u8>> = p.operands.first().cloned().into_iter().collect();
     let prefix = p.operands.get(1).cloned().unwrap_or_else(|| b"x".to_vec());
-    let data = match read_all(ctx, &input).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &input, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
@@ -1075,7 +1220,11 @@ pub async fn split(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             let size = common::quote(ctx, size);
             return common::usage(ctx, &format!("invalid number of bytes: {size}")).await;
         };
-        pieces.extend(data.chunks(size as usize));
+        for piece in data.chunks(size as usize) {
+            if held.push(&mut pieces, piece).is_err() {
+                return 1;
+            }
+        }
     } else if let Some(n) = p.last(&SPLIT, "number") {
         let by_lines = n.starts_with(b"l/");
         let Some(n) = count(n.strip_prefix(b"l/").unwrap_or(n)).filter(|n| *n > 0) else {
@@ -1097,7 +1246,9 @@ pub async fn split(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                     None => data.len(),
                 };
             }
-            pieces.push(&data[at.min(data.len())..end.min(data.len())]);
+            if held.push(&mut pieces, &data[at.min(data.len())..end.min(data.len())]).is_err() {
+                return 1;
+            }
             at = end.min(data.len());
         }
     } else {
@@ -1117,14 +1268,16 @@ pub async fn split(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             if b == b'\n' {
                 seen += 1;
                 if seen == lines {
-                    pieces.push(&data[start..=i]);
+                    if held.push(&mut pieces, &data[start..=i]).is_err() {
+                        return 1;
+                    }
                     start = i + 1;
                     seen = 0;
                 }
             }
         }
-        if start < data.len() {
-            pieces.push(&data[start..]);
+        if start < data.len() && held.push(&mut pieces, &data[start..]).is_err() {
+            return 1;
         }
     }
     let numeric = p.has(&SPLIT, "d") || p.has(&SPLIT, "numeric-suffixes");
@@ -1348,12 +1501,23 @@ pub async fn numfmt(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             _ => text,
         }
     };
+    let held = ctx.held();
     let numbers: Vec<Vec<u8>> = if p.operands.is_empty() {
-        let data = match read_all(ctx, &[]).await {
+        let data_held = ctx.held();
+        let data = match read_all(ctx, &[], &data_held).await {
             Ok(data) => data,
             Err(st) => return st,
         };
-        data.split(|&b| b == b'\n').map(<[u8]>::to_vec).collect::<Vec<_>>()
+        let mut numbers = Vec::new();
+        for line in data.split(|&b| b == b'\n') {
+            let Ok(line) = held.copy(line) else {
+                return 1;
+            };
+            if held.push(&mut numbers, line).is_err() {
+                return 1;
+            }
+        }
+        numbers
     } else {
         p.operands.clone()
     };
@@ -1379,6 +1543,9 @@ pub async fn numfmt(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 rest = next;
             }
         }
+        if held.reserve(&mut out, text.len()).is_err() {
+            return 1;
+        }
         for (n, (blanks, word)) in tokens.iter().enumerate() {
             out.extend_from_slice(blanks.as_bytes());
             let n = n + 1;
@@ -1395,9 +1562,14 @@ pub async fn numfmt(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             };
             let mut shown = numfmt_show(value / to_unit, to);
             shown.push_str(std::str::from_utf8(&suffix).unwrap_or(""));
-            out.extend_from_slice(pad(shown).as_bytes());
+            let shown = pad(shown);
+            if held.extend(&mut out, shown.as_bytes()).is_err() {
+                return 1;
+            }
         }
-        out.push(b'\n');
+        if held.push(&mut out, b'\n').is_err() {
+            return 1;
+        }
     }
     emit(ctx, &out).await
 }
@@ -1419,44 +1591,69 @@ pub async fn tsort(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         let extra = common::quote(ctx, &p.operands[1]);
         return common::usage(ctx, &format!("extra operand {extra}")).await;
     }
-    let data = match read_all(ctx, &p.operands).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &p.operands, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
     let shown = p.operands.first().map_or_else(|| "-".to_string(), |n| String::from_utf8_lossy(n).into_owned());
-    let tokens: Vec<&[u8]> = data
-        .split(|b| b.is_ascii_whitespace())
-        .filter(|t| !t.is_empty())
-        .collect();
+    let mut tokens: Vec<&[u8]> = Vec::new();
+    for token in data.split(|b| b.is_ascii_whitespace()).filter(|t| !t.is_empty()) {
+        if held.push(&mut tokens, token).is_err() {
+            return 1;
+        }
+    }
     if tokens.len() % 2 == 1 {
         ctx.error(&format!("{shown}: input contains an odd number of tokens")).await;
         return 1;
     }
     let mut names: Vec<&[u8]> = Vec::new();
     let mut index = std::collections::HashMap::new();
+    let index_held = ctx.held();
     let mut next: Vec<Vec<usize>> = Vec::new();
     let mut indegree: Vec<usize> = Vec::new();
     for pair in tokens.as_chunks::<2>().0 {
         let mut ids = [0usize; 2];
         for (slot, &token) in ids.iter_mut().zip(pair) {
-            *slot = *index.entry(token).or_insert_with(|| {
-                names.push(token);
-                next.push(Vec::new());
-                indegree.push(0);
-                names.len() - 1
-            });
+            if let Some(&id) = index.get(token) {
+                *slot = id;
+                continue;
+            }
+            let counted = held.push(&mut names, token).is_ok()
+                && held.push(&mut next, Vec::new()).is_ok()
+                && held.push(&mut indegree, 0).is_ok();
+            if !counted {
+                return 1;
+            }
+            index.insert(token, names.len() - 1);
+            *slot = names.len() - 1;
+            let entry = size_of::<(&[u8], usize)>() + 1;
+            if index_held.set(index.capacity() * entry).is_err() {
+                return 1;
+            }
         }
         if ids[0] != ids[1] {
-            next[ids[0]].push(ids[1]);
+            if held.push(&mut next[ids[0]], ids[1]).is_err() {
+                return 1;
+            }
             indegree[ids[1]] += 1;
         }
     }
     let mut out = Vec::new();
-    let mut done = vec![false; names.len()];
+    let Ok(mut done) = held.vec(names.len()) else {
+        return 1;
+    };
+    done.resize(names.len(), false);
     let mut status = 0;
     let mut left = names.len();
     while left > 0 {
-        let ready: Vec<usize> = (0..names.len()).filter(|&n| !done[n] && indegree[n] == 0).collect();
+        let ready_held = ctx.held();
+        let mut ready: Vec<usize> = Vec::new();
+        for n in (0..names.len()).filter(|&n| !done[n] && indegree[n] == 0) {
+            if ready_held.push(&mut ready, n).is_err() {
+                return 1;
+            }
+        }
         let ready = if ready.is_empty() {
             // A loop: report it from the first node left, and break it there.
             status = 1;
@@ -1483,6 +1680,9 @@ pub async fn tsort(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
             done[n] = true;
             left -= 1;
+            if held.reserve(&mut out, names[n].len() + 1).is_err() {
+                return 1;
+            }
             out.extend_from_slice(names[n]);
             out.push(b'\n');
             for &m in &next[n] {
@@ -1538,33 +1738,51 @@ pub async fn fmt(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     };
     let split_only = p.has(&FMT, "split-only");
     let uniform = p.has(&FMT, "uniform-spacing");
-    let data = match read_all(ctx, &p.operands).await {
+    let held = ctx.held();
+    let data = match read_all(ctx, &p.operands, &held).await {
         Ok(data) => data,
         Err(st) => return st,
     };
     let mut out = Vec::new();
     let mut words: Vec<FmtWord> = Vec::new();
+    let words_held = ctx.held();
     let mut indent: &[u8] = b"";
     for line in data.split_inclusive(|&b| b == b'\n') {
         let body = line.strip_suffix(b"\n").unwrap_or(line);
         let lead = body.iter().take_while(|b| **b == b' ' || **b == b'\t').count();
+        let new = lead == body.len() || words.is_empty() || split_only || body[..lead] != *indent;
+        if new {
+            if fmt_paragraph(&mut out, &mut words, indent, width, &words_held).is_err() {
+                return 1;
+            }
+            if let Err(e) = ctx.write(&out).await {
+                return common::write_failed(ctx, &e).await;
+            }
+            out.clear();
+        }
         if lead == body.len() {
-            fmt_paragraph(&mut out, &mut words, indent, width);
-            out.extend_from_slice(body);
-            out.push(b'\n');
+            if let Err(e) = ctx.write(body).await {
+                return common::write_failed(ctx, &e).await;
+            }
+            if let Err(e) = ctx.write(b"\n").await {
+                return common::write_failed(ctx, &e).await;
+            }
             continue;
         }
-        if words.is_empty() || split_only || body[..lead] != *indent {
-            fmt_paragraph(&mut out, &mut words, indent, width);
+        if new {
             indent = &body[..lead];
         }
-        fmt_words(&body[lead..], uniform, &mut words);
+        if fmt_words(&body[lead..], uniform, &mut words, &words_held).is_err() {
+            return 1;
+        }
     }
     // The input's last word ends a sentence, as GNU counts it.
     if let Some(last) = words.last_mut() {
         last.final_ = true;
     }
-    fmt_paragraph(&mut out, &mut words, indent, width);
+    if fmt_paragraph(&mut out, &mut words, indent, width, &words_held).is_err() {
+        return 1;
+    }
     emit(ctx, &out).await
 }
 
@@ -1580,11 +1798,16 @@ struct FmtWord {
     paren: bool,
 }
 
-fn fmt_words(line: &[u8], uniform: bool, words: &mut Vec<FmtWord>) {
+fn fmt_words(
+    line: &[u8],
+    uniform: bool,
+    words: &mut Vec<FmtWord>,
+    held: &Held,
+) -> std::io::Result<()> {
     let mut at = 0;
     while at < line.len() {
         let end = line[at..].iter().position(|&b| b == b' ' || b == b'\t').map_or(line.len(), |n| at + n);
-        let text = line[at..end].to_vec();
+        let text = held.copy(&line[at..end])?;
         let gap_end = line[end..].iter().position(|&b| b != b' ' && b != b'\t').map_or(line.len(), |n| end + n);
         let last_real = text.iter().rev().find(|&&b| !matches!(b, b')' | b']' | b'}' | b'\'' | b'"'));
         let period = last_real.is_some_and(|&b| matches!(b, b'.' | b'?' | b'!'));
@@ -1592,16 +1815,20 @@ fn fmt_words(line: &[u8], uniform: bool, words: &mut Vec<FmtWord>) {
         let gap = gap_end - end;
         let final_ = period && (gap > 1 || at_end);
         let space = if at_end || uniform { if final_ { 2 } else { 1 } } else { gap };
-        words.push(FmtWord {
-            punct: text.last().is_some_and(u8::is_ascii_punctuation),
-            paren: text.first().is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b'\'' | b'"' | b'`')),
-            text,
-            space,
-            final_,
-            period,
-        });
+        held.push(
+            words,
+            FmtWord {
+                punct: text.last().is_some_and(u8::is_ascii_punctuation),
+                paren: text.first().is_some_and(|b| matches!(b, b'(' | b'[' | b'{' | b'\'' | b'"' | b'`')),
+                text,
+                space,
+                final_,
+                period,
+            },
+        )?;
         at = gap_end;
     }
+    Ok(())
 }
 
 /// GNU fmt's costs: the square of a shortfall, scaled.
@@ -1644,12 +1871,20 @@ fn fmt_base_cost(words: &[FmtWord], i: usize) -> i64 {
 
 /// Breaks a paragraph into lines as GNU fmt does: the least total cost, lines shorter
 /// than the width, aiming at 93.5% of it, with ragged edges costing too.
-fn fmt_paragraph(out: &mut Vec<u8>, words: &mut Vec<FmtWord>, indent: &[u8], width: usize) {
+fn fmt_paragraph(
+    out: &mut Vec<u8>,
+    words: &mut Vec<FmtWord>,
+    indent: &[u8],
+    width: usize,
+    held: &Held,
+) -> std::io::Result<()> {
     let count = words.len();
     if count == 0 {
-        return;
+        return Ok(());
     }
     let goal = (width * 187 / 200) as i64;
+    let tables = 3 * heap((count + 1) * size_of::<i64>());
+    held.grow(tables)?;
     let mut best = vec![0i64; count + 1];
     let mut next = vec![count; count + 1];
     let mut length = vec![0i64; count + 1];
@@ -1687,6 +1922,8 @@ fn fmt_paragraph(out: &mut Vec<u8>, words: &mut Vec<FmtWord>, indent: &[u8], wid
     let mut start = 0;
     while start < count {
         let end = next[start];
+        let size = words[start..end].iter().map(|w| w.text.len() + w.space).sum::<usize>();
+        held.reserve(out, indent.len() + size + 1)?;
         out.extend_from_slice(indent);
         for (i, w) in words.iter().enumerate().take(end).skip(start) {
             out.extend_from_slice(&w.text);
@@ -1697,5 +1934,8 @@ fn fmt_paragraph(out: &mut Vec<u8>, words: &mut Vec<FmtWord>, indent: &[u8], wid
         out.push(b'\n');
         start = end;
     }
+    let texts = words.iter().map(|w| heap(w.text.len())).sum::<usize>();
     words.clear();
+    held.release(tables + texts);
+    Ok(())
 }

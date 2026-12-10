@@ -286,9 +286,10 @@ pub async fn zip(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     let shown_archive = String::from_utf8_lossy(&archive).into_owned();
     let mut members = Vec::new();
     if ctx.stat(&archive, true).await.is_ok() {
+        let held = ctx.held();
         let mut data = Vec::new();
         let read_in = match Input::open(ctx, &archive).await {
-            Ok(input) => input.read_to_end(ctx, &mut data).await,
+            Ok(input) => input.read_to_end(ctx, &mut data, &held).await,
             Err(e) => Err(e),
         };
         if let Err(e) = read_in {
@@ -392,9 +393,10 @@ pub async fn zip(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 Err(_) => continue,
             },
             _ => {
+                let held = ctx.held();
                 let mut data = Vec::new();
                 let read_in = match Input::open(ctx, &path).await {
-                    Ok(input) => input.read_to_end(ctx, &mut data).await,
+                    Ok(input) => input.read_to_end(ctx, &mut data, &held).await,
                     Err(e) => Err(e),
                 };
                 if let Err(e) = read_in {
@@ -586,9 +588,10 @@ pub async fn unzip(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         .await;
         return 9;
     };
+    let held = ctx.held();
     let mut data = Vec::new();
     let read_in = match Input::open(ctx, &path).await {
-        Ok(input) => input.read_to_end(ctx, &mut data).await,
+        Ok(input) => input.read_to_end(ctx, &mut data, &held).await,
         Err(e) => Err(e),
     };
     if read_in.is_err() {

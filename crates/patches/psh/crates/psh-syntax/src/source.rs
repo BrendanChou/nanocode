@@ -72,6 +72,14 @@ impl Source {
     }
 
     /// The original bytes.
+    pub(crate) fn invalid_len(&self) -> usize {
+        self.invalid.len()
+    }
+
+    pub fn shares(&self, other: &Source) -> bool {
+        Arc::ptr_eq(&self.view, &other.view)
+    }
+
     pub fn bytes(&self) -> &[u8] {
         match &self.raw {
             Some(raw) => raw,

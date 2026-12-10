@@ -331,12 +331,13 @@ async fn run_parsed(ctx: &mut UtilCtx<'_>, mut o: Opts, utf8: bool) -> i32 {
                 src.pieces.push((e.clone(), Origin::Expr(n)));
             }
             ScriptArg::File(f) => {
+                let held = ctx.held();
                 let mut text = Vec::new();
                 let r = if f.as_slice() == b"-" {
-                    ctx.read_to_end(&mut text).await
+                    ctx.read_to_end(&mut text, &held).await
                 } else {
                     match ctx.open(f, OpenOptions::read()).await {
-                        Ok(file) => file.read_to_end(&mut text).await,
+                        Ok(file) => file.read_to_end(&mut text, &held).await,
                         Err(e) => Err(e),
                     }
                 };

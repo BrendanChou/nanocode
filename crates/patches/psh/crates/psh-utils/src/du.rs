@@ -120,9 +120,10 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             "apparent-size" => o.apparent = true,
             "exclude" => o.exclude.push(v.to_vec()),
             "exclude-from" => {
+                let held = ctx.held();
                 let mut data = Vec::new();
                 let r = match Input::open(ctx, v).await {
-                    Ok(f) => f.read_to_end(ctx, &mut data).await,
+                    Ok(f) => f.read_to_end(ctx, &mut data, &held).await,
                     Err(e) => Err(e),
                 };
                 if let Err(e) = r {

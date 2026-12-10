@@ -484,6 +484,75 @@ impl Drop for ShellChild {
     }
 }
 
+pub fn heap(bytes: usize) -> usize {
+    crate::sched::heap(bytes)
+}
+
+pub fn heap_of<T>(v: &Vec<T>) -> usize {
+    heap(v.capacity() * size_of::<T>())
+}
+
+pub struct Held(crate::sched::Lease);
+
+impl Held {
+    pub fn bytes(&self) -> usize {
+        self.0.bytes()
+    }
+
+    pub fn grow(&self, bytes: usize) -> io::Result<()> {
+        match self.0.grow(bytes) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::OutOfMemory.into()),
+        }
+    }
+
+    pub fn release(&self, bytes: usize) {
+        let held = self.0.bytes();
+        assert!(bytes <= held, "released more than was held");
+        self.0.set(held - bytes);
+    }
+
+    pub fn set(&self, bytes: usize) -> io::Result<()> {
+        match bytes.checked_sub(self.0.bytes()) {
+            Some(more) => self.grow(more),
+            None => {
+                self.0.set(bytes);
+                Ok(())
+            }
+        }
+    }
+
+    pub fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> io::Result<()> {
+        match self.0.reserve(v, additional) {
+            true => Ok(()),
+            false => Err(io::ErrorKind::OutOfMemory.into()),
+        }
+    }
+
+    pub fn vec<T>(&self, capacity: usize) -> io::Result<Vec<T>> {
+        let mut v = Vec::new();
+        self.reserve(&mut v, capacity)?;
+        Ok(v)
+    }
+
+    pub fn push<T>(&self, v: &mut Vec<T>, item: T) -> io::Result<()> {
+        self.reserve(v, 1)?;
+        v.push(item);
+        Ok(())
+    }
+
+    pub fn extend<T: Clone>(&self, v: &mut Vec<T>, items: &[T]) -> io::Result<()> {
+        self.reserve(v, items.len())?;
+        v.extend_from_slice(items);
+        Ok(())
+    }
+
+    pub fn copy(&self, bytes: &[u8]) -> io::Result<Vec<u8>> {
+        self.grow(heap(bytes.len()))?;
+        Ok(bytes.to_vec())
+    }
+}
+
 /// An open file: one of the Host, or one of the shell's descriptors (`/dev/fd/N`,
 /// `/dev/stdin`, as the engine emulates them, D1055).
 pub struct UtilFile {
@@ -520,21 +589,12 @@ impl UtilFile {
         }
     }
 
-    pub async fn read_to_end(&self, out: &mut Vec<u8>) -> io::Result<()> {
-        let mut buf = vec![0u8; 16 * 1024];
-        let held = crate::sched::Lease::new(&self.sched);
-        loop {
-            let n = self.read(&mut buf).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            if !held.grow(n) {
-                return Err(io::ErrorKind::OutOfMemory.into());
-            }
-            self.sched.charge(n);
-            crate::sched::checkpoint(&self.sched).await;
-            out.extend_from_slice(&buf[..n]);
-        }
+    pub async fn read_to_end(&self, out: &mut Vec<u8>, held: &Held) -> io::Result<()> {
+        self.file.read_into(&self.sched, out, &held.0).await
+    }
+
+    pub fn held(&self) -> Held {
+        Held(crate::sched::Lease::new(&self.sched))
     }
 
     pub async fn write_all(&self, data: &[u8]) -> io::Result<()> {
@@ -655,12 +715,16 @@ impl UtilCtx<'_> {
     }
 
     /// Reads stdin to its end.
-    pub async fn read_to_end(&mut self, out: &mut Vec<u8>) -> io::Result<()> {
+    pub async fn read_to_end(&mut self, out: &mut Vec<u8>, held: &Held) -> io::Result<()> {
         let _ = self.flush().await;
         match self.fd(0) {
-            Some(f) => f.read_to_end(&self.vp.core.sched, out).await,
+            Some(f) => f.read_into(&self.vp.core.sched, out, &held.0).await,
             None => Err(bad_fd()),
         }
+    }
+
+    pub fn held(&self) -> Held {
+        Held(crate::sched::Lease::new(&self.vp.core.sched))
     }
 
     pub fn write_now(&mut self, data: &[u8]) -> bool {
@@ -679,6 +743,17 @@ impl UtilCtx<'_> {
     pub async fn write(&mut self, data: &[u8]) -> io::Result<()> {
         if let Some(kind) = self.write_error {
             return Err(kind.into());
+        }
+        if data.len() >= BUFFER {
+            self.flush().await?;
+            let r = match self.fd(1) {
+                Some(f) => f.write_all(data).await,
+                None => Err(bad_fd()),
+            };
+            if let Err(e) = &r {
+                self.write_error = Some(e.kind());
+            }
+            return r;
         }
         self.out.extend_from_slice(data);
         if self.out.len() >= BUFFER || (data.contains(&b'\n') && self.stdout_tty()) {

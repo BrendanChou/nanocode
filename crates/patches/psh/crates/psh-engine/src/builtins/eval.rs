@@ -3,10 +3,11 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use psh_syntax::{LineIndex, Options, Parser};
+use psh_syntax::{Budget, LineIndex, Options, Parser};
 
 use crate::exec;
 use crate::host::{FileKind, OpenOptions, error_text};
+use crate::sched::{Lease, heap};
 use crate::state::{Call, Code, R, Unwind, Vp};
 
 use super::s;
@@ -20,23 +21,57 @@ pub(crate) enum Origin {
     Trap(&'static str),
 }
 
+pub(crate) fn budget(vp: &Vp) -> Option<Budget> {
+    Some(Budget {
+        bytes: usize::try_from(vp.core.sched.headroom()).unwrap_or(usize::MAX),
+        heap,
+    })
+}
+
+pub(crate) async fn refuse(vp: &Vp) -> Unwind {
+    let over = usize::try_from(vp.core.sched.headroom()).unwrap_or(usize::MAX);
+    drop(Lease::of(&vp.core.sched, over.saturating_add(1)));
+    crate::sched::checkpoint(&vp.core.sched).await;
+    Unwind::Abort(1)
+}
+
+pub(crate) fn line_bytes(text: &[u8]) -> usize {
+    heap(LineIndex::count(text) * size_of::<u32>())
+}
+
 /// Parses and runs `text` one top-level command line at a time, as the script itself
 /// is run: a syntax error stops at that line (status 2) after the lines before it ran.
 /// `line_base` is added to line numbers. Returns the status of the last command run (0
 /// for none).
 pub(crate) async fn run_text(vp: &mut Vp, text: &[u8], line_base: u32, origin: Origin) -> R {
     crate::arith::gate(&vp.core, text);
+    let lines_held = line_bytes(text);
+    let Some(held) = Lease::of(&vp.core.sched, lines_held.saturating_add(heap(text.len()))) else {
+        return Err(refuse(vp).await);
+    };
     let lines = Rc::new(LineIndex::from_bytes(text));
     let mut parser = Parser::from_bytes(text, Options::default());
+    held.set(lines_held + parser.heap_bytes(heap));
+    let held = Rc::new(held);
     let mut status = 0;
     loop {
         // Aliases expand with the table as it is when each line is read, and so do
         // extglob, `set -v` and `set -n`, as for the script itself (D1280).
         parser.set_aliases(vp.expand_aliases.then_some(&vp.aliases));
         parser.set_options(crate::options::parser_options(&vp.opts));
+        parser.set_budget(budget(vp));
         let start = parser.offset();
         let Some(chunk) = parser.next_chunk() else {
             break;
+        };
+        held.set(lines_held + parser.heap_bytes(heap));
+        let kept = match &chunk {
+            Err(e) if e.memory.is_some() => return Err(refuse(vp).await),
+            Err(_) => None,
+            Ok(ast) => match Lease::of(&vp.core.sched, parser.chunk_bytes(ast, heap)) {
+                Some(lease) => Some(lease),
+                None => return Err(refuse(vp).await),
+            },
         };
         if vp.opts.get(crate::options::SetOpt::Verbose) {
             let end = parser.offset().min(text.len());
@@ -57,6 +92,7 @@ pub(crate) async fn run_text(vp: &mut Vp, text: &[u8], line_base: u32, origin: O
                     line_base,
                     arith: Default::default(),
                     flat: Default::default(),
+                    _held: kept.map(|lease| (lease, held.clone())),
                 });
                 status = match exec::run_list(vp, &code, root).await {
                     Err(Unwind::Abort(st)) if vp.top => st,
@@ -126,9 +162,22 @@ pub(super) async fn eval(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         }
         _ => {}
     }
+    let len = rest
+        .iter()
+        .map(|a| a.len() + 1)
+        .fold(1, usize::saturating_add);
+    let Some(_held) = Lease::of(&vp.core.sched, heap(len)) else {
+        return Err(refuse(vp).await);
+    };
     // Ends with a newline, as bash's eval text does: an unexpected end of file is
     // reported on the line after the last.
-    let mut text = rest.join(&b' ');
+    let mut text = Vec::with_capacity(len);
+    for (k, a) in rest.iter().enumerate() {
+        if k > 0 {
+            text.push(b' ');
+        }
+        text.extend_from_slice(a);
+    }
     // A backslash that ends the text stays a backslash (`eval 'echo x\'`): bash's
     // newline after it does not make a line continuation.
     if !crate::ends_with_backslash(&text) {
@@ -207,11 +256,27 @@ pub(super) async fn source(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         }
     };
 
+    let Some(_held) = Lease::of(&vp.core.sched, heap(text.capacity())) else {
+        return Err(refuse(vp).await);
+    };
     let new_args = (args.len() > i + 1).then(|| args[i + 1..].to_vec());
     let saved_args = match new_args {
-        Some(a) => Some(std::mem::replace(&mut vp.args, a)),
+        Some(a) => {
+            let held = crate::sched::Lease::new(&vp.core.sched);
+            held.set(crate::state::args_bytes(a.capacity(), &a));
+            Some((
+                std::mem::replace(&mut vp.args, a),
+                std::mem::replace(&mut vp.args_held, held),
+            ))
+        }
         None => None,
     };
+    let _call = crate::sched::Lease::new(&vp.core.sched);
+    _call.set(
+        crate::state::args_bytes(args.len() - i, &args[i..])
+            .saturating_add(size_of::<Call>())
+            .saturating_add(crate::sched::heap(file.len())),
+    );
     let line = vp.line;
     vp.calls.push(Call {
         func: "source".into(),
@@ -247,8 +312,9 @@ pub(super) async fn source(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     vp.xtrace_level -= 1;
     vp.calls.pop();
     vp.line = line;
-    if let Some(a) = saved_args {
+    if let Some((a, held)) = saved_args {
         vp.args = a;
+        vp.args_held = held;
     }
     // After `return`, the RETURN trap's `$?` is the status before it, as in a function.
     let returned = matches!(r, Err(Unwind::Return(_)));

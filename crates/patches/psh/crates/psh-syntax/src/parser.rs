@@ -17,6 +17,7 @@ use crate::alias::{AliasUse, Aliases};
 use crate::ast::*;
 use crate::brace::brace_pass;
 use crate::error::ParseError;
+use crate::heap::{self, Budget, Heap, Meter};
 use crate::source::Source;
 use crate::span::Span;
 
@@ -57,9 +58,19 @@ pub fn parse_bytes_with_aliases(
     opts: Options,
     aliases: Option<&Aliases>,
 ) -> Result<Ast, ParseError> {
+    parse_bytes_within(source, opts, aliases, None)
+}
+
+pub fn parse_bytes_within(
+    source: &[u8],
+    opts: Options,
+    aliases: Option<&Aliases>,
+    budget: Option<Budget>,
+) -> Result<Ast, ParseError> {
     let mut p = Parser::from_bytes(source, opts);
     p.whole = true;
     p.set_aliases(aliases);
+    p.set_budget(budget);
     match p.next_chunk() {
         Some(r) => r,
         None => parse_bytes(source, opts),
@@ -67,7 +78,7 @@ pub fn parse_bytes_with_aliases(
 }
 
 fn parse_source(source: Source, opts: Options) -> Result<Ast, ParseError> {
-    let mut p = P::new(source.bytes(), 0, source.bytes().len(), opts, None)?;
+    let mut p = P::new(source.bytes(), 0, source.bytes().len(), opts, None, None)?;
     let mut items = Vec::new();
     while p.parse_line(&mut items)? {}
     p.finish_pending();
@@ -75,7 +86,11 @@ fn parse_source(source: Source, opts: Options) -> Result<Ast, ParseError> {
 }
 
 /// A table's alias texts after the script: (table, buffer, name to text range).
-type AliasBuf = (Aliases, Arc<[u8]>, BTreeMap<Vec<u8>, (usize, usize)>);
+type AliasBuf = (
+    alloc::sync::Weak<BTreeMap<Vec<u8>, Vec<u8>>>,
+    Arc<[u8]>,
+    BTreeMap<Vec<u8>, (usize, usize)>,
+);
 
 /// Finds an alias text in the chunk's buffer: by name and the number of the use.
 type AliasLookup<'a> = &'a dyn Fn(&[u8], usize) -> Option<(usize, usize)>;
@@ -104,6 +119,7 @@ pub struct Parser {
     whole: bool,
     /// The script followed by every alias text once, for the table in `aliases`.
     alias_buf: Option<AliasBuf>,
+    budget: Option<Budget>,
 }
 
 impl Parser {
@@ -125,6 +141,53 @@ impl Parser {
             aliases: None,
             whole: false,
             alias_buf: None,
+            budget: None,
+        }
+    }
+
+    pub fn set_budget(&mut self, budget: Option<Budget>) {
+        self.budget = budget;
+    }
+
+    pub fn heap_bytes(&self, h: Heap) -> usize {
+        self.source.heap_bytes(h)
+            + self.alias_buf.as_ref().map_or(0, |(_, buf, regions)| {
+                heap::arc(h, buf.len()) + heap::regions(h, regions)
+            })
+    }
+
+    pub fn chunk_bytes(&self, ast: &Ast, h: Heap) -> usize {
+        ast.heap_bytes(h)
+            + match ast.source.shares(&self.source) {
+                true => 0,
+                false => ast.source.heap_bytes(h),
+            }
+    }
+
+    fn left(&self) -> Option<Budget> {
+        self.budget.map(|b| Budget {
+            bytes: b.bytes.saturating_sub(match &self.alias_buf {
+                Some((_, buf, _)) => heap::arc(b.heap, buf.len()),
+                None => 0,
+            }),
+            heap: b.heap,
+        })
+    }
+
+    fn afford(&self, bytes: usize) -> R<()> {
+        match self.left() {
+            Some(b) if (b.heap)(bytes) > b.bytes => Err(ParseError {
+                span: Span::new(self.pos as u32, self.pos as u32),
+                message: String::from("out of memory"),
+                incomplete: false,
+                resume: None,
+                keeps_status: false,
+                warnings: Vec::new(),
+                alias_text: None,
+                in_comsub: false,
+                memory: Some(bytes),
+            }),
+            _ => Ok(()),
         }
     }
 
@@ -152,8 +215,16 @@ impl Parser {
             return None;
         }
         let source = self.source.clone();
-        let result = match self.aliases.clone() {
-            None => chunk(source.bytes(), self.pos, self.opts, None, self.whole).map(|r| {
+        let result = match self.aliases.take() {
+            None => chunk(
+                source.bytes(),
+                self.pos,
+                self.opts,
+                None,
+                self.whole,
+                self.budget,
+            )
+            .map(|r| {
                 r.map(|(p, items)| {
                     let ast = p.into_ast(items, source.clone());
                     let pos = ast.chunk_end;
@@ -187,8 +258,14 @@ impl Parser {
     /// which order; a second pass parses it over the script followed by one copy of the
     /// alias text per use, so that every node from an alias has its own span.
     fn chunk_with_aliases(&mut self, aliases: &Aliases) -> R<Option<(Ast, usize)>> {
-        let fresh = !matches!(&self.alias_buf, Some((a, _, _)) if a.same(aliases));
+        let fresh = !matches!(&self.alias_buf, Some((a, _, _)) if aliases.same(a));
         if fresh {
+            self.alias_buf = None;
+            let texts = aliases
+                .iter()
+                .map(|(_, t)| t.len())
+                .fold(0, usize::saturating_add);
+            self.afford(self.source.bytes().len().saturating_add(texts))?;
             let mut buf = self.source.bytes().to_vec();
             let mut regions = BTreeMap::new();
             for (name, text) in aliases.iter() {
@@ -196,7 +273,7 @@ impl Parser {
                 buf.extend_from_slice(text);
                 regions.insert(name.to_vec(), (start, buf.len()));
             }
-            self.alias_buf = Some((aliases.clone(), Arc::from(buf), regions));
+            self.alias_buf = Some((aliases.downgrade(), Arc::from(buf), regions));
         }
         let (_, buf, regions) = self.alias_buf.as_ref().unwrap();
         let script_len = self.source.bytes().len();
@@ -207,6 +284,7 @@ impl Parser {
             self.opts,
             Some((script_len, &by_name)),
             self.whole,
+            self.left(),
         )?;
         let Some((p, items)) = first else {
             return Ok(None);
@@ -216,6 +294,12 @@ impl Parser {
             let pos = ast.chunk_end;
             return Ok(Some((ast, pos)));
         }
+        let texts = p
+            .uses
+            .iter()
+            .map(|u| regions[&u.name].1 - regions[&u.name].0)
+            .fold(script_len, usize::saturating_add);
+        self.afford(texts.saturating_mul(2))?;
         // The second pass: one copy of the text per use.
         let mut buf2 = self.source.bytes().to_vec();
         let mut plan = Vec::new();
@@ -236,6 +320,7 @@ impl Parser {
             self.opts,
             Some((script_len, &by_use)),
             self.whole,
+            self.left(),
         )?
         .expect("the second pass reads what the first did");
         let uses: Vec<AliasUse> = p
@@ -266,9 +351,10 @@ fn chunk<'a>(
     opts: Options,
     alias: Option<(usize, AliasLookup<'a>)>,
     whole: bool,
+    budget: Option<Budget>,
 ) -> R<Option<(P<'a>, Vec<AndOr>)>> {
     let script_len = alias.map_or(buf.len(), |(n, _)| n);
-    let mut p = P::new(buf, pos, script_len, opts, alias.map(|(_, l)| l))?;
+    let mut p = P::new(buf, pos, script_len, opts, alias.map(|(_, l)| l), budget)?;
     let mut items = Vec::new();
     let r = (|| -> R<bool> {
         if !p.parse_line(&mut items)? {
@@ -285,6 +371,7 @@ fn chunk<'a>(
     match r {
         Ok(true) => {}
         Ok(false) => return Ok(None),
+        Err(_) if p.meter.over() => return Err(p.memory_error()),
         Err(mut e) => {
             if let Some(k) = region(&p.uses, e.span.start, false) {
                 let t = p.uses[k].text;
@@ -301,6 +388,9 @@ fn chunk<'a>(
         p.finish_pending();
     }
     p.chunk_end = p.pos;
+    if p.meter.over() {
+        return Err(p.memory_error());
+    }
     Ok(Some((p, items)))
 }
 
@@ -481,6 +571,7 @@ struct Checkpoint {
     pending: usize,
     warnings: usize,
     gap: Option<(usize, usize)>,
+    meter: (usize, usize),
 }
 
 type R<T> = Result<T, ParseError>;
@@ -516,6 +607,7 @@ struct P<'a> {
     subst: Option<usize>,
     body: Option<(usize, usize, u32)>,
     err_subst: Option<usize>,
+    meter: Meter,
 }
 
 fn is_blank(c: u8) -> bool {
@@ -591,6 +683,7 @@ impl<'a> P<'a> {
         script_len: usize,
         opts: Options,
         alias: Option<AliasLookup<'a>>,
+        budget: Option<Budget>,
     ) -> R<P<'a>> {
         if src.len() >= u32::MAX as usize {
             return Err(ParseError {
@@ -602,6 +695,7 @@ impl<'a> P<'a> {
                 warnings: Vec::new(),
                 alias_text: None,
             in_comsub: false,
+            memory: None,
             });
         }
         Ok(P {
@@ -627,6 +721,7 @@ impl<'a> P<'a> {
             subst: None,
             body: None,
             err_subst: None,
+            meter: Meter::new(budget),
         })
     }
 
@@ -693,6 +788,7 @@ impl<'a> P<'a> {
             pending: self.pending.len(),
             warnings: self.warnings.len(),
             gap: self.gap,
+            meter: self.meter.mark(),
         }
     }
 
@@ -704,6 +800,7 @@ impl<'a> P<'a> {
         self.pending.truncate(cp.pending);
         self.warnings.truncate(cp.warnings);
         self.gap = cp.gap;
+        self.meter.reset(cp.meter);
     }
 
     fn enter(&mut self) -> R<()> {
@@ -730,6 +827,7 @@ impl<'a> P<'a> {
             warnings: Vec::new(),
             alias_text: None,
             in_comsub: false,
+            memory: None,
         }
     }
 
@@ -747,6 +845,7 @@ impl<'a> P<'a> {
             warnings: Vec::new(),
             alias_text: None,
             in_comsub: false,
+            memory: None,
         }
     }
 
@@ -1085,10 +1184,13 @@ impl<'a> P<'a> {
                     }
                     let e = (e + 1).min(body_end);
                     if s < e {
-                        parts.push(WordPart {
-                            span: sp(s, e),
-                            kind: Part::Lit,
-                        });
+                        self.push(
+                            &mut parts,
+                            WordPart {
+                                span: sp(s, e),
+                                kind: Part::Lit,
+                            },
+                        )?;
                     }
                     i = e;
                 }
@@ -1138,6 +1240,11 @@ impl<'a> P<'a> {
             doc.error = error;
             doc.error_subst = error_subst;
             doc.warnings = warnings;
+            let moved = self
+                .meter
+                .heap()
+                .map_or(0, |h| heap::heredoc_body(h, &self.heredocs[p.id.index()]));
+            self.settle(moved, 0)?;
         }
         Ok(())
     }
@@ -1432,19 +1539,19 @@ impl<'a> P<'a> {
                 }
                 _ => match self.peek() {
                     None => {
-                        items.push(ao);
+                        self.push(items, ao)?;
                         return Ok(true);
                     }
                     Some(b'\n') => {
                         ao.newline = true;
-                        items.push(ao);
+                        self.push(items, ao)?;
                         self.newline()?;
                         return Ok(true);
                     }
                     _ => return Err(self.unexpected()),
                 },
             }
-            items.push(ao);
+            self.push(items, ao)?;
             // After `;` or `&`: an alias here may leave nothing but the line end.
             self.maybe_alias();
             match self.peek() {
@@ -1502,7 +1609,7 @@ impl<'a> P<'a> {
                     _ => return Err(self.unexpected()),
                 },
             }
-            items.push(ao);
+            self.push(&mut items, ao)?;
         }
         if items.is_empty() && !allow_empty {
             return Err(self.unexpected());
@@ -1512,19 +1619,71 @@ impl<'a> P<'a> {
             (Some(f), Some(l)) => join(f.span, l.span),
             _ => sp(self.pos, self.pos),
         };
-        Ok(self.push_list(List { span, items }))
+        self.push_list(List { span, items })
     }
 
-    fn push_list(&mut self, list: List) -> ListId {
+    fn push_list(&mut self, list: List) -> R<ListId> {
         let id = ListId(self.lists.len() as u32);
+        let moved = self.meter.heap().map_or(0, |h| heap::list(h, &list));
+        let cap = self.lists.capacity();
         self.lists.push(list);
-        id
+        self.settle(moved, heap::growth(self.meter.heap(), &self.lists, cap))?;
+        Ok(id)
     }
 
-    fn push_cmd(&mut self, cmd: Command) -> CmdId {
+    fn push_cmd(&mut self, cmd: Command) -> R<CmdId> {
         let id = CmdId(self.cmds.len() as u32);
+        let moved = self.meter.heap().map_or(0, |h| heap::command(h, &cmd));
+        let cap = self.cmds.capacity();
         self.cmds.push(cmd);
-        id
+        self.settle(moved, heap::growth(self.meter.heap(), &self.cmds, cap))?;
+        Ok(id)
+    }
+
+    fn push<T>(&mut self, v: &mut Vec<T>, x: T) -> R<()> {
+        let cap = v.capacity();
+        v.push(x);
+        match v.capacity() == cap {
+            true => Ok(()),
+            false => self.loosen(heap::growth(self.meter.heap(), v, cap)),
+        }
+    }
+
+    fn settle(&mut self, moved: usize, grown: usize) -> R<()> {
+        match self.meter.settle(moved, grown) {
+            true => Ok(()),
+            false => Err(self.memory_error()),
+        }
+    }
+
+    fn loosen(&mut self, bytes: usize) -> R<()> {
+        match self.meter.loosen(bytes) {
+            true => Ok(()),
+            false => Err(self.memory_error()),
+        }
+    }
+
+    fn tally_parts(&mut self, out: &[WordPart], tally: &mut (usize, usize), cap: usize) -> R<()> {
+        let Some(h) = self.meter.heap() else {
+            return Ok(());
+        };
+        let mut bytes = 0usize;
+        if cap != tally.1 {
+            bytes =
+                h(cap * size_of::<WordPart>()).saturating_sub(h(tally.1 * size_of::<WordPart>()));
+        }
+        for p in &out[tally.0.min(out.len())..] {
+            bytes = bytes.saturating_add(heap::boxed(h, &p.kind));
+        }
+        *tally = (out.len(), cap);
+        self.loosen(bytes)
+    }
+
+    fn memory_error(&self) -> ParseError {
+        ParseError {
+            memory: Some(self.meter.spent()),
+            ..self.error_here("out of memory")
+        }
     }
 
     fn parse_and_or(&mut self) -> R<AndOr> {
@@ -1542,7 +1701,8 @@ impl<'a> P<'a> {
             // An alias with empty text here leaves the place where newlines may be.
             self.maybe_alias();
             self.skip_linebreaks()?;
-            rest.push((op, self.parse_pipeline()?));
+            let pipeline = self.parse_pipeline()?;
+            self.push(&mut rest, (op, pipeline))?;
         }
         let span = match rest.last() {
             Some((_, p)) => join(first.span, p.span),
@@ -1628,10 +1788,13 @@ impl<'a> P<'a> {
         }
         loop {
             let cmd = self.parse_command()?;
-            stages.push(Stage {
-                cmd,
-                pipe_stderr: false,
-            });
+            self.push(
+                &mut stages,
+                Stage {
+                    cmd,
+                    pipe_stderr: false,
+                },
+            )?;
             self.skip_blanks();
             match self.peek_op() {
                 Some((Op::Pipe, _)) => self.pos += 1,
@@ -1722,13 +1885,13 @@ impl<'a> P<'a> {
             }
             let r = self.parse_redirect()?;
             end = r.span.end as usize;
-            redirects.push(r);
+            self.push(&mut redirects, r)?;
         }
-        Ok(self.push_cmd(Command {
+        self.push_cmd(Command {
             span: sp(start, end),
             kind,
             redirects,
-        }))
+        })
     }
 
     fn parse_subshell(&mut self) -> R<CommandKind> {
@@ -1841,11 +2004,14 @@ impl<'a> P<'a> {
             self.expect_reserved("then")?;
             let body =
                 self.parse_compound_list(Term::Words(&["elif", "else", "fi"]), opener, false)?;
-            branches.push(IfBranch {
-                span: sp(branch_start, self.pos),
-                cond,
-                body,
-            });
+            self.push(
+                &mut branches,
+                IfBranch {
+                    span: sp(branch_start, self.pos),
+                    cond,
+                    body,
+                },
+            )?;
             self.skip_blanks();
             match self.peek_reserved() {
                 Some("elif") => {
@@ -1923,7 +2089,7 @@ impl<'a> P<'a> {
             loop {
                 self.skip_blanks();
                 match self.read_word(Ctx::Word, true)? {
-                    Some(w) => list.push(w),
+                    Some(w) => self.push(&mut list, w)?,
                     None => break,
                 }
             }
@@ -2054,7 +2220,7 @@ impl<'a> P<'a> {
                     },
                     false,
                 )? {
-                    Some(w) => patterns.push(w),
+                    Some(w) => self.push(&mut patterns, w)?,
                     None if self.at_eof() => return Err(self.eof_from(opener)),
                     None => return Err(self.unexpected()),
                 }
@@ -2095,12 +2261,15 @@ impl<'a> P<'a> {
                 }
                 _ => CaseTerminator::Break,
             };
-            items.push(CaseItem {
-                span: sp(item_start, self.pos),
-                patterns,
-                body,
-                terminator,
-            });
+            self.push(
+                &mut items,
+                CaseItem {
+                    span: sp(item_start, self.pos),
+                    patterns,
+                    body,
+                    terminator,
+                },
+            )?;
         }
         Ok(CommandKind::Case(CaseCommand { word, items }))
     }
@@ -2130,7 +2299,7 @@ impl<'a> P<'a> {
         }
         let body = self.parse_command()?;
         let end = self.cmds[body.index()].span.end;
-        Ok(self.push_cmd(Command {
+        self.push_cmd(Command {
             span: Span::new(start as u32, end),
             kind: CommandKind::Function(FunctionDef {
                 name,
@@ -2138,7 +2307,7 @@ impl<'a> P<'a> {
                 body,
             }),
             redirects: Vec::new(),
-        }))
+        })
     }
 
     fn parse_coproc(&mut self, start: usize) -> R<CmdId> {
@@ -2161,11 +2330,11 @@ impl<'a> P<'a> {
             }
         };
         let end = self.cmds[body.index()].span.end;
-        Ok(self.push_cmd(Command {
+        self.push_cmd(Command {
             span: Span::new(start as u32, end),
             kind: CommandKind::Coproc(Coproc { name, body }),
             redirects: Vec::new(),
-        }))
+        })
     }
 
     fn parse_simple(&mut self, start: usize) -> R<CmdId> {
@@ -2180,7 +2349,7 @@ impl<'a> P<'a> {
             if self.peek_redirect().is_some() {
                 let r = self.parse_redirect()?;
                 end = r.span.end as usize;
-                redirects.push(r);
+                self.push(&mut redirects, r)?;
                 continue;
             }
             if c == b'\n' || (is_meta(c) && !self.at(b"<(") && !self.at(b">(")) {
@@ -2215,7 +2384,7 @@ impl<'a> P<'a> {
                 && let Some(a) = self.try_assign()?
             {
                 end = a.span.end as usize;
-                assigns.push(a);
+                self.push(&mut assigns, a)?;
                 continue;
             }
             let word = if decl {
@@ -2237,17 +2406,17 @@ impl<'a> P<'a> {
                     .any(|d| d.as_bytes() == &self.b[word.span.range()]);
             }
             end = word.span.end as usize;
-            words.push(word);
+            self.push(&mut words, word)?;
         }
         if assigns.is_empty() && words.is_empty() && redirects.is_empty() {
             // (An alias with empty text is as if the word were not there.)
             return Err(self.unexpected());
         }
-        Ok(self.push_cmd(Command {
+        self.push_cmd(Command {
             span: sp(start, end),
             kind: CommandKind::Simple(SimpleCommand { assigns, words }),
             redirects,
-        }))
+        })
     }
 
     // ---- redirections ----
@@ -2273,6 +2442,7 @@ impl<'a> P<'a> {
                 }
                 let id = HereDocId(self.heredocs.len() as u32);
                 let strip = op == RedirOp::HereDocStrip;
+                let cap = self.heredocs.capacity();
                 self.heredocs.push(HereDoc {
                     delimiter,
                     quoted,
@@ -2286,6 +2456,11 @@ impl<'a> P<'a> {
                     error_subst: None,
                     warnings: Vec::new(),
                 });
+                let moved = self
+                    .meter
+                    .heap()
+                    .map_or(0, |h| heap::heredoc(h, &self.heredocs[id.index()]));
+                self.settle(moved, heap::growth(self.meter.heap(), &self.heredocs, cap))?;
                 self.pending.push(Pending {
                     id,
                     delim,
@@ -2560,12 +2735,15 @@ impl<'a> P<'a> {
                     }
                 }
             };
-            elems.push(ArrayElem {
-                span: sp(es, self.pos),
-                key,
-                append,
-                value,
-            });
+            self.push(
+                &mut elems,
+                ArrayElem {
+                    span: sp(es, self.pos),
+                    key,
+                    append,
+                    value,
+                },
+            )?;
         }
         Ok(ArrayLit {
             span: sp(start, self.pos),
@@ -2931,15 +3109,27 @@ impl<'a> P<'a> {
     /// Reads word parts in `ctx` until its terminator (not consumed) or the end.
     fn parse_parts(&mut self, ctx: Ctx, out: &mut Vec<WordPart>) -> R<()> {
         self.enter()?;
-        let r = self.parse_parts_inner(ctx, out);
+        let mut tally = (out.len(), out.capacity());
+        let r = self.parse_parts_inner(ctx, out, &mut tally);
         self.leave();
-        r
+        r?;
+        let cap = out.capacity();
+        self.tally_parts(out, &mut tally, cap)
     }
 
-    fn parse_parts_inner(&mut self, ctx: Ctx, out: &mut Vec<WordPart>) -> R<()> {
+    fn parse_parts_inner(
+        &mut self,
+        ctx: Ctx,
+        out: &mut Vec<WordPart>,
+        tally: &mut (usize, usize),
+    ) -> R<()> {
         let mut depth = 0u32;
         let dq = ctx.dq();
         while let Some(c) = self.peek() {
+            if self.meter.on() {
+                let cap = out.capacity();
+                self.tally_parts(out, tally, cap)?;
+            }
             let start = self.pos;
             match c {
                 b'\\' => match self.peek_at(1) {
@@ -3287,10 +3477,13 @@ impl<'a> P<'a> {
             let s = self.pos;
             let mut parts = Vec::new();
             self.parse_parts(Ctx::ExtGlob, &mut parts)?;
-            alts.push(Word {
-                span: sp(s, self.pos),
-                parts,
-            });
+            self.push(
+                &mut alts,
+                Word {
+                    span: sp(s, self.pos),
+                    parts,
+                },
+            )?;
             match self.peek() {
                 Some(b'|') => self.pos += 1,
                 Some(b')') => {

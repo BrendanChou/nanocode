@@ -413,9 +413,10 @@ async fn verify(
     } else {
         String::from_utf8_lossy(list).into_owned()
     };
+    let held = ctx.held();
     let mut text = Vec::new();
     let read = match Input::open(ctx, list).await {
-        Ok(input) => input.read_to_end(ctx, &mut text).await,
+        Ok(input) => input.read_to_end(ctx, &mut text, &held).await,
         Err(e) => Err(e),
     };
     if let Err(e) = read {
@@ -555,8 +556,9 @@ pub async fn run_md5(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         out.push(b'\n');
     };
     if p.has(&MD5_SPEC, "passthrough") {
+        let held = ctx.held();
         let mut data = Vec::new();
-        if let Err(e) = ctx.read_to_end(&mut data).await {
+        if let Err(e) = ctx.read_to_end(&mut data, &held).await {
             ctx.error(&format!("stdin: {}", psh_engine::host::error_text(&e)))
                 .await;
             return 1;

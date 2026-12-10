@@ -5,13 +5,81 @@
 //! these builtins only edit and print the table. The work is done by pure functions
 //! that return what to write in order, so stdout and stderr interleave as in bash.
 
+use std::collections::BTreeSet;
+use std::rc::Rc;
+
 use psh_syntax::Aliases;
 
-use crate::state::{R, Vp};
+use crate::sched::{Lease, heap};
+use crate::state::{R, Unwind, Vp};
+
+fn entry(name: &[u8], value: &[u8]) -> usize {
+    heap(name.len()) + heap(value.len()) + 2 * size_of::<Vec<u8>>()
+}
+
+fn sizes(table: &Aliases, names: &BTreeSet<&[u8]>) -> usize {
+    names
+        .iter()
+        .filter_map(|n| table.get(n).map(|v| entry(n, v)))
+        .fold(0, usize::saturating_add)
+}
+
+async fn hold(vp: &mut Vp, need: usize) -> Result<(Rc<Lease>, usize), Unwind> {
+    let unique = !vp.aliases.shared();
+    let lease = match vp.alias_held.take() {
+        Some(l) if unique && Rc::strong_count(&l) == 1 => {
+            let before = l.bytes();
+            if l.grow(need) {
+                return Ok((l, before));
+            }
+            vp.alias_held = Some(l);
+            None
+        }
+        _ => {
+            let before = vp
+                .aliases
+                .iter()
+                .map(|(k, v)| entry(k, v))
+                .fold(0, usize::saturating_add);
+            Lease::of(&vp.core.sched, before.saturating_add(need)).map(|l| (Rc::new(l), before))
+        }
+    };
+    match lease {
+        Some(l) => Ok(l),
+        None => Err(super::eval::refuse(vp).await),
+    }
+}
+
+async fn edit<F: FnOnce(&mut Aliases) -> Outcome>(
+    vp: &mut Vp,
+    names: BTreeSet<&[u8]>,
+    need: usize,
+    f: F,
+) -> Result<Outcome, Unwind> {
+    if names.is_empty() {
+        return Ok(f(&mut vp.aliases));
+    }
+    let (lease, before) = hold(vp, need).await?;
+    let old = sizes(&vp.aliases, &names);
+    let outcome = f(&mut vp.aliases);
+    lease.set(before - old + sizes(&vp.aliases, &names));
+    vp.alias_held = Some(lease);
+    Ok(outcome)
+}
 
 /// `alias [-p] [name[=value] ...]`.
 pub(crate) async fn alias(vp: &mut Vp, args: &[Vec<u8>]) -> R {
-    let mut outcome = alias_args(&mut vp.aliases, &args[1..]);
+    let mut names = BTreeSet::new();
+    let mut need = 0usize;
+    for a in &args[1..] {
+        if let Some(eq) = a.iter().position(|&c| c == b'=')
+            && eq > 0
+        {
+            names.insert(&a[..eq]);
+            need = need.saturating_add(entry(&a[..eq], &a[eq + 1..]));
+        }
+    }
+    let mut outcome = edit(vp, names, need, |t| alias_args(t, &args[1..])).await?;
     if vp.opts.get(crate::options::SetOpt::Posix)
         && !args[1..]
             .iter()
@@ -31,7 +99,11 @@ pub(crate) async fn alias(vp: &mut Vp, args: &[Vec<u8>]) -> R {
 
 /// `unalias [-a] name ...`.
 pub(crate) async fn unalias(vp: &mut Vp, args: &[Vec<u8>]) -> R {
-    let outcome = unalias_args(&mut vp.aliases, &args[1..]);
+    let names = args[1..].iter().map(Vec::as_slice).collect();
+    let outcome = edit(vp, names, 0, |t| unalias_args(t, &args[1..])).await?;
+    if vp.aliases.is_empty() {
+        vp.alias_held = None;
+    }
     emit(vp, "unalias", outcome).await
 }
 

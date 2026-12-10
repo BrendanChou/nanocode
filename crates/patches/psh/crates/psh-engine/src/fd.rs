@@ -75,14 +75,22 @@ impl FdObj {
     }
 
     pub(crate) async fn read_to_end(&self, sched: &Rc<Sched>, out: &mut Vec<u8>) -> io::Result<()> {
+        self.read_into(sched, out, &Lease::new(sched)).await
+    }
+
+    pub(crate) async fn read_into(
+        &self,
+        sched: &Rc<Sched>,
+        out: &mut Vec<u8>,
+        held: &Lease,
+    ) -> io::Result<()> {
         let mut buf = vec![0u8; 16 * 1024];
-        let held = Lease::new(sched);
         loop {
             let n = self.read(&mut buf).await?;
             if n == 0 {
                 return Ok(());
             }
-            if !held.grow(n) {
+            if !held.reserve(out, n) {
                 return Err(io::ErrorKind::OutOfMemory.into());
             }
             sched.charge(n);

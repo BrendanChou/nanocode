@@ -230,6 +230,7 @@ async fn shell(mut sub: Vp, argv: Vec<Vec<u8>>, ignore: Vec<Signal>, caller: Cal
                 Trap {
                     action: Rc::from(&b""[..]),
                     active: true,
+                    held: None,
                 },
             );
         }

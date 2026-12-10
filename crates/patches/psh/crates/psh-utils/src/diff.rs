@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::io;
 
 use psh_engine::host::FileKind;
-use psh_engine::util::UtilCtx;
+use psh_engine::util::{Held, UtilCtx, heap, heap_of};
 
 use crate::common::{self, Input};
 use crate::diff_algo::{self, Change};
@@ -189,9 +189,10 @@ async fn options(ctx: &mut UtilCtx<'_>, p: &Parsed, argv: &[Vec<u8>]) -> Result<
             "exclude" => patterns.push(v.unwrap_or_default().to_vec()),
             "exclude-from" => {
                 let name = v.unwrap_or_default();
+                let held = ctx.held();
                 let mut text = Vec::new();
                 let r = match Input::open(ctx, name).await {
-                    Ok(i) => i.read_to_end(ctx, &mut text).await,
+                    Ok(i) => i.read_to_end(ctx, &mut text, &held).await,
                     Err(e) => Err(e),
                 };
                 if let Err(e) = r {
@@ -355,6 +356,7 @@ struct Text {
     lines: Vec<(usize, usize)>,
     no_newline: bool,
     mtime_ns: i64,
+    _held: Held,
 }
 
 impl Text {
@@ -363,8 +365,8 @@ impl Text {
         &self.data[s..e]
     }
 
-    fn split(data: Vec<u8>, mtime_ns: i64) -> Text {
-        let mut lines = Vec::new();
+    fn split(data: Vec<u8>, mtime_ns: i64, held: Held) -> io::Result<Text> {
+        let mut lines = held.vec(data.iter().filter(|&&b| b == b'\n').count() + 1)?;
         let mut start = 0;
         for (i, &b) in data.iter().enumerate() {
             if b == b'\n' {
@@ -376,16 +378,28 @@ impl Text {
         if no_newline {
             lines.push((start, data.len()));
         }
-        Text {
+        Ok(Text {
             data,
             lines,
             no_newline,
             mtime_ns,
+            _held: held,
+        })
+    }
+
+    fn span(&self, (s, e): (usize, usize)) -> usize {
+        match s < e {
+            true => self.lines[e - 1].1 - self.lines[s].0 + (e - s) * LINE_EXTRA + NO_NEWLINE.len(),
+            false => 0,
         }
     }
 }
 
 type LineIds<'a> = HashMap<(Cow<'a, [u8]>, bool), u32, crate::hasher::SeededState>;
+
+fn id_table(capacity: usize) -> usize {
+    heap(capacity * (size_of::<((Cow<'_, [u8]>, bool), u32)>() + 1))
+}
 
 struct Differ {
     o: Opts,
@@ -397,6 +411,8 @@ const CYAN: &str = "\x1b[36m";
 const RED: &str = "\x1b[31m";
 const GREEN: &str = "\x1b[32m";
 const RESET: &str = "\x1b[0m";
+const NO_NEWLINE: &[u8] = b"\\ No newline at end of file\n";
+const LINE_EXTRA: usize = "! ".len() + GREEN.len() + RESET.len() + "\n".len();
 
 impl Differ {
     fn trouble(&mut self) {
@@ -421,9 +437,10 @@ impl Differ {
             }
         };
         let input = Input::open(ctx, name).await?;
+        let held = ctx.held();
         let mut data = Vec::new();
-        input.read_to_end(ctx, &mut data).await?;
-        Ok(Text::split(data, mtime))
+        input.read_to_end(ctx, &mut data, &held).await?;
+        Text::split(data, mtime, held)
     }
 
     /// The comparison key of a line under -i -w -b --strip-trailing-cr.
@@ -463,15 +480,40 @@ impl Differ {
         Cow::Owned(k)
     }
 
-    fn line_ids<'a>(&self, t: &'a Text, ids: &mut LineIds<'a>) -> Vec<u32> {
-        (0..t.lines.len())
-            .map(|i| {
-                let last = t.no_newline && i + 1 == t.lines.len();
-                let k = (self.key(t.line(i)), last);
-                let next = ids.len() as u32;
-                *ids.entry(k).or_insert(next)
-            })
-            .collect()
+    fn line_ids<'a>(
+        &self,
+        t: &'a Text,
+        ids: &mut LineIds<'a>,
+        held: &Held,
+    ) -> io::Result<Vec<u32>> {
+        let mut out = held.vec(t.lines.len())?;
+        for i in 0..t.lines.len() {
+            let last = t.no_newline && i + 1 == t.lines.len();
+            let k = (self.key(t.line(i)), last);
+            let id = match ids.get(&k) {
+                Some(&id) => id,
+                None => {
+                    let (len, capacity) = (ids.len(), ids.capacity());
+                    let key = match &k.0 {
+                        Cow::Owned(v) => heap_of(v),
+                        Cow::Borrowed(_) => 0,
+                    };
+                    let resize = len == capacity;
+                    let table = match resize {
+                        true => id_table((capacity + 1) * 2),
+                        false => 0,
+                    };
+                    held.grow(key + table)?;
+                    ids.insert(k, len as u32);
+                    if resize {
+                        held.release(id_table(capacity));
+                    }
+                    len as u32
+                }
+            };
+            out.push(id);
+        }
+        Ok(out)
     }
 
     fn ignorable_line(&self, line: &[u8]) -> bool {
@@ -528,18 +570,22 @@ impl Differ {
             }
         }
         if a == b"-" && b == b"-" {
-            texts[1] = texts[0]
-                .as_ref()
-                .map(|t| Text::split(t.data.clone(), t.mtime_ns));
+            texts[1] = match &texts[0] {
+                Some(t) => {
+                    let held = ctx.held();
+                    Some(Text::split(held.copy(&t.data)?, t.mtime_ns, held)?)
+                }
+                None => None,
+            };
         }
-        let tb = texts
-            .pop()
-            .unwrap()
-            .unwrap_or_else(|| Text::split(Vec::new(), 0));
-        let ta = texts
-            .pop()
-            .unwrap()
-            .unwrap_or_else(|| Text::split(Vec::new(), 0));
+        let tb = match texts.pop().unwrap() {
+            Some(t) => t,
+            None => Text::split(Vec::new(), 0, ctx.held())?,
+        };
+        let ta = match texts.pop().unwrap() {
+            Some(t) => t,
+            None => Text::split(Vec::new(), 0, ctx.held())?,
+        };
         if ta.data == tb.data {
             if self.o.report_same {
                 let msg = format!(
@@ -569,21 +615,24 @@ impl Differ {
             return ctx.write(msg.as_bytes()).await;
         }
         // Line ids: equal keys, and the missing newline of a last line counts.
+        let held = ctx.held();
         let mut ids = LineIds::default();
-        let sa = self.line_ids(&ta, &mut ids);
-        let sb = self.line_ids(&tb, &mut ids);
+        let sa = self.line_ids(&ta, &mut ids, &held)?;
+        let sb = self.line_ids(&tb, &mut ids, &held)?;
         ctx.check().await;
-        let changes = diff_algo::diff(&sa, &sb);
-        let shown_flags: Vec<bool> = changes
-            .iter()
-            .map(|c| !self.ignorable(&ta, &tb, c))
-            .collect();
-        let shown: Vec<Change> = changes
-            .iter()
-            .zip(&shown_flags)
-            .filter(|(_, s)| **s)
-            .map(|(c, _)| *c)
-            .collect();
+        let base = held.bytes();
+        let changes = diff_algo::diff(&sa, &sb, &held)?;
+        held.set(base + heap_of(&changes))?;
+        let mut shown_flags = held.vec(changes.len())?;
+        shown_flags.extend(changes.iter().map(|c| !self.ignorable(&ta, &tb, c)));
+        let mut shown = held.vec(shown_flags.iter().filter(|s| **s).count())?;
+        shown.extend(
+            changes
+                .iter()
+                .zip(&shown_flags)
+                .filter(|(_, s)| **s)
+                .map(|(c, _)| *c),
+        );
         if shown.is_empty() {
             if self.o.report_same {
                 let msg = format!(
@@ -614,7 +663,16 @@ impl Differ {
             out.push(b'\n');
         }
         match self.o.style {
-            Style::Normal => self.normal(&mut out, &ta, &tb, &shown),
+            Style::Normal => {
+                for c in &shown {
+                    held.reserve(&mut out, ta.span(c.a) + tb.span(c.b))?;
+                    let counted = heap_of(&out);
+                    self.normal(&mut out, &ta, &tb, std::slice::from_ref(c));
+                    held.grow(heap_of(&out) - counted)?;
+                    ctx.write(&out).await?;
+                    out.clear();
+                }
+            }
             Style::Unified(n) | Style::Context(n) => {
                 let unified = matches!(self.o.style, Style::Unified(_));
                 let (h1, h2) = if unified {
@@ -629,17 +687,31 @@ impl Differ {
                         o.extend_from_slice(&label);
                     });
                 }
+                held.grow(heap(
+                    shown.len()
+                        * (size_of::<Hunk>() + size_of::<Change>() + size_of::<(usize, usize)>()),
+                ))?;
                 for hunk in hunks(&changes, &shown_flags, n, ta.lines.len(), tb.lines.len()) {
+                    held.reserve(&mut out, ta.span(hunk.a) + tb.span(hunk.b))?;
+                    let counted = heap_of(&out);
                     if unified {
                         self.unified(&mut out, &ta, &tb, &hunk);
                     } else {
                         self.context(&mut out, &ta, &tb, &hunk);
                     }
+                    held.grow(heap_of(&out) - counted)?;
+                    ctx.write(&out).await?;
+                    out.clear();
                 }
             }
-            Style::Side => self.side(&mut out, &ta, &tb, &changes),
+            Style::Side => {
+                let counted = heap_of(&out);
+                self.side(&mut out, &ta, &tb, &changes);
+                held.grow(heap_of(&out) - counted)?;
+                ctx.write(&out).await?;
+            }
         }
-        ctx.write(&out).await
+        Ok(())
     }
 
     /// Whether lines compare other than by bytes (then `-q` must diff to know).
@@ -671,7 +743,7 @@ impl Differ {
             o.extend_from_slice(t.line(i));
         });
         if t.no_newline && i + 1 == t.lines.len() {
-            out.extend_from_slice(b"\\ No newline at end of file\n");
+            out.extend_from_slice(NO_NEWLINE);
         }
     }
 

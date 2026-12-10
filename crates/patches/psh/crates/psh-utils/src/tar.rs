@@ -479,9 +479,10 @@ impl Tar<'_, '_> {
                     }
                 }
                 FileKind::File => {
+                    let held = self.ctx.held();
                     let mut data = Vec::new();
                     let read = match Input::open(self.ctx, &disk).await {
-                        Ok(input) => input.read_to_end(self.ctx, &mut data).await,
+                        Ok(input) => input.read_to_end(self.ctx, &mut data, &held).await,
                         Err(e) => Err(e),
                     };
                     if let Err(e) = read {
@@ -522,9 +523,10 @@ impl Tar<'_, '_> {
                 return 2;
             }
             let name = self.o.file.clone().unwrap_or_default();
+            let held = self.ctx.held();
             let mut data = Vec::new();
             if let Ok(input) = Input::open(self.ctx, &name).await {
-                let _ = input.read_to_end(self.ctx, &mut data).await;
+                let _ = input.read_to_end(self.ctx, &mut data, &held).await;
             }
             if !data.is_empty() {
                 match members(&data) {
@@ -894,9 +896,10 @@ impl Tar<'_, '_> {
         self.lines_to_stderr = extract && self.o.to_stdout;
         let name = self.o.file.clone().unwrap_or_else(|| b"-".to_vec());
         let shown = String::from_utf8_lossy(&name).into_owned();
+        let held = self.ctx.held();
         let mut data = Vec::new();
         let read = match Input::open(self.ctx, &name).await {
-            Ok(input) => input.read_to_end(self.ctx, &mut data).await,
+            Ok(input) => input.read_to_end(self.ctx, &mut data, &held).await,
             Err(e) => Err(e),
         };
         if let Err(e) = read {
@@ -1207,9 +1210,10 @@ impl Tar<'_, '_> {
                         join(&dir, &source)
                     };
                     if self.ctx.hard_link(&source, &path).await.is_err() {
+                        let held = self.ctx.held();
                         let mut copy = Vec::new();
                         let read = match Input::open(self.ctx, &source).await {
-                            Ok(input) => input.read_to_end(self.ctx, &mut copy).await,
+                            Ok(input) => input.read_to_end(self.ctx, &mut copy, &held).await,
                             Err(e) => Err(e),
                         };
                         let written = match read {

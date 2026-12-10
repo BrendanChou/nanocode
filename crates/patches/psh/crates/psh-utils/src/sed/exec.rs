@@ -6,7 +6,7 @@ use std::io;
 use std::rc::Rc;
 
 use psh_engine::host::{OpenOptions, error_text};
-use psh_engine::util::{ShellIo, ShellStdio, UtilCtx, UtilFile};
+use psh_engine::util::{Held, ShellIo, ShellStdio, UtilCtx, UtilFile, heap_of};
 use psh_regex::{ExecOptions, Regex};
 
 use super::compile::{Addr, Addr2, CaseOp, Kind, Program, Repl, Subst, char_len};
@@ -147,7 +147,12 @@ impl Reader {
     }
 
     /// The next line, in `text` (a buffer to reuse; cleared first).
-    pub async fn next_line(&mut self, ctx: &mut UtilCtx<'_>, mut text: Vec<u8>) -> Option<Line> {
+    pub async fn next_line(
+        &mut self,
+        ctx: &mut UtilCtx<'_>,
+        mut text: Vec<u8>,
+        held: &Held,
+    ) -> Option<Line> {
         if !self.fill(ctx).await {
             return None;
         }
@@ -155,8 +160,15 @@ impl Reader {
         text.clear();
         loop {
             let rest = &self.buf[self.start..];
-            if let Some(i) = memchr::memchr(self.delim, rest) {
-                text.extend_from_slice(&rest[..i]);
+            let end = memchr::memchr(self.delim, rest);
+            if held
+                .extend(&mut text, &rest[..end.unwrap_or(rest.len())])
+                .is_err()
+            {
+                self.fatal = true;
+                return None;
+            }
+            if let Some(i) = end {
                 self.start += i + 1;
                 return Some(Line {
                     text,
@@ -164,7 +176,6 @@ impl Reader {
                     name,
                 });
             }
-            text.extend_from_slice(rest);
             self.start = self.buf.len();
             if self.eof {
                 break;
@@ -252,6 +263,7 @@ struct RangeState {
 
 /// The persistent part of a run: hold space, `w`/`R` files, the last regex.
 pub struct State {
+    held: Held,
     hold: Vec<u8>,
     hold_nl: bool,
     last_re: Option<Rc<Regex>>,
@@ -285,6 +297,7 @@ impl State {
             }
         }
         Ok(State {
+            held: ctx.held(),
             hold: Vec::new(),
             hold_nl: true,
             last_re: None,
@@ -427,7 +440,7 @@ impl<'p> Run<'p> {
             }
             if !restart {
                 let spare = std::mem::take(&mut self.spare);
-                let Some(line) = reader.next_line(ctx, spare).await else {
+                let Some(line) = reader.next_line(ctx, spare, &st.held).await else {
                     break;
                 };
                 self.load(line);
@@ -452,7 +465,11 @@ impl<'p> Run<'p> {
                     };
                     continue;
                 }
-                match self.exec(ctx, st, reader, pc).await {
+                let done = self.exec(ctx, st, reader, pc).await;
+                if self.settle(st).is_err() {
+                    return End::Fail(4);
+                }
+                match done {
                     Ok(Flow::Next) => pc += 1,
                     Ok(Flow::Jump(t)) => pc = t,
                     Ok(f) => break f,
@@ -583,6 +600,16 @@ impl<'p> Run<'p> {
         Ok(())
     }
 
+    fn settle(&self, st: &State) -> io::Result<()> {
+        st.held.set(
+            heap_of(&self.ps)
+                + heap_of(&self.spare)
+                + heap_of(&self.scratch)
+                + heap_of(&self.out.buf)
+                + heap_of(&st.hold),
+        )
+    }
+
     fn load(&mut self, line: Line) {
         self.spare = std::mem::replace(&mut self.ps, line.text);
         self.ps_nl = line.nl;
@@ -654,12 +681,13 @@ impl<'p> Run<'p> {
                 Append::Text(t) => self.emit_text(&t),
                 Append::Line(t) => self.emit_text(&t),
                 Append::File(name) => {
+                    let held = ctx.held();
                     let mut data = Vec::new();
                     let ok = if name == b"/dev/stdin" {
-                        ctx.read_to_end(&mut data).await.is_ok()
+                        ctx.read_to_end(&mut data, &held).await.is_ok()
                     } else {
                         match ctx.open(&name, OpenOptions::read()).await {
-                            Ok(f) => f.read_to_end(&mut data).await.is_ok(),
+                            Ok(f) => f.read_to_end(&mut data, &held).await.is_ok(),
                             Err(_) => false,
                         }
                     };
@@ -909,22 +937,30 @@ impl<'p> Run<'p> {
                 }
             },
             Kind::Get => {
-                self.ps = st.hold.clone();
+                self.ps.clear();
+                st.held.extend(&mut self.ps, &st.hold).map_err(|_| 4)?;
                 self.ps_nl = st.hold_nl;
                 Flow::Next
             }
             Kind::GetAppend => {
+                st.held
+                    .reserve(&mut self.ps, 1 + st.hold.len())
+                    .map_err(|_| 4)?;
                 self.ps.push(nl);
                 self.ps.extend_from_slice(&st.hold);
                 self.ps_nl = st.hold_nl;
                 Flow::Next
             }
             Kind::Hold => {
-                st.hold = self.ps.clone();
+                st.hold.clear();
+                st.held.extend(&mut st.hold, &self.ps).map_err(|_| 4)?;
                 st.hold_nl = self.ps_nl;
                 Flow::Next
             }
             Kind::HoldAppend => {
+                st.held
+                    .reserve(&mut st.hold, 1 + self.ps.len())
+                    .map_err(|_| 4)?;
                 st.hold.push(nl);
                 st.hold.extend_from_slice(&self.ps);
                 st.hold_nl = self.ps_nl;
@@ -961,7 +997,7 @@ impl<'p> Run<'p> {
                 }
                 self.flush_appends(ctx).await;
                 self.drain(ctx).await?;
-                match reader.next_line(ctx, Vec::new()).await {
+                match reader.next_line(ctx, Vec::new(), &st.held).await {
                     Some(line) => {
                         self.load(line);
                         Flow::Next
@@ -978,9 +1014,13 @@ impl<'p> Run<'p> {
                 }
                 self.flush_appends(ctx).await;
                 self.drain(ctx).await?;
-                match reader.next_line(ctx, Vec::new()).await {
+                match reader.next_line(ctx, Vec::new(), &st.held).await {
                     Some(line) => {
                         let mut ps = std::mem::take(&mut self.ps);
+                        if st.held.reserve(&mut ps, 1 + line.text.len()).is_err() {
+                            self.ps = ps;
+                            return Err(4);
+                        }
                         ps.push(nl);
                         ps.extend_from_slice(&line.text);
                         self.load(line);
@@ -1107,6 +1147,10 @@ impl<'p> Run<'p> {
         };
         let mut out = std::mem::take(&mut self.scratch);
         out.clear();
+        if st.held.reserve(&mut out, self.ps.len()).is_err() {
+            self.scratch = out;
+            return Err(4);
+        }
         if replace_into(&re, None, s, &self.ps, self.set.utf8, &mut out) {
             self.scratch = std::mem::replace(&mut self.ps, out);
             Ok(true)
@@ -1126,9 +1170,10 @@ async fn shell_output(ctx: &mut UtilCtx<'_>, script: &[u8], chomp: bool) -> Vec<
     };
     let mut child = ctx.spawn_shell(script, stdio).await;
     child.stdin = None;
+    let held = ctx.held();
     let mut out = Vec::new();
     if let Some(f) = child.stdout.take() {
-        let _ = f.read_to_end(&mut out).await;
+        let _ = f.read_to_end(&mut out, &held).await;
     }
     child.wait().await;
     if chomp && out.last() == Some(&b'\n') {

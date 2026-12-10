@@ -402,8 +402,9 @@ fn factors(n: u64, out: &mut Vec<u64>) {
 pub async fn factor(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     let mut words: Vec<Vec<u8>> = argv[1..].iter().filter(|a| *a != b"--").cloned().collect();
     if words.is_empty() {
+        let held = ctx.held();
         let mut data = Vec::new();
-        if let Err(e) = ctx.read_to_end(&mut data).await {
+        if let Err(e) = ctx.read_to_end(&mut data, &held).await {
             ctx.error(&format!("read error: {}", error_text(&e))).await;
             return 1;
         }
@@ -507,8 +508,9 @@ pub async fn envsubst(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         }
         return emit(ctx, &out).await;
     }
+    let held = ctx.held();
     let mut data = Vec::new();
-    if let Err(e) = ctx.read_to_end(&mut data).await {
+    if let Err(e) = ctx.read_to_end(&mut data, &held).await {
         ctx.error(&format!(
             "error while reading \"standard input\": {}",
             error_text(&e)
@@ -608,10 +610,11 @@ pub async fn truncate(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         if existing.is_none() && no_create {
             continue;
         }
+        let held = ctx.held();
         let mut data = Vec::new();
         if existing.is_some() {
             let read = match Input::open(ctx, name).await {
-                Ok(input) => input.read_to_end(ctx, &mut data).await,
+                Ok(input) => input.read_to_end(ctx, &mut data, &held).await,
                 Err(e) => Err(e),
             };
             if let Err(e) = read {
@@ -665,8 +668,9 @@ pub async fn sponge(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             _ => target = Some(arg.clone()),
         }
     }
+    let held = ctx.held();
     let mut data = Vec::new();
-    if let Err(e) = ctx.read_to_end(&mut data).await {
+    if let Err(e) = ctx.read_to_end(&mut data, &held).await {
         ctx.error(&format!("read error: {}", error_text(&e))).await;
         return 1;
     }

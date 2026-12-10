@@ -4,7 +4,7 @@
 use std::io;
 use std::rc::Rc;
 
-use psh_engine::util::{ShellChild, UtilCtx, UtilFile};
+use psh_engine::util::{Held, ShellChild, UtilCtx, UtilFile};
 use psh_regex::{ExecOptions, Regex};
 
 /// How RS separates records.
@@ -33,6 +33,7 @@ pub struct RecordReader {
     buf: Vec<u8>,
     pos: usize,
     eof: bool,
+    held: Option<Held>,
     /// The terminator given last: the next record shares it while RS finds the same.
     rt: Rc<[u8]>,
 }
@@ -44,6 +45,7 @@ impl RecordReader {
             buf: Vec::new(),
             pos: 0,
             eof: false,
+            held: None,
             rt: Rc::from(&b""[..]),
         }
     }
@@ -58,6 +60,9 @@ impl RecordReader {
             self.pos = 0;
         }
         let old = self.buf.len();
+        self.held
+            .get_or_insert_with(|| ctx.held())
+            .reserve(&mut self.buf, CHUNK)?;
         self.buf.resize(old + CHUNK, 0);
         let r = match &mut self.src {
             Src::Stdin => ctx.read(&mut self.buf[old..]).await,
@@ -85,13 +90,13 @@ impl RecordReader {
 
     /// [`Self::read`] for a record that ends within what is already read, when RS is
     /// one byte: there is nothing to wait for, so no future is made for the record.
-    pub fn buffered(&mut self, rs: &Rs, rec: &mut Vec<u8>) -> Option<Rc<[u8]>> {
+    pub fn buffered(&mut self, rs: &Rs, rec: &mut Vec<u8>, held: &Held) -> Option<Rc<[u8]>> {
         let Rs::Byte(sep) = rs else {
             return None;
         };
         let at = self.pos + memchr::memchr(*sep, &self.buf[self.pos..])?;
         rec.clear();
-        rec.extend_from_slice(&self.buf[self.pos..at]);
+        held.extend(rec, &self.buf[self.pos..at]).ok()?;
         self.pos = at + 1;
         if !matches!(&*self.rt, [had] if had == sep) {
             self.rt = Rc::from(&[*sep][..]);
@@ -107,13 +112,14 @@ impl RecordReader {
         ctx: &mut UtilCtx<'_>,
         rs: &Rs,
         rec: &mut Vec<u8>,
+        held: &Held,
     ) -> io::Result<Option<Rc<[u8]>>> {
         rec.clear();
         match rs {
-            Rs::Byte(b) => self.read_seq(ctx, &[*b], rec).await,
-            Rs::Seq(s) => self.read_seq(ctx, s, rec).await,
-            Rs::Paragraph => self.read_paragraph(ctx, rec).await,
-            Rs::Regex(re) => self.read_regex(ctx, re, rec).await,
+            Rs::Byte(b) => self.read_seq(ctx, &[*b], rec, held).await,
+            Rs::Seq(s) => self.read_seq(ctx, s, rec, held).await,
+            Rs::Paragraph => self.read_paragraph(ctx, rec, held).await,
+            Rs::Regex(re) => self.read_regex(ctx, re, rec, held).await,
         }
     }
 
@@ -122,6 +128,7 @@ impl RecordReader {
         ctx: &mut UtilCtx<'_>,
         sep: &[u8],
         rec: &mut Vec<u8>,
+        held: &Held,
     ) -> io::Result<Option<Rc<[u8]>>> {
         let mut searched = self.pos;
         loop {
@@ -133,7 +140,7 @@ impl RecordReader {
             };
             if let Some(i) = found {
                 let at = searched + i;
-                rec.extend_from_slice(&self.buf[self.pos..at]);
+                held.extend(rec, &self.buf[self.pos..at])?;
                 self.pos = at + sep.len();
                 // One byte against one byte needs no call.
                 let same = match (&*self.rt, sep) {
@@ -149,7 +156,7 @@ impl RecordReader {
             let base = self.pos;
             if !self.fill(ctx).await? {
                 if self.pos < self.buf.len() {
-                    rec.extend_from_slice(&self.buf[self.pos..]);
+                    held.extend(rec, &self.buf[self.pos..])?;
                     self.pos = self.buf.len();
                     return Ok(Some(Rc::from(&b""[..])));
                 }
@@ -164,6 +171,7 @@ impl RecordReader {
         &mut self,
         ctx: &mut UtilCtx<'_>,
         rec: &mut Vec<u8>,
+        held: &Held,
     ) -> io::Result<Option<Rc<[u8]>>> {
         // Leading newlines are skipped.
         loop {
@@ -201,7 +209,7 @@ impl RecordReader {
                     }
                 }
                 let at = searched + i;
-                rec.extend_from_slice(&self.buf[self.pos..at]);
+                held.extend(rec, &self.buf[self.pos..at])?;
                 let rt = Rc::from(&self.buf[at..end]);
                 self.pos = end;
                 return Ok(Some(rt));
@@ -209,7 +217,7 @@ impl RecordReader {
             searched = self.buf.len().saturating_sub(1).max(self.pos);
             let base = self.pos;
             if !self.fill(ctx).await? {
-                rec.extend_from_slice(&self.buf[self.pos..]);
+                held.extend(rec, &self.buf[self.pos..])?;
                 self.pos = self.buf.len();
                 let mut rt = Vec::new();
                 while rec.last() == Some(&b'\n') {
@@ -227,6 +235,7 @@ impl RecordReader {
         ctx: &mut UtilCtx<'_>,
         re: &Regex,
         rec: &mut Vec<u8>,
+        held: &Held,
     ) -> io::Result<Option<Rc<[u8]>>> {
         loop {
             let hay = &self.buf[self.pos..];
@@ -235,7 +244,7 @@ impl RecordReader {
             match m {
                 // A match that reaches the end of the data may grow with more input.
                 Some((s, e)) if self.pos + e < self.buf.len() || self.eof => {
-                    rec.extend_from_slice(&hay[..s]);
+                    held.extend(rec, &hay[..s])?;
                     let rt = Rc::from(&hay[s..e]);
                     self.pos += e;
                     return Ok(Some(rt));
@@ -247,13 +256,13 @@ impl RecordReader {
                     .map(|(s, e)| (s - self.pos, e - self.pos))
                 {
                     let hay = &self.buf[self.pos..];
-                    rec.extend_from_slice(&hay[..s]);
+                    held.extend(rec, &hay[..s])?;
                     let rt = Rc::from(&hay[s..e]);
                     self.pos += e;
                     return Ok(Some(rt));
                 }
                 if self.pos < self.buf.len() {
-                    rec.extend_from_slice(&self.buf[self.pos..]);
+                    held.extend(rec, &self.buf[self.pos..])?;
                     self.pos = self.buf.len();
                     return Ok(Some(Rc::from(&b""[..])));
                 }

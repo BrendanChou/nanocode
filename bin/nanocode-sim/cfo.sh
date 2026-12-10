@@ -164,6 +164,8 @@ default_table='
 2 capture_twice pass --scenario capture --twice
 1 shell_stop pass --scenario shell_stop
 1 canary_shell_stop_credits_attempt canary --scenario shell_stop --mutation credit_attempt
+1 shell_memory pass --scenario shell_memory
+1 canary_shell_memory_own_budget canary --scenario shell_memory --mutation own_budget
 1 canary_ack_buffered_admission canary --scenario turns --policy turnlog --mutation ack_buffered_admission
 1 canary_ack_buffered_result canary --scenario turns --policy turnlog --mutation ack_buffered_result
 # archive_drops_events: TurnLog-only (--policy turnlog); GateLog is the only durability design.

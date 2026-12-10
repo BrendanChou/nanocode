@@ -2,6 +2,7 @@
 //! consumed; conversions `d i o u x X c s b q f F e E g G a A %`.
 
 use crate::escape::{Dialect, decode};
+use crate::sched::heap;
 use crate::state::{R, Vp, is_name};
 
 use super::ldouble::{self, Ld};
@@ -80,6 +81,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         counts: Vec::new(),
         lost: 0,
         room: 0,
+        space: 0,
         starved: None,
     };
     // bash reports a pass's errors as they happen and writes its output at the end of
@@ -96,6 +98,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         f.room = granted
             .max(sched.budget() as usize)
             .min(usize::try_from(sched.headroom()).unwrap_or(usize::MAX));
+        f.space = usize::try_from(sched.headroom()).unwrap_or(usize::MAX);
         f.run(format);
         if let Some(need) = f.starved.take() {
             f.next = before;
@@ -105,6 +108,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             f.counts.clear();
             f.failed = false;
             f.stop = false;
+            held.set(heap(f.out.capacity()));
             sched.charge(need);
             let room = crate::sched::Lease::of(&sched, need);
             crate::sched::checkpoint(&sched).await;
@@ -113,7 +117,7 @@ pub(super) async fn printf(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             continue;
         }
         sched.charge(f.out.len() - f.pass_start);
-        held.set(f.out.len());
+        held.set(heap(f.out.capacity()));
         status |= i32::from(std::mem::take(&mut f.failed));
         for e in std::mem::take(&mut f.errors) {
             vp.error(&format!("printf: {e}")).await;
@@ -254,6 +258,7 @@ struct Formatter<'a> {
     /// `%n`'s assignments: the name and the bytes this pass wrote before it.
     counts: Vec<(Vec<u8>, usize)>,
     room: usize,
+    space: usize,
     starved: Option<usize>,
 }
 
@@ -584,6 +589,21 @@ impl Formatter<'_> {
         self.pad(&body, spec, false);
     }
 
+    fn grow(&mut self, more: usize, extra: usize) -> bool {
+        let cap = self.out.capacity();
+        let need = self.out.len() + more;
+        let new = if need <= cap { cap } else { need.max(cap * 2) };
+        let cost = heap(new) - heap(cap);
+        if cost + extra > self.space {
+            self.starved = Some(cost + extra);
+            self.stop = true;
+            return false;
+        }
+        self.space -= cost;
+        self.out.reserve_exact(new - self.out.len());
+        true
+    }
+
     fn pad(&mut self, body: &[u8], spec: &Spec, numeric: bool) {
         if spec.width_min {
             // bash pads %b, %q, %Q and %(...)T itself and gives no padding; the rest
@@ -601,6 +621,9 @@ impl Formatter<'_> {
             return;
         }
         let w = spec.width.unwrap_or(0);
+        if !self.grow(body.len().max(w), 0) {
+            return;
+        }
         if body.len() >= w {
             self.out.extend_from_slice(body);
             return;
@@ -629,6 +652,10 @@ impl Formatter<'_> {
     fn convert(&mut self, conv: u8, spec: &Spec) {
         match conv {
             b's' | b'b' | b'q' | b'Q' => {
+                let more = self.args.get(self.next).map_or(0, Vec::len);
+                if !self.grow(more, heap(more)) {
+                    return;
+                }
                 let mut a = self.arg().map(<[u8]>::to_vec).unwrap_or_default();
                 // `%Q` (bash 5.2): a precision of digits cuts the argument before it
                 // is quoted and the quoted text is printed whole; a bare `.` prints

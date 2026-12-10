@@ -598,9 +598,10 @@ fn lines_of(text: &[u8]) -> Vec<Vec<u8>> {
 
 /// A file's contents, or stdin's for `-`.
 async fn read_input(ctx: &mut UtilCtx<'_>, path: &[u8]) -> std::io::Result<Vec<u8>> {
+    let held = ctx.held();
     let mut out = Vec::new();
     if path == b"-" {
-        ctx.read_to_end(&mut out).await?;
+        ctx.read_to_end(&mut out, &held).await?;
         return Ok(out);
     }
     if let Ok(m) = ctx.stat(path, true).await
@@ -612,7 +613,7 @@ async fn read_input(ctx: &mut UtilCtx<'_>, path: &[u8]) -> std::io::Result<Vec<u
         ));
     }
     let f = ctx.open(path, OpenOptions::read()).await?;
-    f.read_to_end(&mut out).await?;
+    f.read_to_end(&mut out, &held).await?;
     Ok(out)
 }
 

@@ -336,6 +336,8 @@ impl Shell {
             foreign_env: Rc::new(foreign),
             arg0: b"psh".to_vec(),
             args: Vec::new(),
+            args_held: sched::Lease::new(&core.sched),
+            frames_held: sched::Lease::new(&core.sched),
             cwd: cfg.cwd,
             fds,
             status: 0,
@@ -361,6 +363,7 @@ impl Shell {
             stage_gate: None,
             time_subshell: None,
             last_args: Vec::new(),
+            last_held: sched::Lease::new(&core.sched),
             subshell_level: 0,
             arith_unbound: false,
             arith_syntax: false,
@@ -372,6 +375,7 @@ impl Shell {
             shell_pid: Some(cfg.host.pid()),
             script_args: Vec::new(),
             aliases: psh_syntax::Aliases::new(),
+            alias_held: None,
             expand_aliases: false,
             calls: Vec::new(),
             hash: Default::default(),
@@ -483,6 +487,8 @@ impl Shell {
         vp.arg0 = script.arg0;
         vp.script_args = script.args.clone();
         vp.args = script.args;
+        vp.args_held
+            .set(state::args_bytes(vp.args.capacity(), &vp.args));
         vp.opts.dash_c = script.dash_c;
         builtins::apply_invocation_options(&mut vp, &script.options);
         builtins::trap::update_wants(&vp);
@@ -942,6 +948,7 @@ async fn import_functions(vp: &mut Vp) {
             line_base: 0,
             arith: Default::default(),
             flat: Default::default(),
+            _held: None,
         });
         if matches!(exec::run_list(vp, &code, root).await, Ok(0)) {
             imported.push(i);
@@ -978,19 +985,33 @@ fn defines(ast: &psh_syntax::Ast, name: &str) -> bool {
 
 /// Parses and runs the script one top-level line at a time.
 async fn run_script_lines(mut vp: Vp, source: Vec<u8>) -> (i32, Vp) {
+    let lines_held = builtins::eval::line_bytes(&source);
+    let Some(held) = sched::Lease::of(&vp.core.sched, lines_held + sched::heap(source.len()))
+    else {
+        let st = builtins::eval::refuse(&vp).await.status(1);
+        return (st, vp);
+    };
     let lines = Rc::new(LineIndex::from_bytes(&source));
     let mut parser = Parser::from_bytes(&source, Options::default());
+    held.set(lines_held + parser.heap_bytes(sched::heap));
+    let held = Rc::new(held);
     loop {
         // Bash expands aliases while it reads each line, with the table it has then.
         parser.set_aliases(vp.expand_aliases.then_some(&vp.aliases));
         // `shopt -s extglob` takes effect from the next line on, as in bash (D1043).
         parser.set_options(options::parser_options(&vp.opts));
+        parser.set_budget(builtins::eval::budget(&vp));
         let start = parser.offset();
         let Some(chunk) = parser.next_chunk() else {
             break;
         };
+        held.set(lines_held + parser.heap_bytes(sched::heap));
+        let kept = chunk
+            .as_ref()
+            .map_or(0, |ast| parser.chunk_bytes(ast, sched::heap));
         let end = parser.offset().min(source.len());
-        if let Some(st) = run_chunk(&mut vp, chunk, &source, &lines, start..end).await {
+        let lines = (&lines, kept, &held);
+        if let Some(st) = run_chunk(&mut vp, chunk, &source, lines, start..end).await {
             return (st, vp);
         }
     }
@@ -1024,6 +1045,7 @@ async fn run_stdin_lines(mut vp: Vp) -> (i32, Vp) {
         buf.extend_from_slice(&text);
         let mut parser = Parser::from_bytes(&buf, options::parser_options(&vp.opts));
         parser.set_aliases(vp.expand_aliases.then_some(&vp.aliases));
+        parser.set_budget(builtins::eval::budget(&vp));
         let chunk = parser.next_chunk();
         // The input so far ends inside a command: a construct the parser calls
         // incomplete, an error at the very end (`[[ (` before its newline), a
@@ -1064,7 +1086,11 @@ async fn run_stdin_lines(mut vp: Vp) -> (i32, Vp) {
         };
         let end = parser.offset().min(buf.len());
         let lines = Rc::new(LineIndex::from_bytes(&buf));
-        if let Some(st) = run_chunk(&mut vp, chunk, &buf, &lines, base..end).await {
+        let kept = chunk
+            .as_ref()
+            .map_or(0, |ast| parser.chunk_bytes(ast, sched::heap));
+        let held = Rc::new(sched::Lease::new(&vp.core.sched));
+        if let Some(st) = run_chunk(&mut vp, chunk, &buf, (&lines, kept, &held), base..end).await {
             return (st, vp);
         }
         let used = end - base;
@@ -1208,9 +1234,17 @@ async fn run_chunk(
     vp: &mut Vp,
     chunk: Result<psh_syntax::Ast, psh_syntax::ParseError>,
     source: &[u8],
-    lines: &Rc<LineIndex>,
+    (lines, kept, held): (&Rc<LineIndex>, usize, &Rc<sched::Lease>),
     echo: std::ops::Range<usize>,
 ) -> Option<i32> {
+    if let Err(e) = &chunk
+        && e.memory.is_some()
+    {
+        return Some(builtins::eval::refuse(vp).await.status(1));
+    }
+    let Some(kept) = sched::Lease::of(&vp.core.sched, kept) else {
+        return Some(builtins::eval::refuse(vp).await.status(1));
+    };
     crate::arith::gate(&vp.core, source.get(echo.clone()).unwrap_or(source));
     // `set -v`: the input is echoed as it is read.
     if vp.opts.get(options::SetOpt::Verbose) {
@@ -1239,6 +1273,7 @@ async fn run_chunk(
                 line_base: 0,
                 arith: Default::default(),
                 flat: Default::default(),
+                _held: Some((kept, held.clone())),
             });
             match exec::run_list(vp, &code, root).await {
                 Ok(s) => {

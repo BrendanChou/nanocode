@@ -222,9 +222,10 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         instants.push(Some(t));
         date_operand = None;
     } else if let Some(file) = p.last(&SPEC, "file") {
+        let held = ctx.held();
         let mut text = Vec::new();
         let read = match common::Input::open(ctx, file).await {
-            Ok(input) => input.read_to_end(ctx, &mut text).await,
+            Ok(input) => input.read_to_end(ctx, &mut text, &held).await,
             Err(e) => Err(e),
         };
         if let Err(e) = read {

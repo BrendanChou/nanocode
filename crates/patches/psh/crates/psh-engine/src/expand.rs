@@ -16,7 +16,7 @@ use psh_syntax::{
 use crate::exec;
 use crate::options::{SetOpt, Shopt};
 use crate::pattern::{self, Pattern, ReplaceMode};
-use crate::sched::{Lease, LocalBoxFuture};
+use crate::sched::{Lease, LocalBoxFuture, heap};
 use crate::state::{Code, Unwind, Vp, is_name};
 
 /// One field under construction.
@@ -43,6 +43,7 @@ enum Pending {
 /// The fields of the words being expanded.
 pub(crate) struct Fields {
     lease: Lease,
+    held: usize,
     pub out: Vec<Field>,
     cur: Field,
     pending: Pending,
@@ -105,6 +106,7 @@ impl Fields {
         }
         Fields {
             lease: Lease::new(&vp.core.sched),
+            held: 0,
             out: Vec::new(),
             cur: Field::default(),
             pending: Pending::None,
@@ -122,38 +124,69 @@ impl Fields {
         }
     }
 
-    fn hold(&self, len: usize) -> bool {
-        match self.text_only {
-            true => self.lease.grow(len),
-            false => self.lease.grow(len.saturating_mul(2)),
+    fn hold(&mut self, len: usize) -> bool {
+        let len = match self.text_only {
+            true => len,
+            false => len.saturating_mul(2),
+        };
+        if !self.lease.grow(len) {
+            return false;
         }
+        self.held += len;
+        true
     }
 
-    fn push_cur(&mut self) {
+    fn counted(&mut self) {
+        let now = heap(self.cur.text.capacity()) + heap(self.cur.pat.capacity());
+        let was = std::mem::replace(&mut self.held, now);
+        self.lease.set(self.lease.bytes() - was + now);
+    }
+
+    fn drop_cur(&mut self) {
+        self.cur = Field::default();
+        let was = std::mem::take(&mut self.held);
+        self.lease.set(self.lease.bytes() - was);
+    }
+
+    fn push_cur(&mut self) -> bool {
         let f = std::mem::take(&mut self.cur);
-        let before = self.out.capacity();
+        let held = std::mem::take(&mut self.held);
+        let mut now = heap(f.text.capacity()) + heap(f.pat.capacity());
+        let cap = self.out.capacity();
+        if self.out.len() == cap && cap > 0 {
+            let more = heap(2 * cap * size_of::<Field>()) - heap(cap * size_of::<Field>());
+            if !self.lease.grow(more) {
+                self.lease.set(self.lease.bytes() - held);
+                return false;
+            }
+            self.out.reserve_exact(cap);
+        }
+        let before = heap(self.out.capacity() * size_of::<Field>());
         self.out.push(f);
-        let _ = self
-            .lease
-            .grow((self.out.capacity() - before) * size_of::<Field>());
+        now += heap(self.out.capacity() * size_of::<Field>()) - before;
+        match now.checked_sub(held) {
+            Some(more) => self.lease.grow(more),
+            None => {
+                self.lease.set(self.lease.bytes() - (held - now));
+                true
+            }
+        }
     }
 
-    fn begin(&mut self) {
-        match self.pending {
-            Pending::Ws => {
-                self.push_cur();
-            }
-            Pending::Delim | Pending::None => {}
-        }
+    fn begin(&mut self) -> bool {
+        let ok = match self.pending {
+            Pending::Ws => self.push_cur(),
+            Pending::Delim | Pending::None => true,
+        };
         self.pending = Pending::None;
+        ok
     }
 
     /// Quoted text: no splitting, no globbing; even empty, it makes a field.
     pub(crate) fn quoted(&mut self, s: &[u8]) {
-        if !self.hold(s.len()) {
+        if !self.begin() || !self.hold(s.len()) {
             return;
         }
-        self.begin();
         self.cur.text.extend_from_slice(s);
         if self.text_only {
         } else if self.rep {
@@ -167,14 +200,14 @@ impl Fields {
             pattern::escape(s, &mut self.cur.pat);
         }
         self.cur.started = true;
+        self.counted();
     }
 
     /// Unquoted text from the source: not split, but its pattern chars are live.
     pub(crate) fn literal(&mut self, s: &[u8]) {
-        if !self.hold(s.len()) {
+        if !self.begin() || !self.hold(s.len()) {
             return;
         }
-        self.begin();
         self.cur.text.extend_from_slice(s);
         if !self.text_only {
             self.cur.pat.extend_from_slice(s);
@@ -183,20 +216,21 @@ impl Fields {
             }
         }
         self.cur.started = true;
+        self.counted();
     }
 
     /// An extglob group (D1321): its text and its pattern, never split.
     pub(crate) fn pattern(&mut self, text: &[u8], pat: &[u8]) {
-        if !self.hold(text.len().max(pat.len())) {
+        if !self.begin() || !self.hold(text.len().max(pat.len())) {
             return;
         }
-        self.begin();
         self.cur.text.extend_from_slice(text);
         if !self.text_only {
             self.cur.pat.extend_from_slice(pat);
             self.cur.glob = true;
         }
         self.cur.started = true;
+        self.counted();
     }
 
     /// The unquoted result of an expansion: split on IFS, pattern chars live.
@@ -218,7 +252,9 @@ impl Fields {
                 && let Some(mb) = self.ifs_mb.iter().find(|m| s[i - 1..].starts_with(m))
             {
                 i += mb.len() - 1;
-                self.push_cur();
+                if !self.push_cur() || !self.hold(s.len() - i) {
+                    return;
+                }
                 self.pending = Pending::Delim;
                 continue;
             }
@@ -228,12 +264,17 @@ impl Fields {
                         self.pending = Pending::Ws;
                     }
                 } else {
-                    self.push_cur();
+                    if !self.push_cur() || !self.hold(s.len() - i) {
+                        return;
+                    }
                     self.pending = Pending::Delim;
                 }
                 continue;
             }
-            self.begin();
+            if self.pending == Pending::Ws && (!self.begin() || !self.hold(s.len() - i + 1)) {
+                return;
+            }
+            self.pending = Pending::None;
             self.cur.text.push(b);
             self.cur.pat.push(b);
             if matches!(b, b'*' | b'?' | b'[')
@@ -243,6 +284,7 @@ impl Fields {
             }
             self.cur.started = true;
         }
+        self.counted();
     }
 
     /// Between the elements of `$@`: a new field.
@@ -258,7 +300,7 @@ impl Fields {
             if self.pending == Pending::Ws || (self.pending == Pending::None && self.cur.started) {
                 self.push_cur();
             } else {
-                self.cur = Field::default();
+                self.drop_cur();
             }
             self.pending = Pending::None;
         }
@@ -267,17 +309,27 @@ impl Fields {
     /// Ends a word.
     pub(crate) fn finish_word(&mut self) {
         match self.pending {
-            Pending::Ws => self.push_cur(),
-            Pending::Delim => self.cur = Field::default(),
+            Pending::Ws => {
+                self.push_cur();
+            }
+            Pending::Delim => self.drop_cur(),
             Pending::None => {
                 if self.cur.started {
                     self.push_cur();
                 } else {
-                    self.cur = Field::default();
+                    self.drop_cur();
                 }
             }
         }
         self.pending = Pending::None;
+    }
+
+    pub(crate) fn texts(self) -> (Vec<Vec<u8>>, Lease) {
+        let texts: Vec<Vec<u8>> = self.out.into_iter().map(|f| f.text).collect();
+        let bytes = heap(texts.capacity() * size_of::<Vec<u8>>())
+            + texts.iter().map(|t| heap(t.capacity())).sum::<usize>();
+        self.lease.set(bytes);
+        (texts, self.lease)
     }
 
     /// All fields joined with spaces (for contexts that want one string).
@@ -866,6 +918,7 @@ async fn part(
                     line_base: vp.line.saturating_sub(1),
                     arith: Default::default(),
                     flat: Default::default(),
+                    _held: None,
                 });
                 f.quoted(b"'");
                 let pieces: Vec<Piece> = word.parts.iter().map(Piece::Part).collect();
@@ -960,13 +1013,23 @@ fn expand_part_now(
                 ParamName::Var => match vp.vars.get(name) {
                     Some(v) if !v.nameref && v.dynamic.is_none() && name != "LINENO" => {
                         match &v.value {
-                            crate::vars::Value::Str(s) => Val::Str(s.clone()),
+                            crate::vars::Value::Str(s) => {
+                                emit(f, s, quoted);
+                                return Now::Done;
+                            }
                             _ => return Now::Later,
                         }
                     }
                     _ => return Now::Later,
                 },
                 ParamName::Special(b'!') => return Now::Later,
+                ParamName::Special(c @ (b'@' | b'*')) => {
+                    if !f.lease.grow(list_bytes(&vp.args)) {
+                        return Now::Later;
+                    }
+                    emit_list(vp, f, &vp.args, c == b'*', quoted);
+                    return Now::Done;
+                }
                 ParamName::Positional | ParamName::Special(_) => {
                     match by_name(vp, name.as_bytes()) {
                         Some(Val::Unset) | None => return Now::Later,
@@ -1272,7 +1335,7 @@ pub(crate) fn words_now(
     vp: &mut Vp,
     code: &Rc<Code>,
     words: &[Word],
-) -> Result<Vec<Vec<u8>>, String> {
+) -> Result<(Vec<Vec<u8>>, Lease), String> {
     let mut f = Fields::new(vp, true);
     for w in words {
         for (i, p) in w.parts.iter().enumerate() {
@@ -1280,7 +1343,7 @@ pub(crate) fn words_now(
         }
         f.finish_word();
     }
-    Ok(f.out.into_iter().map(|x| x.text).collect())
+    Ok(f.texts())
 }
 
 /// Whether the assignment value `w` starts with a plain `$name` (or `"$name…`) of the
@@ -1323,6 +1386,7 @@ pub(crate) fn single_now_after(
     let mut f = Fields {
         lease: Lease::new(&vp.core.sched),
         out: Vec::new(),
+        held: 0,
         cur: Field::default(),
         pending: Pending::None,
         ifs: Vec::new(),
@@ -1354,6 +1418,7 @@ pub(crate) fn single_now(vp: &mut Vp, code: &Rc<Code>, w: &Word) -> Result<Vec<u
     let mut f = Fields {
         lease: Lease::new(&vp.core.sched),
         out: Vec::new(),
+        held: 0,
         cur: Field::default(),
         pending: Pending::None,
         ifs: Vec::new(),
@@ -1559,6 +1624,8 @@ async fn expand_part(
         Part::CmdSubst(list) => {
             let (out, st) = exec::command_subst(vp, code, *list).await?;
             f.subst_status = Some(st);
+            let captured = Lease::new(&vp.core.sched);
+            listing(vp, &captured, heap(out.capacity())).await?;
             emit(f, &out, quoted);
         }
         Part::Backtick => {
@@ -1584,6 +1651,8 @@ async fn expand_part(
             let body = code.ast.restore_bytes(&body).into_owned();
             let (out, st) = exec::command_subst_text(vp, code, &body, part.span.start).await?;
             f.subst_status = Some(st);
+            let captured = Lease::new(&vp.core.sched);
+            listing(vp, &captured, heap(out.capacity())).await?;
             emit(f, &out, quoted);
         }
         Part::Arith(w) => {
@@ -1890,6 +1959,7 @@ pub(crate) async fn expand_sub_text(vp: &mut Vp, sub: &[u8]) -> Result<Vec<u8>, 
         ast: std::sync::Arc::new(ast),
         line_base: vp.line.saturating_sub(1),
         arith: Default::default(),
+        _held: None,
         flat: Default::default(),
     });
     let mut out = Vec::new();
@@ -1998,6 +2068,7 @@ async fn param(
         crate::jobs::settle(&vp.core.sched, &job).await;
     }
     let name_text = code.ast.text(p.name_span).as_bytes();
+    let listed = Lease::new(&vp.core.sched);
     let word = f.word;
     let bad = |vp: &Vp| {
         let span = if word.end > word.start {
@@ -2125,6 +2196,7 @@ async fn param(
             // A nameref to an element (`declare -n r='a[2]'`).
             Ok((name, Some(sub))) if p.index.is_none() => match &sub[..] {
                 b"@" | b"*" => {
+                    listing(vp, &listed, var_bytes(vp, &name)).await?;
                     let values = vp.vars.get(&name).map(|v| v.values()).unwrap_or_default();
                     Val::List(values, sub == b"*")
                 }
@@ -2199,6 +2271,16 @@ async fn param(
                         }
                     }
                 }
+                match p.index {
+                    Some(Subscript::At | Subscript::Star) => {
+                        listing(vp, &listed, var_bytes(vp, &name)).await?
+                    }
+                    None => {
+                        let bytes = vp.vars.value(&name).map_or(0, |v| heap(v.len()));
+                        listing(vp, &listed, bytes).await?
+                    }
+                    Some(Subscript::Expr(_)) => {}
+                }
                 lookup_var(vp, code, &name, &p.index).await?
             }
             Err(msg) => {
@@ -2207,7 +2289,14 @@ async fn param(
             }
         },
         ParamName::Positional | ParamName::Special(_) => {
-            by_name(vp, name_text).unwrap_or(Val::Unset)
+            if matches!(p.name, ParamName::Special(b'@' | b'*')) {
+                listing(vp, &listed, list_bytes(&vp.args)).await?;
+            }
+            let val = by_name(vp, name_text).unwrap_or(Val::Unset);
+            if let Val::Str(s) = &val {
+                listing(vp, &listed, heap(s.capacity())).await?;
+            }
+            val
         }
     };
 
@@ -2325,7 +2414,7 @@ async fn param(
                 };
                 if let Some(target) = target {
                     via = Some(target.clone());
-                    val = match indirect(vp, code, &target).await? {
+                    val = match indirect(vp, code, &target, &listed).await? {
                         Some(Val::Unset)
                             if vp.opts.get(SetOpt::Nounset)
                                 && !matches!(p.op, ParamOp::Default { .. }) =>
@@ -3006,7 +3095,12 @@ pub(crate) fn pid_error(vp: &Vp, name: &[u8]) -> String {
 
 /// `${!name}`: the value of the variable (or `a[sub]`, `a[@]`, positional) named by
 /// `target`; `None` if it is not a valid name.
-async fn indirect(vp: &mut Vp, code: &Rc<Code>, target: &[u8]) -> Result<Option<Val>, Unwind> {
+async fn indirect(
+    vp: &mut Vp,
+    code: &Rc<Code>,
+    target: &[u8],
+    listed: &Lease,
+) -> Result<Option<Val>, Unwind> {
     check_pid(vp, target).await?;
     if let Some(open) = target.iter().position(|&b| b == b'[')
         && target.ends_with(b"]")
@@ -3020,6 +3114,7 @@ async fn indirect(vp: &mut Vp, code: &Rc<Code>, target: &[u8]) -> Result<Option<
         let _ = code;
         return Ok(Some(match sub {
             b"@" | b"*" => {
+                listing(vp, listed, var_bytes(vp, &name)).await?;
                 let values = vp.vars.get(&name).map(|v| v.values()).unwrap_or_default();
                 Val::List(values, sub == b"*")
             }
@@ -3258,6 +3353,22 @@ fn change_case(s: &[u8], kind: CaseKind, pat: &Pattern, utf8: bool) -> Vec<u8> {
     out
 }
 
+pub(crate) fn list_bytes(items: &[Vec<u8>]) -> usize {
+    heap(size_of_val(items)) + items.iter().map(|i| heap(i.len())).sum::<usize>()
+}
+
+fn var_bytes(vp: &Vp, name: &str) -> usize {
+    vp.vars.get(name).map_or(0, crate::vars::Var::bytes)
+}
+
+async fn listing(vp: &Vp, listed: &Lease, bytes: usize) -> Result<(), Unwind> {
+    if listed.grow(bytes) {
+        return Ok(());
+    }
+    crate::sched::checkpoint(&vp.core.sched).await;
+    Err(Unwind::Abort(1))
+}
+
 async fn built(vp: &Vp, bytes: usize) {
     let sched = vp.core.sched.clone();
     sched.charge(bytes);
@@ -3281,30 +3392,32 @@ fn emit_val(vp: &Vp, f: &mut Fields, val: Val, quoted: bool) -> Result<(), Unwin
             }
         }
         Val::Str(s) => emit(f, &s, quoted),
-        Val::List(items, star) => {
-            if star && (quoted || !f.split) {
-                let sep = ifs_first(vp);
-                let joined = items.join(&sep[..]);
-                emit(f, &joined, quoted);
-            } else {
-                // Unquoted, an empty element is an empty word unless IFS has
-                // whitespace or is empty, which drops it, or it is the last (bash).
-                let keep_empty =
-                    !quoted && f.split && !f.ifs.is_empty() && !f.ifs.iter().any(|&b| is_ifs_ws(b));
-                for (i, item) in items.iter().enumerate() {
-                    if i > 0 {
-                        f.field_break(quoted);
-                    }
-                    if item.is_empty() && keep_empty && i + 1 < items.len() {
-                        f.quoted(b"");
-                    } else {
-                        emit(f, item, quoted);
-                    }
-                }
-            }
-        }
+        Val::List(items, star) => emit_list(vp, f, &items, star, quoted),
     }
     Ok(())
+}
+
+fn emit_list(vp: &Vp, f: &mut Fields, items: &[Vec<u8>], star: bool, quoted: bool) {
+    if star && (quoted || !f.split) {
+        let sep = ifs_first(vp);
+        let joined = items.join(&sep[..]);
+        emit(f, &joined, quoted);
+        return;
+    }
+    // Unquoted, an empty element is an empty word unless IFS has
+    // whitespace or is empty, which drops it, or it is the last (bash).
+    let keep_empty =
+        !quoted && f.split && !f.ifs.is_empty() && !f.ifs.iter().any(|&b| is_ifs_ws(b));
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            f.field_break(quoted);
+        }
+        if item.is_empty() && keep_empty && i + 1 < items.len() {
+            f.quoted(b"");
+        } else {
+            emit(f, item, quoted);
+        }
+    }
 }
 
 /// The word of `${x:-word}` and friends, in the quoting context of the expansion.
@@ -3667,28 +3780,65 @@ pub(crate) async fn expand_array_lit(
     code: &Rc<Code>,
     lit: &psh_syntax::ArrayLit,
 ) -> Result<(Vec<crate::arrays::ArrayItem>, Option<i32>), Unwind> {
+    let (items, status, _held) = expand_array_items(vp, code, lit).await?;
+    Ok((items, status))
+}
+
+async fn item_room(
+    vp: &Vp,
+    held: &Lease,
+    items: &mut Vec<crate::arrays::ArrayItem>,
+    more: usize,
+) -> Result<(), Unwind> {
+    let cap = items.capacity();
+    let want = items.len() + more;
+    if want <= cap {
+        return Ok(());
+    }
+    let want = want.max(2 * cap);
+    let size = size_of::<crate::arrays::ArrayItem>();
+    listing(vp, held, heap(want * size) - heap(cap * size)).await?;
+    items.reserve_exact(want - items.len());
+    Ok(())
+}
+
+pub(crate) async fn expand_array_items(
+    vp: &mut Vp,
+    code: &Rc<Code>,
+    lit: &psh_syntax::ArrayLit,
+) -> Result<(Vec<crate::arrays::ArrayItem>, Option<i32>, Lease), Unwind> {
     let mut items = Vec::new();
     let mut status = None;
+    let held = Lease::new(&vp.core.sched);
     for e in &lit.elems {
         match &e.key {
             Some(k) => {
                 let (key, st1) = expand_single(vp, code, k, Ctx::Word).await?;
                 let (value, st2) = expand_single(vp, code, &e.value, Ctx::Assign).await?;
                 status = st2.or(st1).or(status);
+                let src = code.ast.bytes(e.span).to_vec();
+                let bytes = heap(key.capacity()) + heap(value.capacity()) + heap(src.capacity());
+                listing(vp, &held, bytes).await?;
+                item_room(vp, &held, &mut items, 1).await?;
                 items.push(crate::arrays::ArrayItem {
                     key: Some(key),
                     value,
                     append: e.append,
-                    src: Some(code.ast.bytes(e.span).to_vec()),
+                    src: Some(src),
                 });
             }
             None => {
                 let f = expand_words(vp, code, std::slice::from_ref(&e.value)).await?;
                 status = f.subst_status.or(status);
-                for field in f.out {
+                let (texts, fields) = f.texts();
+                item_room(vp, &held, &mut items, texts.len()).await?;
+                let bytes = texts.iter().map(|t| heap(t.capacity())).sum::<usize>();
+                fields.set(fields.bytes() - bytes);
+                held.set(held.bytes() + bytes);
+                for value in texts {
                     items.push(crate::arrays::ArrayItem {
                         key: None,
-                        value: field.text,
+                        value,
                         append: false,
                         src: None,
                     });
@@ -3696,7 +3846,7 @@ pub(crate) async fn expand_array_lit(
             }
         }
     }
-    Ok((items, status))
+    Ok((items, status, held))
 }
 
 /// Whether a word starts like an assignment: `name=`, `name+=` or `name[`.

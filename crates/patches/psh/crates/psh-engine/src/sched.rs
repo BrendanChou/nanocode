@@ -119,6 +119,8 @@ pub(crate) struct Sched {
     pub(crate) chld_trap: Cell<bool>,
     held: Cell<u64>,
     memory: Rc<Memory>,
+    stack_base: Cell<usize>,
+    stack: Cell<usize>,
 }
 
 pub struct Memory {
@@ -170,6 +172,8 @@ impl Sched {
             chld_trap: Cell::new(false),
             held: Cell::new(0),
             memory,
+            stack_base: Cell::new(0),
+            stack: Cell::new(0),
         }
     }
 
@@ -402,6 +406,11 @@ impl Sched {
         self.budget.set(budget);
         self.out_of_budget.set(false);
         self.shared.in_step.store(true, Ordering::SeqCst);
+        let mark = 0u8;
+        let outer = self.stack_base.get();
+        if outer == 0 {
+            self.stack_base.set((&raw const mark).addr());
+        }
         let end = loop {
             if self.shared.control.load(Ordering::SeqCst) != 0 {
                 break RunEnd::Control;
@@ -461,7 +470,28 @@ impl Sched {
             }
         };
         self.shared.in_step.store(false, Ordering::SeqCst);
+        if outer == 0 {
+            self.stack_base.set(0);
+            self.release(self.stack.replace(0));
+        }
         end
+    }
+
+    fn stack_level(&self) {
+        let mark = 0u8;
+        let base = self.stack_base.get();
+        if base == 0 {
+            return;
+        }
+        let used = base.abs_diff((&raw const mark).addr());
+        let high = self.stack.get();
+        if used > high {
+            self.stack.set(used);
+            self.take(used - high);
+            if STACK.is_some_and(|stack| used > stack) {
+                self.exceed();
+            }
+        }
     }
 
     /// The commands and loop iterations run so far (`Shell::spent`).
@@ -567,6 +597,34 @@ impl Sched {
     }
 }
 
+const WORD: usize = size_of::<usize>();
+
+pub(crate) fn heap(bytes: usize) -> usize {
+    match bytes {
+        0 => 0,
+        bytes => bytes
+            .saturating_add(WORD)
+            .next_multiple_of(2 * WORD)
+            .max(4 * WORD),
+    }
+}
+
+#[cfg(any(unix, windows))]
+const STACK: Option<usize> = Some(
+    crate::ShellConfig::DEFAULT_MAX_DEPTH as usize * crate::ShellConfig::STACK_PER_LEVEL,
+);
+#[cfg(not(any(unix, windows)))]
+const STACK: Option<usize> = None;
+
+pub(crate) fn held<'a, T, F: Future<Output = T> + 'a>(
+    sched: &Rc<Sched>,
+    make: impl FnOnce(Lease) -> F,
+) -> LocalBoxFuture<'a, T> {
+    let lease = Lease::new(sched);
+    lease.set(heap(size_of::<F>()));
+    Box::pin(make(lease))
+}
+
 pub(crate) struct Lease {
     sched: Rc<Sched>,
     bytes: Cell<usize>,
@@ -604,6 +662,14 @@ impl Lease {
         } else {
             self.sched.release(was - bytes);
         }
+    }
+}
+
+impl core::fmt::Debug for Lease {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Lease")
+            .field("bytes", &self.bytes.get())
+            .finish()
     }
 }
 
@@ -691,6 +757,7 @@ fn pause(sched: &Sched, counted: bool) -> impl Future<Output = ()> + '_ {
         if yielded {
             return Poll::Ready(());
         }
+        sched.stack_level();
         if sched.shared.control.load(Ordering::SeqCst) != 0 || !sched.take_budget(counted) {
             yielded = true;
             cx.waker().wake_by_ref();
@@ -698,4 +765,33 @@ fn pause(sched: &Sched, counted: bool) -> impl Future<Output = ()> + '_ {
         }
         Poll::Ready(())
     })
+}
+
+impl Lease {
+    pub(crate) fn reserve<T>(&self, v: &mut Vec<T>, additional: usize) -> bool {
+        let size = size_of::<T>().max(1);
+        let Some(need) = v.len().checked_add(additional) else {
+            return self.grow(usize::MAX);
+        };
+        if need <= v.capacity() {
+            return true;
+        }
+        let room = usize::try_from(self.sched.headroom())
+            .unwrap_or(usize::MAX)
+            .saturating_sub(heap(1) + WORD)
+            / size;
+        let floor = (heap(size) - WORD) / size;
+        let cap = need.max(v.capacity().saturating_mul(2).max(floor).min(room));
+        let Some(bytes) = cap.checked_mul(size) else {
+            return self.grow(usize::MAX);
+        };
+        let old = heap(v.capacity() * size);
+        if !self.grow(heap(bytes)) {
+            return false;
+        }
+        v.reserve_exact(cap - v.len());
+        let before = self.bytes() - heap(bytes);
+        self.set(before - old.min(before) + heap(v.capacity() * size));
+        true
+    }
 }

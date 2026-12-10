@@ -3,7 +3,7 @@
 //! the end of the range a length option asks for.
 
 use psh_engine::host::{OpenOptions, error_text};
-use psh_engine::util::UtilCtx;
+use psh_engine::util::{Held, UtilCtx};
 
 use crate::common::{self, Input};
 
@@ -11,6 +11,7 @@ async fn slurp(
     ctx: &mut UtilCtx<'_>,
     names: &[Vec<u8>],
     limit: Option<u64>,
+    held: &Held,
 ) -> Result<Vec<u8>, i32> {
     let mut data = Vec::new();
     let stdin = [b"-".to_vec()];
@@ -18,7 +19,7 @@ async fn slurp(
     for name in names {
         let read = match Input::open(ctx, name).await {
             Ok(input) => match limit {
-                None => input.read_to_end(ctx, &mut data).await,
+                None => input.read_to_end(ctx, &mut data, held).await,
                 Some(limit) => read_up_to(ctx, &input, &mut data, limit).await,
             },
             Err(e) => Err(e),
@@ -135,7 +136,8 @@ pub async fn xxd(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         (false, Some(len)) => Some(seek.saturating_add(len)),
         _ => None,
     };
-    let mut data = match slurp(ctx, &input, limit).await {
+    let held = ctx.held();
+    let mut data = match slurp(ctx, &input, limit, &held).await {
         Ok(data) => data,
         Err(status) => return status,
     };
@@ -516,7 +518,8 @@ pub async fn od(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
     if types.is_empty() {
         types = od_types(b"o2").unwrap_or_default();
     }
-    let mut data = match slurp(ctx, &files, count.map(|c| skip.saturating_add(c))).await {
+    let held = ctx.held();
+    let mut data = match slurp(ctx, &files, count.map(|c| skip.saturating_add(c)), &held).await {
         Ok(data) => data,
         Err(status) => return status,
     };
@@ -666,7 +669,8 @@ pub async fn hexdump(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             }
         }
     }
-    let mut data = match slurp(ctx, &files, len.map(|l| skip.saturating_add(l))).await {
+    let held = ctx.held();
+    let mut data = match slurp(ctx, &files, len.map(|l| skip.saturating_add(l)), &held).await {
         Ok(data) => data,
         Err(status) => return status,
     };
@@ -803,7 +807,8 @@ pub async fn strings(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
             return 2;
         }
     }
-    let data = match slurp(ctx, &files, None).await {
+    let held = ctx.held();
+    let data = match slurp(ctx, &files, None, &held).await {
         Ok(data) => data,
         Err(status) => return status,
     };
@@ -868,7 +873,8 @@ pub async fn base32(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         let extra = common::quote(ctx, &files[1]);
         return common::usage(ctx, &format!("extra operand {extra}")).await;
     }
-    let data = match slurp(ctx, &files, None).await {
+    let held = ctx.held();
+    let data = match slurp(ctx, &files, None, &held).await {
         Ok(data) => data,
         Err(status) => return status,
     };

@@ -175,11 +175,12 @@ pub async fn dd(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         }
         Some(target) => {
             let offset = (seek * obs) as usize;
+            let held = ctx.held();
             let mut whole = Vec::new();
             if (offset > 0 || !truncate)
                 && let Ok(old) = Input::open(ctx, target).await
             {
-                let _ = old.read_to_end(ctx, &mut whole).await;
+                let _ = old.read_to_end(ctx, &mut whole, &held).await;
             }
             if truncate {
                 whole.truncate(offset);
@@ -453,9 +454,10 @@ pub async fn install(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
                 continue;
             }
         };
+        let held = ctx.held();
         let mut data = Vec::new();
         let read = match Input::open(ctx, source).await {
-            Ok(input) => input.read_to_end(ctx, &mut data).await,
+            Ok(input) => input.read_to_end(ctx, &mut data, &held).await,
             Err(e) => Err(e),
         };
         if let Err(e) = read {

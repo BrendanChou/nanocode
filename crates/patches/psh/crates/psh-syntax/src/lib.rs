@@ -21,6 +21,7 @@ mod bash_print;
 mod brace;
 mod dump;
 mod error;
+mod heap;
 mod outline;
 mod parser;
 mod printer;
@@ -43,8 +44,11 @@ pub use ast::*;
 pub use bash_print::print_function_bash;
 pub use dump::dump;
 pub use error::ParseError;
+pub use heap::{Budget, Heap};
 pub use outline::{OutlineRow, TEXT_CHARS, outline, outline_text};
-pub use parser::{Options, Parser, parse, parse_bytes, parse_bytes_with_aliases, parse_with};
+pub use parser::{
+    Options, Parser, parse, parse_bytes, parse_bytes_with_aliases, parse_bytes_within, parse_with,
+};
 pub use printer::print;
 pub use source::Source;
 pub use span::{LineCol, LineIndex, Span};

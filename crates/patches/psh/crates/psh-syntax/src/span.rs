@@ -61,17 +61,21 @@ pub struct LineCol {
 /// columns on demand.
 #[derive(Clone, Debug)]
 pub struct LineIndex {
-    starts: Vec<u32>,
+    pub(crate) starts: Vec<u32>,
 }
 
 impl LineIndex {
+    pub fn count(source: &[u8]) -> usize {
+        source.iter().filter(|&&b| b == b'\n').count() + 1
+    }
+
     pub fn new(source: &str) -> LineIndex {
         LineIndex::from_bytes(source.as_bytes())
     }
 
     /// For sources that may not be UTF-8 (spans are offsets into these bytes).
     pub fn from_bytes(source: &[u8]) -> LineIndex {
-        let mut starts = Vec::with_capacity(source.len() / 32 + 1);
+        let mut starts = Vec::with_capacity(LineIndex::count(source));
         starts.push(0);
         for (i, &b) in source.iter().enumerate() {
             if b == b'\n' {

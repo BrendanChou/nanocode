@@ -12,7 +12,7 @@
 
 use std::task::Poll;
 
-use psh_engine::util::{STANDALONE_BUILTINS, SpawnEnv, UtilChild, UtilCtx};
+use psh_engine::util::{Held, STANDALONE_BUILTINS, SpawnEnv, UtilChild, UtilCtx};
 
 use crate::common;
 use crate::opts::{Spec, both, flag, long};
@@ -360,6 +360,8 @@ struct Reader {
     eof: bool,
     /// The `-E` word was seen: no more input.
     ended: bool,
+    item: Vec<u8>,
+    held: Held,
 }
 
 /// One logical line's items (`-L`, `-I`), or one item.
@@ -371,7 +373,21 @@ enum Got {
     Error(String),
 }
 
+fn refused() -> Got {
+    Got::Error(psh_engine::host::error_text(
+        &std::io::ErrorKind::OutOfMemory.into(),
+    ))
+}
+
 impl Reader {
+    fn add(&mut self, b: u8) -> bool {
+        self.held.push(&mut self.item, b).is_ok()
+    }
+
+    fn item(&self) -> Got {
+        Got::Item(self.item.clone())
+    }
+
     async fn fill(&mut self, ctx: &mut UtilCtx<'_>, input: &common::Input) -> bool {
         if self.eof {
             return false;
@@ -410,17 +426,19 @@ impl Reader {
         input: &common::Input,
         delim: u8,
     ) -> Got {
-        let mut item = Vec::new();
+        self.item.clear();
         let mut any = false;
         loop {
             match self.byte(ctx, input).await {
                 None => {
-                    return if any { Got::Item(item) } else { Got::End };
+                    return if any { self.item() } else { Got::End };
                 }
-                Some(b) if b == delim => return Got::Item(item),
+                Some(b) if b == delim => return self.item(),
                 Some(b) => {
                     any = true;
-                    item.push(b);
+                    if !self.add(b) {
+                        return refused();
+                    }
                 }
             }
         }
@@ -437,7 +455,7 @@ impl Reader {
         lines: bool,
         whole_line: bool,
     ) -> Got {
-        let mut item = Vec::new();
+        self.item.clear();
         let mut started = false;
         let mut quote: Option<u8> = None;
         loop {
@@ -448,7 +466,7 @@ impl Reader {
                         "unmatched {kind} quote; by default quotes are special to xargs unless you use the -0 option"
                     ));
                 }
-                return if started { Got::Item(item) } else { Got::End };
+                return if started { self.item() } else { Got::End };
             };
             if let Some(q) = quote {
                 if b == q {
@@ -459,7 +477,9 @@ impl Reader {
                         "unmatched {kind} quote; by default quotes are special to xargs unless you use the -0 option"
                     ));
                 } else {
-                    item.push(b);
+                    if !self.add(b) {
+                        return refused();
+                    }
                 }
                 continue;
             }
@@ -470,9 +490,9 @@ impl Reader {
                         if lines {
                             self.pos -= 1;
                             // Re-read the newline as a line end next time.
-                            return Got::Item(item);
+                            return self.item();
                         }
-                        return Got::Item(item);
+                        return self.item();
                     }
                     if lines {
                         return Got::LineEnd;
@@ -484,7 +504,7 @@ impl Reader {
                         if lines && self.peek_newline(ctx, input).await {
                             self.pos += 1;
                         }
-                        return Got::Item(item);
+                        return self.item();
                     }
                 }
                 b' ' | b'\t' if !started => {}
@@ -495,12 +515,16 @@ impl Reader {
                 b'\\' => {
                     started = true;
                     if let Some(c) = self.byte(ctx, input).await {
-                        item.push(c);
+                        if !self.add(c) {
+                            return refused();
+                        }
                     }
                 }
                 _ => {
                     started = true;
-                    item.push(b);
+                    if !self.add(b) {
+                        return refused();
+                    }
                 }
             }
         }
@@ -634,6 +658,8 @@ pub async fn run(ctx: &mut UtilCtx<'_>, argv: &[Vec<u8>]) -> i32 {
         pos: 0,
         eof: false,
         ended: false,
+        item: Vec::new(),
+        held: ctx.held(),
     };
     let lines_mode = o.max_lines.is_some();
     let replace_mode = o.replace.is_some();

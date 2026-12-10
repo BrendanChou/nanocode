@@ -118,12 +118,13 @@ fn set_header(headers: &mut Vec<(String, String)>, name: &str, value: &str) {
 }
 
 async fn read_file(ctx: &mut UtilCtx<'_>, path: &[u8]) -> std::io::Result<Vec<u8>> {
+    let held = ctx.held();
     let mut data = Vec::new();
     if path == b"-" {
-        ctx.read_to_end(&mut data).await?;
+        ctx.read_to_end(&mut data, &held).await?;
     } else {
         let file = ctx.open(path, OpenOptions::read()).await?;
-        file.read_to_end(&mut data).await?;
+        file.read_to_end(&mut data, &held).await?;
     }
     Ok(data)
 }

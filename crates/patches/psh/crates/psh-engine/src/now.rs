@@ -170,12 +170,13 @@ fn simple<'a>(
         }
         return Some(finish(vp, code, cmd, 0, check));
     };
-    let argv = match crate::arith::probe(vp, |vp| expand::words_now(vp, code, &s.words)) {
+    let (argv, held) = match crate::arith::probe(vp, |vp| expand::words_now(vp, code, &s.words)) {
         None => return None,
         Some(Ok(argv)) => argv,
         Some(Err(msg)) => return Some(arith_failed(vp, msg)),
     };
     let last = argv.last().cloned().unwrap_or_default();
+    held.grow(crate::sched::heap(last.capacity()));
     let mut saved: Vec<(&str, Option<crate::vars::Var>)> = Vec::new();
     for a in &s.assigns {
         let AssignValue::Scalar(w) = &a.value else {
@@ -200,6 +201,7 @@ fn simple<'a>(
             crate::arith::notes(vp).await;
         }
         let r = crate::builtins::call(vp, b, &argv).await;
+        drop(held);
         restore(vp, saved);
         exec::set_underscore(vp, last);
         let status = r?;

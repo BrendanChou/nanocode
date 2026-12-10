@@ -119,7 +119,14 @@ pub(crate) async fn set(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         return Ok(st);
     }
     if positional || i < args.len() {
-        vp.args = args[i..].to_vec();
+        let rest = &args[i..];
+        let bytes = crate::state::args_bytes(rest.len(), rest);
+        let Some(held) = crate::sched::Lease::of(&vp.core.sched, bytes) else {
+            crate::sched::checkpoint(&vp.core.sched).await;
+            return Err(crate::state::Unwind::Abort(1));
+        };
+        vp.args = rest.to_vec();
+        vp.args_held = held;
     }
     Ok(0)
 }
@@ -378,6 +385,7 @@ async fn expand_quoted(vp: &mut Vp, raw: Vec<u8>) -> Vec<u8> {
                     line_base: 0,
                     arith: Default::default(),
                     flat: Default::default(),
+                    _held: None,
                 });
                 let line = vp.line;
                 vp.opts.set(SetOpt::Xtrace, false);

@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::hash::{BuildHasherDefault, Hasher};
 use std::rc::Rc;
 
-use crate::sched::{Lease, Sched};
+use crate::sched::{Lease, Sched, heap};
 
 /// The hash of the engine's own tables (variable names, spans): FxHash, a rotate, an
 /// xor and a multiply per word. The keys come from the script the shell is running,
@@ -69,8 +69,14 @@ pub(crate) struct Array {
     bytes: usize,
 }
 
+const BTREE_B: usize = 6;
+const BTREE_LEAF: usize =
+    2 * size_of::<usize>() + (2 * BTREE_B - 1) * size_of::<(i64, Vec<u8>)>();
+const BTREE_INTERNAL: usize = BTREE_LEAF + 2 * BTREE_B * size_of::<usize>();
+
 fn element(value: &Vec<u8>) -> usize {
-    size_of::<(i64, Vec<u8>)>() + value.capacity()
+    (heap(BTREE_LEAF) + heap(BTREE_INTERNAL) / (BTREE_B - 1)) / (BTREE_B - 1)
+        + heap(value.capacity())
 }
 
 impl Array {
@@ -79,7 +85,10 @@ impl Array {
     }
 
     pub(crate) fn bytes(&self) -> usize {
-        self.bytes
+        match self.map.is_empty() {
+            true => 0,
+            false => self.bytes + heap(BTREE_LEAF),
+        }
     }
 
     pub(crate) fn insert(&mut self, i: i64, value: Vec<u8>) -> Option<Vec<u8>> {
@@ -201,7 +210,7 @@ impl Var {
         size_of::<Var>()
             + match &self.value {
                 Value::Unset => 0,
-                Value::Str(s) => s.capacity(),
+                Value::Str(s) => heap(s.capacity()),
                 Value::Indexed(a) => a.bytes(),
                 Value::Assoc(a) => a.bytes(),
             }
@@ -334,18 +343,29 @@ pub(crate) struct Assoc {
     bytes: usize,
 }
 
-fn pair(key: &[u8], value: &[u8]) -> usize {
-    size_of::<(Vec<u8>, Vec<u8>)>() + key.len() + value.len()
+type Chain = Vec<(Vec<u8>, Vec<u8>)>;
+
+fn pair(key: &Vec<u8>, value: &Vec<u8>) -> usize {
+    heap(key.capacity()) + heap(value.capacity())
+}
+
+fn chain(c: &Chain) -> usize {
+    heap(c.capacity() * size_of::<(Vec<u8>, Vec<u8>)>())
+}
+
+fn table(buckets: &[Chain]) -> usize {
+    heap(size_of_val(buckets)) + buckets.iter().map(chain).sum::<usize>()
 }
 
 impl Assoc {
     /// An empty array with `n` buckets (a power of two), as bash makes the arrays
     /// it builds from its other tables (`BASH_CMDS`, `BASH_ALIASES`).
     pub(crate) fn with_buckets(n: usize) -> Assoc {
+        let buckets = vec![Vec::new(); n];
         Assoc {
-            buckets: vec![Vec::new(); n],
+            bytes: table(&buckets),
+            buckets,
             len: 0,
-            bytes: n * size_of::<Vec<(Vec<u8>, Vec<u8>)>>(),
         }
     }
 
@@ -383,11 +403,11 @@ impl Assoc {
     pub(crate) fn insert(&mut self, key: Vec<u8>, value: Vec<u8>) {
         if self.buckets.is_empty() {
             self.buckets = vec![Vec::new(); INITIAL_BUCKETS];
-            self.bytes += INITIAL_BUCKETS * size_of::<Vec<(Vec<u8>, Vec<u8>)>>();
+            self.bytes += table(&self.buckets);
         }
         let b = self.bucket(&key);
         if let Some(e) = self.buckets[b].iter_mut().find(|(k, _)| *k == key) {
-            self.bytes = self.bytes + value.len() - e.1.len();
+            self.bytes = self.bytes + heap(value.capacity()) - heap(e.1.capacity());
             e.1 = value;
             return;
         }
@@ -396,7 +416,9 @@ impl Assoc {
             self.grow();
         }
         let b = self.bucket(&key);
+        let was = chain(&self.buckets[b]);
         self.buckets[b].insert(0, (key, value));
+        self.bytes = self.bytes + chain(&self.buckets[b]) - was;
         self.len += 1;
     }
 
@@ -404,14 +426,15 @@ impl Assoc {
     /// its new chain.
     fn grow(&mut self) {
         let old = std::mem::take(&mut self.buckets);
+        self.bytes -= table(&old);
         self.buckets = vec![Vec::new(); old.len() * 4];
-        self.bytes += (self.buckets.len() - old.len()) * size_of::<Vec<(Vec<u8>, Vec<u8>)>>();
         for chain in old {
             for (k, v) in chain {
                 let b = self.bucket(&k);
                 self.buckets[b].insert(0, (k, v));
             }
         }
+        self.bytes += table(&self.buckets);
     }
 
     pub(crate) fn remove(&mut self, key: &[u8]) -> bool {
@@ -463,11 +486,14 @@ struct Layer {
 }
 
 fn named(name: &str) -> usize {
-    size_of::<(String, usize)>() + size_of::<Option<Var>>() + size_of::<Cell<usize>>() + name.len()
+    size_of::<(String, usize)>()
+        + size_of::<Option<Var>>()
+        + size_of::<Cell<usize>>()
+        + heap(name.len())
 }
 
 fn entry(name: &str, var: &Var) -> usize {
-    size_of::<String>() + name.len() + var.bytes()
+    size_of::<String>() + heap(name.len()) + var.bytes()
 }
 
 impl Vars {
@@ -617,9 +643,9 @@ impl Vars {
                 bytes -= entry(&name, &old);
             }
         }
-        base.lease.set(bytes);
         self.own.clear();
         self.held.clear();
         self.lease.set(0);
+        base.lease.set(bytes);
     }
 }

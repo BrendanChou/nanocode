@@ -12,6 +12,7 @@ use std::time::Duration;
 
 use crate::fd::Fd;
 use crate::host::{HostFuture, error_text};
+use crate::sched::{Lease, heap};
 use crate::state::{R, Vp, is_name};
 use crate::vars::Value;
 
@@ -214,7 +215,7 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     };
     // The bytes read, each with whether a backslash escaped it.
     let mut line: Vec<(u8, bool)> = Vec::new();
-    let held = crate::sched::Lease::new(&vp.core.sched);
+    let held = Lease::new(&vp.core.sched);
     let mut starved = false;
     let mut chars = 0usize;
     let mut escape = false;
@@ -222,7 +223,7 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
     let exact = matches!(o.count, Some((_, true)));
     let crlf = o.delim == b'\n' && o.count.is_none() && vp.host().strips_crlf();
     'bytes: loop {
-        if !held.grow(size_of::<(u8, bool)>()) {
+        if !room(&mut line, &held) {
             starved = true;
             break;
         }
@@ -310,7 +311,7 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
             };
             let escaped = line.last().is_some_and(|l| l.1);
             for _ in 0..more {
-                if !held.grow(size_of::<(u8, bool)>()) {
+                if !room(&mut line, &held) {
                     starved = true;
                     break 'bytes;
                 }
@@ -327,6 +328,9 @@ pub(super) async fn read(vp: &mut Vp, args: &[Vec<u8>]) -> R {
         chars += 1;
     }
     input.give_back();
+    if !starved && !held.grow(heap(line.len())) {
+        starved = true;
+    }
     if starved {
         crate::sched::checkpoint(&vp.core.sched).await;
         return Ok(1);
@@ -486,6 +490,20 @@ fn split_all(line: &[(u8, bool)], ifs: &[u8]) -> Vec<Vec<u8>> {
         }
     }
     out
+}
+
+fn room(line: &mut Vec<(u8, bool)>, held: &Lease) -> bool {
+    if line.len() < line.capacity() {
+        return true;
+    }
+    let size = size_of::<(u8, bool)>();
+    let cap = line.capacity();
+    let more = cap.max(1);
+    if !held.grow(heap((cap + more) * size) - heap(cap * size)) {
+        return false;
+    }
+    line.reserve_exact(more);
+    true
 }
 
 /// A non-negative decimal, with blanks around it and a `+` allowed.

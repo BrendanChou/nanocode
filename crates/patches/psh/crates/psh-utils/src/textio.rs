@@ -3,7 +3,7 @@
 
 use std::io;
 
-use psh_engine::util::UtilCtx;
+use psh_engine::util::{Held, UtilCtx};
 
 use crate::common::{self, Input};
 
@@ -13,6 +13,7 @@ pub struct LineReader {
     pos: usize,
     eof: bool,
     delim: u8,
+    held: Option<Held>,
 }
 
 impl LineReader {
@@ -60,6 +61,9 @@ impl LineReader {
             self.buf.drain(..self.pos);
             self.pos = 0;
             let start = self.buf.len();
+            self.held
+                .get_or_insert_with(|| ctx.held())
+                .reserve(&mut self.buf, 64 * 1024)?;
             self.buf.resize(start + 64 * 1024, 0);
             let n = input.read(ctx, &mut self.buf[start..]).await;
             let n = match n {
@@ -83,6 +87,7 @@ impl LineReader {
             pos: 0,
             eof: false,
             delim,
+            held: None,
         }
     }
 
@@ -103,13 +108,17 @@ impl LineReader {
                 found => found,
             };
             if let Some(i) = found {
-                line.extend_from_slice(&self.buf[self.pos..self.pos + i]);
+                self.held
+                    .get_or_insert_with(|| ctx.held())
+                    .extend(line, &self.buf[self.pos..self.pos + i])?;
                 self.pos += i + 1;
                 return Ok(Some(true));
             }
             if self.eof {
                 if self.pos < self.buf.len() {
-                    line.extend_from_slice(&self.buf[self.pos..]);
+                    self.held
+                        .get_or_insert_with(|| ctx.held())
+                        .extend(line, &self.buf[self.pos..])?;
                     self.pos = self.buf.len();
                     return Ok(Some(false));
                 }
@@ -118,6 +127,9 @@ impl LineReader {
             self.buf.drain(..self.pos);
             self.pos = 0;
             let start = self.buf.len();
+            self.held
+                .get_or_insert_with(|| ctx.held())
+                .reserve(&mut self.buf, 64 * 1024)?;
             self.buf.resize(start + 64 * 1024, 0);
             let n = input.read(ctx, &mut self.buf[start..]).await;
             let n = match n {

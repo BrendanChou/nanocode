@@ -123,7 +123,7 @@ async fn read_file(
 ) -> std::io::Result<Vec<u8>> {
     let f = ctx.open(path, OpenOptions::read()).await?;
     let mut out = Vec::new();
-    f.read_to_end(&mut out).await?;
+    f.read_to_end(&mut out, &f.held()).await?;
     Ok(out)
 }
 
