@@ -15,7 +15,10 @@ use std::{
     time::Duration,
 };
 
-use nanocode_code_mode::remote::{WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
+use nanocode_code_mode::remote::{
+    PeerEntryKind, PeerFrameDecoder, PeerFrameEncoder, PeerPacket, WIRE_ZSTD_STREAM, WireDecoder,
+    WireEncoder, base64_decode, base64_encode, constant_time_eq, negotiate_wire,
+};
 use nanocode_sync::{SinkExt as _, StreamExt as _};
 use nanocode_websocket::{CloseCode, CloseFrame, Message, Utf8Bytes, client_async_with_config};
 
@@ -734,6 +737,99 @@ fn check_wire_stream(seed: u64) -> Result<(), String> {
     let too_big = small_enc.encode_one(&"x".repeat(128));
     if small_dec.decode(&too_big).is_ok() {
         return Err("oversized wire frame was not rejected".to_owned());
+    }
+    check_peer_codec(seed)
+}
+
+fn check_peer_codec(seed: u64) -> Result<(), String> {
+    if !constant_time_eq(b"secret-token", b"secret-token")
+        || constant_time_eq(b"secret-token", b"secret-tokeN")
+        || constant_time_eq(b"short", b"longer")
+    {
+        return Err("constant_time_eq mismatch".to_owned());
+    }
+    let mut rng = Rng::derive(seed, "peer-codec");
+    let mut enc = PeerFrameEncoder::new();
+    let mut dec = PeerFrameDecoder::new();
+    let entry_frame = enc.encode_entry(PeerEntryKind::Directory, 0o755, 65_536, "src/lib.rs");
+    if dec
+        .decode(&entry_frame)
+        .map_err(|e| format!("peer entry decode: {e}"))?
+        != (PeerPacket::Entry {
+            kind: PeerEntryKind::Directory,
+            mode: 0o755,
+            size: 65_536,
+            rel_path: "src/lib.rs".to_owned(),
+        })
+    {
+        return Err("peer entry roundtrip mismatch".to_owned());
+    }
+    for step in 0..16 {
+        let len = match step % 4 {
+            0 => 128,
+            1 => 24 * 1024,
+            2 => 32 * 1024,
+            _ => 20 * 1024,
+        };
+        let mut payload = vec![0_u8; len];
+        if step % 2 == 0 {
+            for (idx, slot) in payload.iter_mut().enumerate() {
+                *slot = b'a' + ((idx / 16 + step) % 26) as u8;
+            }
+        } else {
+            for slot in &mut payload {
+                *slot = rng.pick(256) as u8;
+            }
+        }
+        let encoded = enc.encode_chunk(&payload);
+        let decoded = dec
+            .decode(&encoded)
+            .map_err(|e| format!("peer chunk decode step {step}: {e}"))?;
+        if decoded != PeerPacket::Chunk(payload.clone()) {
+            return Err(format!("peer chunk mismatch at step {step}"));
+        }
+        if step < 4 {
+            let b64 = base64_encode(&payload[..payload.len().min(333 + step)]);
+            let back = base64_decode(&b64).map_err(|e| format!("base64 decode: {e}"))?;
+            if back != payload[..payload.len().min(333 + step)] {
+                return Err(format!("base64 roundtrip mismatch at step {step}"));
+            }
+        }
+    }
+    let sha = [0xab_u8; 32];
+    for (frame, expected) in [
+        (
+            enc.encode_entry_end(sha),
+            PeerPacket::EntryEnd { sha256: sha },
+        ),
+        (
+            enc.encode_done(PeerEntryKind::File, 1, 42, sha),
+            PeerPacket::Done {
+                kind: PeerEntryKind::File,
+                files: 1,
+                bytes: 42,
+                sha256: sha,
+            },
+        ),
+        (
+            enc.encode_ack(1, 42, sha),
+            PeerPacket::Ack {
+                files: 1,
+                bytes: 42,
+                sha256: sha,
+            },
+        ),
+        (
+            enc.encode_error("disk full"),
+            PeerPacket::Error("disk full".to_owned()),
+        ),
+    ] {
+        let got = dec
+            .decode(&frame)
+            .map_err(|e| format!("peer control decode: {e}"))?;
+        if got != expected {
+            return Err(format!("peer control mismatch: {got:?} != {expected:?}"));
+        }
     }
     Ok(())
 }

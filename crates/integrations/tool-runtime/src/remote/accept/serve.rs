@@ -14,7 +14,7 @@ use nanocode_websocket::{
 use super::registry::{Acceptor, Binding};
 use crate::remote::{
     CATALOG_HEADER, MessageWriter, SocketMessage, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder,
-    negotiate_wire, read_held_catalog, websocket_with_decoder,
+    negotiate_wire, read_held_catalog, websocket,
 };
 
 struct Replayed {
@@ -126,13 +126,25 @@ impl Acceptor {
     async fn upgrade(self: &Arc<Self>, io: Replayed) -> Result<(), String> {
         let mut bound: Option<Binding> = None;
         let mut offered = None;
-        let mut compressed = false;
         let callback = |request: &server::Request, mut response: server::Response| match (self
             .authorize)(
             request.uri().path(),
             request.headers(),
         ) {
             Ok(binding) => {
+                if negotiate_wire(
+                    request
+                        .headers()
+                        .get(WIRE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                ) != Some(WIRE_ZSTD_STREAM)
+                {
+                    let mut rejection = server::ErrorResponse::new(Some(
+                        "hand requires nanocode-wire: zstd-stream".into(),
+                    ));
+                    *rejection.status_mut() = nanocode_http::StatusCode::UPGRADE_REQUIRED;
+                    return Err(rejection);
+                }
                 bound = Some(binding);
                 if let Some(digest) = request.headers().get(CATALOG_HEADER)
                     && let Some(lease) = digest
@@ -145,19 +157,10 @@ impl Acceptor {
                         .insert(CATALOG_HEADER, digest.clone());
                     offered = Some(lease);
                 }
-                if negotiate_wire(
-                    request
-                        .headers()
-                        .get(WIRE_HEADER)
-                        .and_then(|value| value.to_str().ok()),
-                ) == Some(WIRE_ZSTD_STREAM)
-                {
-                    response.headers_mut().insert(
-                        WIRE_HEADER,
-                        nanocode_http::header::HeaderValue::from_static(WIRE_ZSTD_STREAM),
-                    );
-                    compressed = true;
-                }
+                response.headers_mut().insert(
+                    WIRE_HEADER,
+                    nanocode_http::header::HeaderValue::from_static(WIRE_ZSTD_STREAM),
+                );
                 Ok(response)
             }
             Err(refusal) => {
@@ -180,20 +183,13 @@ impl Acceptor {
             .key;
         let (mut sink, stream) = socket.split();
         let mut stream = stream.map(|message| message.map(Frame));
-        let mut decoder = compressed.then(|| WireDecoder::new(limit));
+        let mut decoder = WireDecoder::new(limit);
         let first = async {
             match stream.next().await {
-                Some(Ok(Frame(Message::Text(first)))) if !compressed => Some(Some(first.into())),
-                Some(Ok(Frame(Message::Binary(bytes)))) if compressed => {
-                    match decoder
-                        .as_mut()
-                        .expect("compressed handshake creates decoder")
-                        .decode(&bytes)
-                    {
-                        Ok(mut frames) if !frames.is_empty() => Some(Some(frames.remove(0))),
-                        _ => Some(None),
-                    }
-                }
+                Some(Ok(Frame(Message::Binary(bytes)))) => match decoder.decode(&bytes) {
+                    Ok(mut frames) if !frames.is_empty() => Some(Some(frames.remove(0))),
+                    _ => Some(None),
+                },
                 Some(Ok(_)) => Some(None),
                 Some(Err(_)) | None => None,
             }
@@ -217,23 +213,9 @@ impl Acceptor {
         }
         let sink = sink
             .with(|frame: Frame| std::future::ready(Ok::<_, nanocode_websocket::Error>(frame.0)));
-        let (writer, writing) = if compressed {
-            let (writer, writing) = MessageWriter::compressed(sink, binary);
-            (
-                writer,
-                Box::pin(writing)
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-            )
-        } else {
-            let (writer, writing) = MessageWriter::new(sink);
-            (
-                writer,
-                Box::pin(writing)
-                    as std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-            )
-        };
+        let (writer, writing) = MessageWriter::new(sink, binary);
         let beat = (self.options.ping, self.options.heartbeat_timeout);
-        let (link, heartbeat) = websocket_with_decoder(
+        let (link, heartbeat) = websocket(
             stream,
             writer,
             Some(catalog.frame_limit(limit)),

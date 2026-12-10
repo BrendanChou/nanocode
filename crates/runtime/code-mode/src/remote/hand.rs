@@ -16,14 +16,13 @@ use serde_json::{Map, Value, json};
 
 use super::{
     Answers, HandCapability, HandEnvironment, HandHostInfo, HandPermission, LOCAL_TOOLS_UNKNOWN,
-    NOT_RECEIVED, REQUEST_IN_USE, RemoteContext, RemoteFrame as Frame, RemoteOperation, SentCalls,
-    asked_key,
-    compact::{FastCallEncode, encode_call_reply_fast, encode_wire_reply_direct},
-    encode_output_sharing_images, output_from_wire, output_to_wire,
+    NOT_RECEIVED, PeerOperation, REQUEST_IN_USE, RemoteContext, RemoteFrame as Frame,
+    RemoteOperation, SentCalls, asked_key,
+    compact::{FastCallEncode, encode_call_reply_fast},
+    encode_output, output_from_wire,
 };
 use crate::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput,
-    contract::ToolOutputWire,
     embedded::{
         CodeModeExecution, CodeModeHostError, CodeModeObserver, CodeModeUpdate, HandCalls,
         HostFuture, JobNotices, OwnedToolContext,
@@ -117,6 +116,14 @@ pub trait HandHost: Send + Sync + 'static {
         _reason: &'a str,
     ) -> HostFuture<'a, Result<HandPermission, String>> {
         Box::pin(async move { Err(format!("this hand offers no capability named `{name}`")) })
+    }
+
+    fn peer(&self, _operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        Box::pin(async {
+            Err(CodeModeHostError::new(
+                "this hand does not support peer file transfer",
+            ))
+        })
     }
 }
 
@@ -1007,8 +1014,6 @@ struct CallbackBus {
     timeout: Option<Duration>,
     holding: AtomicBool,
     answers: Arc<Answers>,
-    answering: AtomicBool,
-    asking: AtomicBool,
 }
 
 impl CallbackBus {
@@ -1145,10 +1150,8 @@ async fn execute_callback(
     freeform: bool,
     context: RemoteContext,
 ) -> Result<ToolOutput, CodeModeHostError> {
-    let answers = bus.answering.load(Ordering::SeqCst);
-    let recorded = answers.then(|| context.call_id.clone());
-    let asking = bus.asking.load(Ordering::SeqCst);
-    let asked = asking.then(|| (asked_key(&context.call_id), input.clone()));
+    let recorded = Some(context.call_id.clone());
+    let asked = Some((asked_key(&context.call_id), input.clone()));
     callback(bus, recorded, asked, |id| Frame::Callback {
         id,
         name,
@@ -1156,10 +1159,6 @@ async fn execute_callback(
         freeform,
         context,
         hand: None,
-        compact: true,
-        output_prefix: true,
-        answers,
-        asked: asking,
     })
     .await
 }
@@ -1218,16 +1217,12 @@ impl HandCalls for HandCallbacks {
     ) -> HostFuture<'a, ToolOutput> {
         let context = RemoteContext::from_context(context);
         Box::pin(async move {
-            let answers = self.bus.answering.load(Ordering::SeqCst);
-            let recorded = answers.then(|| context.call_id.clone());
-            let asking = self.bus.asking.load(Ordering::SeqCst);
-            let asked = asking.then(|| {
-                let mut kept = input.clone();
-                if let Value::Object(fields) = &mut kept {
-                    fields.insert("hand".into(), Value::String(hand.into()));
-                }
-                (asked_key(&context.call_id), kept)
-            });
+            let recorded = Some(context.call_id.clone());
+            let mut kept = input.clone();
+            if let Value::Object(fields) = &mut kept {
+                fields.insert("hand".into(), Value::String(hand.into()));
+            }
+            let asked = Some((asked_key(&context.call_id), kept));
             callback(&self.bus, recorded, asked, |id| Frame::Callback {
                 id,
                 name: name.into(),
@@ -1235,10 +1230,40 @@ impl HandCalls for HandCallbacks {
                 freeform: false,
                 context,
                 hand: Some(hand.into()),
-                compact: true,
-                output_prefix: true,
-                answers,
-                asked: asking,
+            })
+            .await
+            .unwrap_or_else(|error| ToolOutput::error(error.to_string()))
+        })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        from_hand: Option<&'a str>,
+        from_path: &'a str,
+        to_hand: Option<&'a str>,
+        to_path: &'a str,
+        context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        let context = RemoteContext::from_context(context);
+        let here = Option::clone(&self.name.get());
+        let from_hand = from_hand.map(str::to_owned).or_else(|| here.clone());
+        let to_hand = to_hand.map(str::to_owned).or(here);
+        let input = json!({
+            "from_hand": from_hand,
+            "from_path": from_path,
+            "to_hand": to_hand,
+            "to_path": to_path,
+        });
+        Box::pin(async move {
+            let recorded = Some(context.call_id.clone());
+            let asked = Some((asked_key(&context.call_id), input.clone()));
+            callback(&self.bus, recorded, asked, |id| Frame::Callback {
+                id,
+                name: crate::embedded::COPY_HOST_TOOL.into(),
+                input,
+                freeform: false,
+                context,
+                hand: None,
             })
             .await
             .unwrap_or_else(|error| ToolOutput::error(error.to_string()))
@@ -1472,15 +1497,6 @@ enum LiveReply {
 enum FullReply {
     Execution {
         execution: Box<CodeModeExecution>,
-        compact: bool,
-        status: Option<String>,
-    },
-    OutputWire {
-        wire: Box<ToolOutputWire>,
-        compact: bool,
-    },
-    Value {
-        value: Value,
         status: Option<String>,
     },
 }
@@ -1488,26 +1504,8 @@ enum FullReply {
 impl FullReply {
     fn encode(self, outgoing: &Outgoing, id: u64) -> Result<String, CodeModeHostError> {
         match self {
-            Self::Execution {
-                execution,
-                compact,
-                status,
-            } => {
-                let value = SentCalls::new(compact).encode(&execution);
-                reply_text(outgoing, id, Ok(Some(value)), status.as_deref())
-            }
-            Self::OutputWire { wire, compact } => {
-                let limit = outgoing.limit.load(Ordering::Relaxed);
-                if let Some((text, _)) = encode_wire_reply_direct(id, &wire, compact, false, limit)?
-                {
-                    return Ok(text);
-                }
-                let output =
-                    ToolOutput::from_wire(*wire).map_err(|issue| error(issue.to_string()))?;
-                let value = output_to_wire(output, compact)?;
-                reply_text(outgoing, id, Ok(Some(value)), None)
-            }
-            Self::Value { value, status } => {
+            Self::Execution { execution, status } => {
+                let value = SentCalls::new().encode(&execution);
                 reply_text(outgoing, id, Ok(Some(value)), status.as_deref())
             }
         }
@@ -1606,6 +1604,7 @@ impl Pending {
             RemoteOperation::Capabilities => request("capabilities", ""),
             RemoteOperation::RequestCapability { name, .. } => request(name, ""),
             RemoteOperation::HostInfo => request("host info", ""),
+            RemoteOperation::Peer { .. } => request("peer", ""),
         };
         Self {
             kind,
@@ -1939,8 +1938,6 @@ impl State {
             timeout: options.callback_timeout,
             holding: AtomicBool::new(false),
             answers: Arc::default(),
-            answering: AtomicBool::new(false),
-            asking: AtomicBool::new(false),
         });
         let callbacks = Arc::new(HandCallbacks {
             bus: Arc::clone(&bus),
@@ -2416,6 +2413,11 @@ impl State {
                         Some(source) => Ok(Some(json!({ "host": source().await }))),
                         None => Err("this hand reports no host information".to_owned()),
                     },
+                    RemoteOperation::Peer { operation } => host
+                        .peer(operation)
+                        .await
+                        .map(Some)
+                        .map_err(|issue| issue.to_string()),
                     _ => Ok(Some(
                         json!({ "capabilities": listed(&host, device.as_ref()).await }),
                     )),
@@ -2450,45 +2452,24 @@ impl State {
                 id,
                 operation,
                 max_frame_bytes,
-                compact,
-                output_prefix,
                 resumable,
-                answers,
-                asks,
-                shared_images,
                 extend_yield,
             } => {
-                self.bus.answering.store(answers, Ordering::SeqCst);
-                self.bus.asking.store(asks, Ordering::SeqCst);
-                self.request(
-                    id,
-                    operation,
-                    max_frame_bytes,
-                    compact,
-                    output_prefix,
-                    resumable,
-                    answers,
-                    shared_images,
-                    extend_yield,
-                )
-                .await?;
+                self.request(id, operation, max_frame_bytes, resumable, extend_yield)
+                    .await?;
             }
             _ => return Err(error("unexpected brain frame")),
         }
         Ok(())
     }
 
-    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+    #[allow(clippy::too_many_lines)]
     async fn request(
         &mut self,
         id: u64,
         mut operation: RemoteOperation,
         max_frame_bytes: Option<usize>,
-        compact: bool,
-        output_prefix: bool,
         resumable: bool,
-        answers: bool,
-        shared_images: bool,
         extend_yield: bool,
     ) -> Result<(), CodeModeHostError> {
         let outgoing = self.outgoing.clone();
@@ -2574,6 +2555,7 @@ impl State {
             RemoteOperation::Capabilities
                 | RemoteOperation::RequestCapability { .. }
                 | RemoteOperation::HostInfo
+                | RemoteOperation::Peer { .. }
         ) {
             self.capability(id, operation);
             return Ok(());
@@ -2759,7 +2741,7 @@ impl State {
                             id,
                             outgoing: outgoing.clone(),
                             catalog: catalog.clone(),
-                            calls: SentCalls::new(compact),
+                            calls: SentCalls::new(),
                             extend_yield: false,
                         })
                         .await;
@@ -2786,7 +2768,7 @@ impl State {
                                 origin_call_id: origin.into(),
                                 outgoing: outgoing.clone(),
                                 catalog: catalog.clone(),
-                                calls: SentCalls::new(compact),
+                                calls: SentCalls::new(),
                             })
                         })
                         .await;
@@ -2807,11 +2789,7 @@ impl State {
                     operation,
                     session,
                     &outgoing,
-                    compact,
-                    output_prefix,
                     resumable,
-                    answers,
-                    shared_images,
                     extend_yield,
                     &cancelled,
                     &mut status,
@@ -2840,11 +2818,7 @@ async fn run(
     operation: RemoteOperation,
     session: Option<(Arc<dyn HandSession>, CallbackCatalog, u64)>,
     outgoing: &Outgoing,
-    compact: bool,
-    output_prefix: bool,
     resumable: bool,
-    answers: bool,
-    shared_images: bool,
     extend_yield: bool,
     cancelled: &Cancel,
     status: &mut Option<String>,
@@ -2864,7 +2838,7 @@ async fn run(
                         );
                         *status = Some(status_line(&execution));
                         Ok(LiveReply::Result(Ok(Some(
-                            SentCalls::new(compact).execution(execution),
+                            SentCalls::new().execution(execution),
                         ))))
                     }
                 }
@@ -2876,21 +2850,12 @@ async fn run(
             _ => Ok(LiveReply::Result(Ok(None))),
         };
     };
-    let answered = answers.then(|| Arc::clone(&catalog.bus.answers));
-    let asks = catalog
-        .bus
-        .asking
-        .load(Ordering::SeqCst)
-        .then(|| Arc::clone(&catalog.bus.answers));
+    let answered = Some(Arc::clone(&catalog.bus.answers));
     let mut observer = Observer {
         id,
         outgoing: outgoing.clone(),
         catalog: catalog.clone(),
-        calls: SentCalls::new(compact)
-            .output_prefix(output_prefix)
-            .shared_images(shared_images)
-            .answers(answered.clone())
-            .asks(asks),
+        calls: SentCalls::new().answers(answered.clone()).asks(answered),
         extend_yield,
     };
     match operation {
@@ -2920,7 +2885,6 @@ async fn run(
                 if resumable {
                     *full = Some(FullReply::Execution {
                         execution: Box::new(value),
-                        compact,
                         status: Some(line),
                     });
                 }
@@ -2943,7 +2907,6 @@ async fn run(
             if resumable {
                 *full = Some(FullReply::Execution {
                     execution: Box::new(execution),
-                    compact,
                     status: Some(line),
                 });
             }
@@ -2960,27 +2923,11 @@ async fn run(
                     match encode_call_reply_fast(
                         id,
                         output,
-                        compact,
-                        output_prefix,
-                        resumable,
                         outgoing.limit.load(Ordering::Relaxed),
                     )? {
-                        FastCallEncode::Direct { text, full_wire } => {
-                            if let Some(wire) = full_wire {
-                                *full = Some(FullReply::OutputWire { wire, compact });
-                            }
-                            Ok(LiveReply::Encoded(text))
-                        }
+                        FastCallEncode::Direct(text) => Ok(LiveReply::Encoded(text)),
                         FastCallEncode::Fallback(output) => {
-                            encode_output_sharing_images(*output, compact, output_prefix, shared_images).and_then(|value| {
-                                if resumable && value.get("output_prefix").is_some() {
-                                    *full = Some(FullReply::Value {
-                                        value: output_to_wire(output_from_wire(value.clone())?, compact)?,
-                                        status: None,
-                                    });
-                                }
-                                Ok(LiveReply::Result(Ok(Some(value))))
-                            })
+                            encode_output(*output).map(|value| LiveReply::Result(Ok(Some(value))))
                         }
                     }
                 }
@@ -3014,7 +2961,7 @@ async fn run(
                         origin_call_id: origin.into(),
                         outgoing: outgoing.clone(),
                         catalog: catalog.clone(),
-                        calls: SentCalls::new(compact),
+                        calls: SentCalls::new(),
                     })
                 })
                 .await;
@@ -3037,7 +2984,8 @@ async fn run(
         | RemoteOperation::CancelCall { .. }
         | RemoteOperation::Capabilities
         | RemoteOperation::RequestCapability { .. }
-        | RemoteOperation::HostInfo => Ok(LiveReply::Result(Ok(None))),
+        | RemoteOperation::HostInfo
+        | RemoteOperation::Peer { .. } => Ok(LiveReply::Result(Ok(None))),
     }
 }
 

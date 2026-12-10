@@ -320,7 +320,8 @@ fn scoped(operation: &RemoteOperation) -> Option<&str> {
         | RemoteOperation::Notices { session_id, .. } => Some(session_id),
         RemoteOperation::Capabilities
         | RemoteOperation::RequestCapability { .. }
-        | RemoteOperation::HostInfo => None,
+        | RemoteOperation::HostInfo
+        | RemoteOperation::Peer { .. } => None,
     }
 }
 
@@ -1402,35 +1403,21 @@ impl Client {
                 freeform,
                 context,
                 hand,
-                compact,
-                output_prefix,
-                answers,
-                asked,
             } => {
                 if self.served_again(id) {
                     return Ok(None);
                 }
-                if asked {
-                    let mut kept = input.clone();
-                    if let (Some(hand), Value::Object(fields)) = (&hand, &mut kept) {
-                        fields.insert("hand".into(), Value::String(hand.clone()));
-                    }
-                    self.answers.keep(
-                        answer_key(&context.session_id, &asked_key(&context.call_id)),
-                        kept,
-                    );
+                let mut kept = input.clone();
+                if let (Some(hand), Value::Object(fields)) = (&hand, &mut kept) {
+                    fields.insert("hand".into(), Value::String(hand.clone()));
                 }
-                return Ok(Some(self.callback(
-                    id,
-                    name,
-                    input,
-                    freeform,
-                    context,
-                    hand,
-                    compact,
-                    output_prefix,
-                    answers,
-                )));
+                self.answers.keep(
+                    answer_key(&context.session_id, &asked_key(&context.call_id)),
+                    kept,
+                );
+                return Ok(Some(
+                    self.callback(id, name, input, freeform, context, hand),
+                ));
             }
             _ => return Err(error("unexpected runner frame")),
         }
@@ -1446,11 +1433,8 @@ impl Client {
         freeform: bool,
         context: RemoteContext,
         hand: Option<String>,
-        compact: bool,
-        output_prefix: bool,
-        answers: bool,
     ) -> HostFuture<'static, ()> {
-        let recorded = answers.then(|| answer_key(&context.session_id, &context.call_id));
+        let recorded = answer_key(&context.session_id, &context.call_id);
         let answers = Arc::clone(&self.answers);
         let key = (
             context.session_id.clone(),
@@ -1506,9 +1490,7 @@ impl Client {
                         );
                     });
                 }
-                if let Some(recorded) = &recorded {
-                    answers.record(recorded.clone(), output);
-                }
+                answers.record(recorded.clone(), output);
             };
             let execution = Abortable::new(
                 async move {
@@ -1516,6 +1498,32 @@ impl Client {
                         Some(local) => Some(local),
                         None => adopted(&adopter, &context.session_id, &name).await,
                     };
+                    if hand.is_none() && name == crate::embedded::COPY_HOST_TOOL {
+                        let (_, mut authoritative) = local.ok_or_else(|| {
+                            error("brain callback origin for cross-hand copy unavailable")
+                        })?;
+                        let hands = hands
+                            .or_else(|| {
+                                adopter
+                                    .upgrade()
+                                    .and_then(|client| Option::clone(&client.hands.get()))
+                            })
+                            .ok_or_else(|| error("this brain does not route cross-hand copy"))?;
+                        let req = super::parse_copy_request(input)?;
+                        authoritative.call_id = context.call_id;
+                        let owned = authoritative.owned();
+                        let mut output = hands
+                            .copy(
+                                req.from_hand.as_deref(),
+                                &req.from_path,
+                                req.to_hand.as_deref(),
+                                &req.to_path,
+                                owned.as_context().with_deferred_output(),
+                            )
+                            .await;
+                        hold(&mut output);
+                        return encode_output(output);
+                    }
                     if let Some(hand) = hand {
                         let (_, mut authoritative) = local.ok_or_else(|| {
                             error(format!(
@@ -1553,7 +1561,7 @@ impl Client {
                                 .await
                         };
                         hold(&mut output);
-                        return encode_output(output, compact, output_prefix);
+                        return encode_output(output);
                     }
                     let Some((Some(tool), mut authoritative)) = local else {
                         return Err(error(format!("brain callback tool `{name}` unavailable")));
@@ -1578,7 +1586,7 @@ impl Client {
                         Err(refused) => refused,
                     };
                     hold(&mut output);
-                    encode_output(output, compact, output_prefix)
+                    encode_output(output)
                 },
                 registration,
             );
@@ -1819,12 +1827,7 @@ impl Client {
             id,
             operation,
             max_frame_bytes: self.max_frame_bytes,
-            compact: true,
-            output_prefix: true,
             resumable: self.resumes.is_some(),
-            answers: true,
-            asks: true,
-            shared_images: true,
             extend_yield: self.operation_timeout.is_some(),
         }
     }

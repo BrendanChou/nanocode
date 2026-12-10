@@ -6,6 +6,7 @@ mod executors;
 mod frame;
 mod hand;
 mod message;
+mod peer;
 #[cfg(not(target_family = "wasm"))]
 mod queue;
 pub mod wire;
@@ -24,8 +25,7 @@ pub use client::{
     RemoteDelivery, RemoteLedger, RemoteLink, RemoteReply, RemoteRequest, ResumedReply,
 };
 pub use compact::{
-    Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output,
-    encode_output_sharing_images, output_from_wire, output_to_wire,
+    Answers, ReceivedCalls, SentCalls, answer_key, asked_key, encode_output, output_from_wire,
 };
 pub use executors::{
     CodeModeExecutors, ExecutorReadiness, ExecutorReason, ExecutorSelection, ExecutorSnapshot,
@@ -37,9 +37,16 @@ pub use hand::{
     HandActivity, HandBrain, HandCapabilities, HandConnection, HandCore, HandHost, HandSession,
     HostInfoSource, cut_output_for_sim,
 };
-pub use message::{MessageLink, MessageWriter, SocketMessage};
 #[cfg(not(target_family = "wasm"))]
-pub use message::{websocket, websocket_with_decoder};
+pub use message::websocket;
+pub use message::{MessageLink, MessageWriter, SocketMessage};
+pub use peer::{
+    PEER_CHUNK_BYTES, PEER_RELAY_CHUNK_BYTES, PEER_RELAY_WINDOW, PEER_TTL_MS, PEER_WIRE_PROTOCOL,
+    PeerCommit, PeerCopyRequest, PeerCopyResult, PeerEntryKind, PeerEntryMeta, PeerFrameDecoder,
+    PeerFrameEncoder, PeerOperation, PeerPacket, PeerReadReply, PeerReceiveReply, PeerServeReply,
+    PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
+    hex_encode, parse_copy_request, random_token,
+};
 pub use wire::{WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
 
 #[cfg(not(target_family = "wasm"))]
@@ -455,6 +462,9 @@ pub enum RemoteOperation {
         reason: String,
     },
     HostInfo,
+    Peer {
+        operation: PeerOperation,
+    },
 }
 
 fn unsaved(issue: String) -> CodeModeHostError {
@@ -772,6 +782,13 @@ impl CodeModeHost for RemoteCodeModeHost {
                 .map_err(|issue| CodeModeHostError::new(format!("hand permission: {issue}")))
         })
     }
+    fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        Box::pin(async move {
+            self.transport
+                .call(RemoteOperation::Peer { operation })
+                .await
+        })
+    }
     fn supports_cells(&self) -> bool {
         true
     }
@@ -918,8 +935,62 @@ impl CodeModeHost for RemoteCodeModeHost {
         })
     }
     fn route_hands(&self, name: &str, hands: Arc<dyn HandCalls>) {
+        struct Origin {
+            here: Arc<str>,
+            hands: Arc<dyn HandCalls>,
+        }
+        impl HandCalls for Origin {
+            fn here(&self, hand: &str) -> bool {
+                self.hands.here(hand)
+            }
+            fn auto(&self, tool: &str) -> bool {
+                self.hands.auto(tool)
+            }
+            fn call<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.call(hand, name, input, context)
+            }
+            fn recover<'a>(
+                &'a self,
+                hand: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, Option<ToolOutput>> {
+                self.hands.recover(hand, context)
+            }
+            fn call_once<'a>(
+                &'a self,
+                hand: &'a str,
+                name: &'a str,
+                input: Value,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.call_once(hand, name, input, context)
+            }
+            fn copy<'a>(
+                &'a self,
+                from_hand: Option<&'a str>,
+                from_path: &'a str,
+                to_hand: Option<&'a str>,
+                to_path: &'a str,
+                context: ToolContext<'a>,
+            ) -> HostFuture<'a, ToolOutput> {
+                self.hands.copy(
+                    from_hand.or(Some(self.here.as_ref())),
+                    from_path,
+                    to_hand.or(Some(self.here.as_ref())),
+                    to_path,
+                    context,
+                )
+            }
+        }
+        let here: Arc<str> = Arc::from(name);
         self.hand.set(Some(name.into()));
-        self.transport.route_hands(hands);
+        self.transport.route_hands(Arc::new(Origin { here, hands }));
     }
     fn begin_turn(&self, session_id: &str) {
         if let Err(error) = self.transport.notify(RemoteOperation::BeginTurn {
@@ -1114,17 +1185,7 @@ pub enum RemoteFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_frame_bytes: Option<usize>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        compact: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        output_prefix: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         resumable: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        answers: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        asks: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        shared_images: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend_yield: bool,
     },
@@ -1144,14 +1205,6 @@ pub enum RemoteFrame {
         context: RemoteContext,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         hand: Option<String>,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        compact: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        output_prefix: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        answers: bool,
-        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-        asked: bool,
     },
     CallbackCancel {
         id: u64,

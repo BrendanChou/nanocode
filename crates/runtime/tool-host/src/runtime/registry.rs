@@ -1029,6 +1029,36 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         Box::pin(Self::execute_nested(self, name, input, context))
     }
 
+    fn execute_host_nested<'a>(
+        &'a self,
+        name: &'a str,
+        input: Value,
+        context: ToolContext<'a>,
+    ) -> crate::embedded::HostFuture<'a, ToolOutput> {
+        if name == nanocode_code_mode::embedded::COPY_HOST_TOOL {
+            let calls = self.hand_calls.clone();
+            return Box::pin(async move {
+                let Some(calls) = calls else {
+                    return ToolOutput::error("cross-hand copy is not available in this host");
+                };
+                let req = match nanocode_code_mode::remote::parse_copy_request(input) {
+                    Ok(req) => req,
+                    Err(err) => return ToolOutput::error(err.to_string()),
+                };
+                calls
+                    .copy(
+                        req.from_hand.as_deref(),
+                        &req.from_path,
+                        req.to_hand.as_deref(),
+                        &req.to_path,
+                        context,
+                    )
+                    .await
+            });
+        }
+        Box::pin(Self::execute_nested(self, name, input, context))
+    }
+
     fn recover_nested<'a>(
         &'a self,
         name: &'a str,

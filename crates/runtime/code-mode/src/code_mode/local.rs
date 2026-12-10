@@ -204,6 +204,30 @@ impl CodeModeToolset for LocalTools {
         input: Value,
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
+        if name == crate::embedded::COPY_HOST_TOOL {
+            let Some((here, hands)) = &self.hands else {
+                return Box::pin(async {
+                    ToolOutput::error("cross-hand copy is not available in this host")
+                });
+            };
+            let here = Arc::clone(here);
+            let hands = Arc::clone(hands);
+            return Box::pin(async move {
+                let req = match crate::remote::parse_copy_request(input) {
+                    Ok(req) => req,
+                    Err(err) => return ToolOutput::error(err.to_string()),
+                };
+                hands
+                    .copy(
+                        req.from_hand.as_deref().or(Some(here.as_ref())),
+                        &req.from_path,
+                        req.to_hand.as_deref().or(Some(here.as_ref())),
+                        &req.to_path,
+                        context,
+                    )
+                    .await
+            });
+        }
         let found = find(&self.host, name).or_else(|| find(&self.tools, name));
         execute(found, name, input, context)
     }

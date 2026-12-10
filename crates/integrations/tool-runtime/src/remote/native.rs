@@ -205,7 +205,7 @@ const UNRESPONSIVE: &str =
 async fn read_live_batch<S: Stream<Item = Result<Message, nanocode_websocket::Error>> + Unpin>(
     socket: &mut S,
     liveness: &Liveness,
-    decoder: &mut Option<WireDecoder>,
+    decoder: &mut WireDecoder,
     watchdog: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
 ) -> Result<Option<Vec<String>>, CodeModeHostError> {
     nanocode_sync::select! {
@@ -233,10 +233,10 @@ pub(super) enum Dial {
 async fn connect(
     target: crate::attachment::AttachmentTarget,
     policy: SocketPolicy,
-) -> Result<(DialedSocket, bool), CodeModeHostError> {
+) -> Result<DialedSocket, CodeModeHostError> {
     dial_staged(&target, &nanocode_http::types::HeaderMap::new(), policy)
         .await
-        .map(|(socket, _, _, compressed)| (socket, compressed))
+        .map(|(socket, _, _)| socket)
         .map_err(|failure| match failure {
             Dial::Rejected(error, _) | Dial::Failed(error) => error,
         })
@@ -289,7 +289,7 @@ pub(super) async fn dial_staged(
     target: &crate::attachment::AttachmentTarget,
     headers: &nanocode_http::types::HeaderMap,
     policy: SocketPolicy,
-) -> Result<(DialedSocket, DialStages, Option<String>, bool), Dial> {
+) -> Result<(DialedSocket, DialStages, Option<String>), Dial> {
     validate_policy(policy).map_err(|issue| Dial::Rejected(issue, None))?;
     nanocode_tls::install_default_rustls_crypto_provider();
     let mut request = target
@@ -367,42 +367,42 @@ pub(super) async fn dial_staged(
             None => nanocode_websocket::MaybeTlsStream::Plain(tcp),
         };
         lap(&mut stages.tls);
-        let upgraded =
+        let (socket, response) =
             nanocode_websocket::client_async_with_config(request, stream, Some(config(policy)))
                 .await
-                .map(|(socket, response)| {
-                    let held = offered.filter(|offered| {
-                        response.headers().get(crate::remote::CATALOG_HEADER) == Some(offered)
-                    });
-                    let compressed = negotiate_wire(
-                        response
-                            .headers()
-                            .get(WIRE_HEADER)
-                            .and_then(|value| value.to_str().ok()),
-                    ) == Some(WIRE_ZSTD_STREAM);
-                    (
-                        socket,
-                        held.and_then(|held| held.to_str().ok().map(str::to_owned)),
-                        compressed,
-                    )
-                })
                 .map_err(rejection)?;
+        if negotiate_wire(
+            response
+                .headers()
+                .get(WIRE_HEADER)
+                .and_then(|value| value.to_str().ok()),
+        ) != Some(WIRE_ZSTD_STREAM)
+        {
+            return Err(Dial::Rejected(
+                error("brain did not negotiate nanocode-wire: zstd-stream"),
+                Some(426),
+            ));
+        }
+        let held = offered
+            .filter(|offered| {
+                response.headers().get(crate::remote::CATALOG_HEADER) == Some(offered)
+            })
+            .and_then(|held| held.to_str().ok().map(str::to_owned));
         lap(&mut stages.upgrade);
-        Ok(upgraded)
+        Ok((socket, held))
     })
     .await
     .map_err(|issue| Dial::Failed(error(issue)))??;
-    let (socket, held, compressed) = socket;
+    let (socket, held) = socket;
     nanocode_trace::debug!(
         trust_ms = stages.trust.as_millis(),
         dns_ms = stages.dns.as_millis(),
         tcp_ms = stages.tcp.as_millis(),
         tls_ms = stages.tls.as_millis(),
         upgrade_ms = stages.upgrade.as_millis(),
-        compressed,
         "dialed the brain"
     );
-    Ok((socket, stages, held, compressed))
+    Ok((socket, stages, held))
 }
 
 fn rejection(issue: nanocode_websocket::Error) -> Dial {
@@ -426,7 +426,7 @@ async fn accept(
     listener: &TcpListener,
     bearer: &str,
     policy: SocketPolicy,
-) -> Result<(WebSocketStream<TcpStream>, bool), CodeModeHostError> {
+) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
     validate_policy(policy)?;
     if !listener.local_addr().map_err(error)?.ip().is_loopback() {
         return Err(error(
@@ -441,7 +441,7 @@ async fn handshake(
     stream: TcpStream,
     bearer: &str,
     policy: SocketPolicy,
-) -> Result<(WebSocketStream<TcpStream>, bool), CodeModeHostError> {
+) -> Result<WebSocketStream<TcpStream>, CodeModeHostError> {
     validate_policy(policy)?;
     if bearer.is_empty() {
         return Err(error(
@@ -450,7 +450,6 @@ async fn handshake(
     }
     stream.set_nodelay(true).map_err(error)?;
     let refused = AtomicBool::new(false);
-    let compressed = AtomicBool::new(false);
     let authenticate = |request: &nanocode_websocket::server::Request,
                         mut response: nanocode_websocket::server::Response| {
         let header = request
@@ -480,14 +479,18 @@ async fn handshake(
                     .headers()
                     .get(WIRE_HEADER)
                     .and_then(|value| value.to_str().ok()),
-            ) == Some(WIRE_ZSTD_STREAM)
+            ) != Some(WIRE_ZSTD_STREAM)
             {
-                response.headers_mut().insert(
-                    WIRE_HEADER,
-                    nanocode_http::types::HeaderValue::from_static(WIRE_ZSTD_STREAM),
-                );
-                compressed.store(true, Ordering::Relaxed);
+                let mut rejection = nanocode_websocket::server::ErrorResponse::new(Some(
+                    "hand requires nanocode-wire: zstd-stream".into(),
+                ));
+                *rejection.status_mut() = nanocode_http::types::StatusCode::UPGRADE_REQUIRED;
+                return Err(rejection);
             }
+            response.headers_mut().insert(
+                WIRE_HEADER,
+                nanocode_http::types::HeaderValue::from_static(WIRE_ZSTD_STREAM),
+            );
             Ok(response)
         } else if header.is_none() && protocol.is_some() {
             refused.store(true, Ordering::Relaxed);
@@ -528,7 +531,7 @@ async fn handshake(
             nanocode_websocket::CloseCode::Policy
         )));
     }
-    Ok((socket, compressed.load(Ordering::Relaxed)))
+    Ok(socket)
 }
 
 const REFUSED_CREDENTIAL: &str = "invalid runner credential";
@@ -536,19 +539,15 @@ const REFUSED_CREDENTIAL: &str = "invalid runner credential";
 async fn read_frames<S: Stream<Item = Result<Message, nanocode_websocket::Error>> + Unpin>(
     socket: &mut S,
     liveness: &Liveness,
-    decoder: &mut Option<WireDecoder>,
+    decoder: &mut WireDecoder,
 ) -> Result<Option<Vec<String>>, CodeModeHostError> {
     while let Some(message) = socket.next().await {
         let message = message.map_err(error)?;
         liveness.touch();
         match message {
-            Message::Text(text) if decoder.is_none() => {
+            Message::Binary(bytes) => {
                 liveness.heard.fire();
-                return Ok(Some(vec![text.into_string()]));
-            }
-            Message::Binary(bytes) if decoder.is_some() => {
-                liveness.heard.fire();
-                let frames = decoder.as_mut().expect("decoder present").decode(&bytes)?;
+                let frames = decoder.decode(&bytes)?;
                 if !frames.is_empty() {
                     return Ok(Some(frames));
                 }
@@ -579,13 +578,10 @@ async fn read_frames<S: Stream<Item = Result<Message, nanocode_websocket::Error>
 async fn write<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
     socket: &mut S,
     text: String,
-    encoder: &mut Option<WireEncoder>,
+    encoder: &mut WireEncoder,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
-    let message = match encoder.as_mut() {
-        Some(encoder) => Message::Binary(encoder.encode_one(&text)),
-        None => Message::text(text),
-    };
+    let message = Message::Binary(encoder.encode_one(&text));
     nanocode_platform::timeout(policy.request_timeout, socket.send(message))
         .await
         .map_err(|_| error("remote write deadline elapsed"))?
@@ -598,21 +594,12 @@ async fn write_all<
 >(
     socket: &mut S,
     frames: &mut Vec<T>,
-    encoder: &mut Option<WireEncoder>,
+    encoder: &mut WireEncoder,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
     let result = nanocode_platform::timeout(policy.request_timeout, async {
-        match encoder.as_mut() {
-            Some(encoder) => {
-                let bytes = encoder.encode_batch(frames);
-                socket.feed(Message::Binary(bytes)).await?;
-            }
-            None => {
-                for frame in frames.iter() {
-                    socket.feed(Message::text(frame.as_wire_str())).await?;
-                }
-            }
-        }
+        let bytes = encoder.encode_batch(frames);
+        socket.feed(Message::Binary(bytes)).await?;
         socket.flush().await
     })
     .await
@@ -636,7 +623,7 @@ fn writer<
     policy: SocketPolicy,
     liveness: Arc<Liveness>,
     reason: Arc<Atom<Option<&'static str>>>,
-    mut encoder: Option<WireEncoder>,
+    mut encoder: WireEncoder,
 ) -> (mpsc::UnboundedSender<T>, Writer) {
     let (tx, mut rx) = mpsc::unbounded_channel();
     let task = nanocode_platform::spawn_task(async move {
@@ -687,13 +674,13 @@ impl SocketTransport {
         target: crate::attachment::AttachmentTarget,
         policy: SocketPolicy,
     ) -> Result<Self, CodeModeHostError> {
-        let (socket, compressed) = connect(target, policy).await?;
+        let socket = connect(target, policy).await?;
         Self::start(
             socket,
             None,
+            WireDecoder::new(policy.max_frame_bytes),
             policy,
             Some(policy.request_timeout),
-            compressed,
         )
         .await
     }
@@ -702,24 +689,25 @@ impl SocketTransport {
         bearer: &str,
         policy: SocketPolicy,
     ) -> Result<Self, CodeModeHostError> {
-        let (socket, compressed) = accept(listener, bearer, policy).await?;
+        let socket = accept(listener, bearer, policy).await?;
         Self::start(
             socket,
             None,
+            WireDecoder::new(policy.max_frame_bytes),
             policy,
             Some(policy.request_timeout),
-            compressed,
         )
         .await
     }
     pub(crate) async fn established<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         socket: WebSocketStream<S>,
         catalog: String,
+        decoder: WireDecoder,
         policy: SocketPolicy,
         operation_timeout: Option<Duration>,
     ) -> Result<Self, CodeModeHostError> {
         validate_policy(policy)?;
-        Self::start(socket, Some(catalog), policy, operation_timeout, false).await
+        Self::start(socket, Some(catalog), decoder, policy, operation_timeout).await
     }
     pub fn definitions(&self) -> Vec<ToolDefinition> {
         self.definitions.clone()
@@ -763,12 +751,11 @@ impl SocketTransport {
     async fn start<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         mut socket: WebSocketStream<S>,
         catalog: Option<String>,
+        mut decoder: WireDecoder,
         policy: SocketPolicy,
         operation_timeout: Option<Duration>,
-        compressed: bool,
     ) -> Result<Self, CodeModeHostError> {
         let liveness = Liveness::new();
-        let mut decoder = compressed.then(|| WireDecoder::new(policy.max_frame_bytes));
         let mut buffered = Vec::new();
         let RemoteCatalog {
             definitions,
@@ -814,7 +801,7 @@ impl SocketTransport {
             token: Arc::new(Signal::new()),
             reason: Arc::default(),
         };
-        let encoder = compressed.then(WireEncoder::new);
+        let encoder = WireEncoder::new();
         let (wire, mut writer) = writer(
             sink,
             policy,
@@ -1184,6 +1171,11 @@ impl HandHost for NativeHost {
     fn spawn(&self, task: HostFuture<'static, ()>) {
         nanocode_platform::spawn_task(task);
     }
+
+    fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        let workspace = self.workspace.clone();
+        Box::pin(async move { super::peer::execute_peer(&workspace, operation).await })
+    }
 }
 
 fn with_notices(mut output: ToolOutput, notices: Vec<String>) -> ToolOutput {
@@ -1399,9 +1391,8 @@ pub async fn serve_accept(
     tools: crate::Tools,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
-    let (socket, compressed) = accept(listener, bearer, policy).await?;
+    let socket = accept(listener, bearer, policy).await?;
     serve_once(
-        compressed,
         socket,
         workspace,
         tools,
@@ -1420,9 +1411,8 @@ pub async fn serve_connect_with(
     policy: SocketPolicy,
     options: ExecutorOptions,
 ) -> Result<(), CodeModeHostError> {
-    let (socket, compressed) = connect(target, policy).await?;
+    let socket = connect(target, policy).await?;
     serve_once(
-        compressed,
         socket,
         workspace,
         tools,
@@ -1470,16 +1460,15 @@ pub(super) async fn serve_tracked_stream(
     meter: Option<Arc<Meter>>,
     heard: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
-    let (socket, compressed) = handshake(stream, bearer, policy).await?;
+    let socket = handshake(stream, bearer, policy).await?;
     serve_once(
-        compressed, socket, workspace, tools, policy, options, activity, meter, heard,
+        socket, workspace, tools, policy, options, activity, meter, heard,
     )
     .await
 }
 
 #[expect(clippy::too_many_arguments, reason = "one connection's state")]
 async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
-    compressed: bool,
     socket: WebSocketStream<S>,
     workspace: &Path,
     tools: crate::Tools,
@@ -1497,7 +1486,6 @@ async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         meter,
         Role::Current,
         None,
-        compressed,
         heard,
         || {},
     )
@@ -1528,13 +1516,12 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     meter: Option<Arc<Meter>>,
     role: Role,
     held: Option<String>,
-    compressed: bool,
     heard: impl FnOnce() + Send,
     moved: impl FnOnce() + Send,
 ) -> Served {
     let liveness = Liveness::new();
     let result = serve_link(
-        socket, core, policy, meter, &liveness, role, held, compressed, heard, moved,
+        socket, core, policy, meter, &liveness, role, held, heard, moved,
     )
     .await;
     Served {
@@ -1553,15 +1540,14 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     liveness: &Arc<Liveness>,
     role: Role,
     held: Option<String>,
-    compressed: bool,
     heard: impl FnOnce() + Send,
     moved: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
     let mut heard = Some(heard);
     let mut moved = Some(moved);
     let mut moving = false;
-    let mut encoder = compressed.then(WireEncoder::new);
-    let mut decoder = compressed.then(|| WireDecoder::new(policy.max_frame_bytes));
+    let mut encoder = WireEncoder::new();
+    let mut decoder = WireDecoder::new(policy.max_frame_bytes);
     let catalog = core.held_catalog(policy.max_frame_bytes, held).await?;
     let catalog = match &meter {
         Some(meter) => meter.catalog(catalog),

@@ -17,7 +17,7 @@ use nanocode_code_mode::embedded::{CodeModeHostError, HandCalls, HostFuture};
 use nanocode_code_mode::remote::{
     Carried, CodeModeExecutors, NOT_RECEIVED, PEER_CLOSED, RemoteBarrier, RemoteCatalog,
     RemoteCodeModeHost, RemoteContext, RemoteDelivery, RemoteFrame, RemoteLink, RemoteOperation,
-    RemoteReply, RemoteTransport, output_from_wire, output_to_wire,
+    RemoteReply, RemoteTransport, encode_output, output_from_wire,
 };
 use nanocode_code_mode::{ToolContext, ToolOutput, ToolOutputBody};
 use nanocode_durability_core::{
@@ -1316,10 +1316,6 @@ impl World {
                 Some(TURN.to_owned()),
             ),
             hand: Some(hand),
-            compact: false,
-            output_prefix: false,
-            answers: false,
-            asked: false,
         }
         .encode(FRAME_BYTES_MAX)
         .expect("a simulated callback fits its frame")
@@ -1384,7 +1380,7 @@ impl World {
     fn sent(&self, label: &str, send: u64) -> Value {
         let text = format!("{label}{SEND}{send}");
         if self.fleet() {
-            output_to_wire(ToolOutput::text(text), false).expect("a simulated output encodes")
+            encode_output(ToolOutput::text(text)).expect("a simulated output encodes")
         } else {
             json!(text)
         }

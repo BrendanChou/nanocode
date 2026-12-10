@@ -568,12 +568,20 @@ impl RunnerPool {
             .state
             .read(|state| validate_registration(state, &config.name, config.mode))?;
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
-        let (socket, first) = dial(&target, &config.name).await?;
+        let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
-            let transport =
-                SocketTransport::established(socket, first, SocketPolicy::runner(), config.timeout)
-                    .await
-                    .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+            let decoder = decoder.ok_or_else(|| {
+                AttachmentError::Catalog("hand requires nanocode-wire: zstd-stream".into())
+            })?;
+            let transport = SocketTransport::established(
+                socket,
+                first,
+                decoder,
+                SocketPolicy::runner(),
+                config.timeout,
+            )
+            .await
+            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
             let name = match transport.name() {
                 Some(advertised) if !config.named => {
                     self.inner
@@ -1225,7 +1233,7 @@ fn executor_monitor(
 async fn dial(
     target: &AttachmentTarget,
     name: &str,
-) -> Result<(DialedSocket, String), AttachmentError> {
+) -> Result<(DialedSocket, String, Option<crate::remote::WireDecoder>), AttachmentError> {
     use nanocode_websocket::IntoClientRequest;
     let mut request = target
         .endpoint()
@@ -1239,42 +1247,70 @@ async fn dial(
     request
         .headers_mut()
         .insert(nanocode_http::types::header::AUTHORIZATION, authorization);
+    request.headers_mut().insert(
+        crate::remote::WIRE_HEADER,
+        nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
+    );
     let connector = super::driver::tls_connector(&request)
         .await
         .map_err(|failure| error(format!("preparing TLS for runner WebSocket: {failure}")))?;
-    let (mut socket, _) = nanocode_platform::timeout(
+    let (mut socket, response) = nanocode_platform::timeout(
         super::driver::HANDSHAKE_TIMEOUT,
         nanocode_websocket::connect_async_tls_with_config(request, None, true, connector),
     )
     .await
     .map_err(websocket_upgrade_error)?
     .map_err(dial_upgrade_error)?;
+    let mut decoder = (crate::remote::negotiate_wire(
+        response
+            .headers()
+            .get(crate::remote::WIRE_HEADER)
+            .and_then(|value| value.to_str().ok()),
+    ) == Some(crate::remote::WIRE_ZSTD_STREAM))
+    .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
     nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
         runner = name, "waiting for runner catalog after WebSocket upgrade");
-    let first = wait_for_catalog(&mut socket).await?;
-    Ok((socket, first))
+    let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
+    Ok((socket, first, decoder))
 }
 async fn wait_for_catalog<S>(
     socket: &mut nanocode_websocket::WebSocketStream<S>,
+    decoder: Option<&mut crate::remote::WireDecoder>,
 ) -> Result<String, AttachmentError>
 where
     S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
 {
-    nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, first_text(socket))
-        .await
-        .map_err(catalog_wait_error)?
+    nanocode_platform::timeout(
+        super::driver::HANDSHAKE_TIMEOUT,
+        first_catalog(socket, decoder),
+    )
+    .await
+    .map_err(catalog_wait_error)?
 }
 
-async fn first_text<S>(
+async fn first_catalog<S>(
     socket: &mut nanocode_websocket::WebSocketStream<S>,
+    mut decoder: Option<&mut crate::remote::WireDecoder>,
 ) -> Result<String, AttachmentError>
 where
     S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
 {
     while let Some(message) = socket.next().await {
         match message.map_err(catalog_wait_error)? {
-            Message::Text(text) => return Ok(text.to_string()),
-            Message::Binary(_) => return Err(catalog_wait_error("runner sent a binary frame")),
+            Message::Text(text) if decoder.is_none() => return Ok(text.to_string()),
+            Message::Binary(bytes) if decoder.is_some() => {
+                let frames = decoder
+                    .as_mut()
+                    .expect("decoder present")
+                    .decode(&bytes)
+                    .map_err(catalog_wait_error)?;
+                if let Some(first) = frames.into_iter().next() {
+                    return Ok(first);
+                }
+            }
+            Message::Binary(_) | Message::Text(_) => {
+                return Err(catalog_wait_error("runner sent unexpected frame type"));
+            }
             Message::Close(Some(frame)) => {
                 return Err(error(format!(
                     "runner closed before publishing its catalog (WebSocket close code {})",
@@ -1295,18 +1331,21 @@ fn code_mode_catalog(first: &str) -> bool {
 }
 const UNNAMED_EXECUTOR: &str = "executor";
 const DUPLICATE_EXECUTOR: &str = "another runner already uses this name; pass a different --name";
+#[allow(clippy::too_many_arguments)]
 async fn incoming_executor(
     socket: nanocode_websocket::WebSocketStream<TcpStream>,
     first: String,
+    decoder: crate::remote::WireDecoder,
     pool: Weak<PoolInner>,
     endpoint: String,
     timeout: Option<Duration>,
     mode: RemoteMode,
     workspace: Option<PathBuf>,
 ) -> Result<(), AttachmentError> {
-    let transport = SocketTransport::established(socket, first, SocketPolicy::runner(), timeout)
-        .await
-        .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+    let transport =
+        SocketTransport::established(socket, first, decoder, SocketPolicy::runner(), timeout)
+            .await
+            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
     let name = transport.name().unwrap_or(UNNAMED_EXECUTOR).to_owned();
     let pool = RunnerPool {
         inner: pool.upgrade().ok_or(AttachmentError::Closed)?,
@@ -1545,6 +1584,7 @@ async fn incoming(
     workspace: Option<PathBuf>,
 ) -> Result<(), AttachmentError> {
     let refused = std::sync::atomic::AtomicBool::new(false);
+    let compressed = std::sync::atomic::AtomicBool::new(false);
     let authenticate = |request: &Request, mut response: Response| {
         let bearer = request
             .headers()
@@ -1570,6 +1610,19 @@ async fn incoming(
             );
         }
         if bearer.or(protocol) == Some(token.as_str()) {
+            if crate::remote::negotiate_wire(
+                request
+                    .headers()
+                    .get(crate::remote::WIRE_HEADER)
+                    .and_then(|value| value.to_str().ok()),
+            ) == Some(crate::remote::WIRE_ZSTD_STREAM)
+            {
+                response.headers_mut().insert(
+                    crate::remote::WIRE_HEADER,
+                    nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
+                );
+                compressed.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             Ok(response)
         } else if bearer.is_none() && protocol.is_some() {
             refused.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -1610,9 +1663,18 @@ async fn incoming(
             .into(),
         ));
     }
-    let first = wait_for_catalog(&mut socket).await?;
+    let mut decoder = compressed
+        .load(std::sync::atomic::Ordering::Relaxed)
+        .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
+    let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
     if code_mode_catalog(&first) {
-        return incoming_executor(socket, first, pool, endpoint, timeout, mode, workspace).await;
+        let decoder = decoder.ok_or_else(|| {
+            AttachmentError::Catalog("hand requires nanocode-wire: zstd-stream".into())
+        })?;
+        return incoming_executor(
+            socket, first, decoder, pool, endpoint, timeout, mode, workspace,
+        )
+        .await;
     }
     let mut frames = socket
         .with(|text: String| future::ready(Ok::<_, nanocode_websocket::Error>(Message::text(text))))

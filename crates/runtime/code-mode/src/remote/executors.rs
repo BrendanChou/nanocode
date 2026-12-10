@@ -342,7 +342,11 @@ impl<'o> Delivered<'o> {
     }
 
     fn returned(call: &NestedToolCall) -> String {
-        let outcome = match call.structured_result.get("exit_code").and_then(Value::as_i64) {
+        let outcome = match call
+            .structured_result
+            .get("exit_code")
+            .and_then(Value::as_i64)
+        {
             Some(code) => format!("exit code {code}"),
             None if call.success => "returned".to_owned(),
             None => "failed".to_owned(),
@@ -401,7 +405,8 @@ impl CodeModeObserver for Delivered<'_> {
     fn update(&mut self, update: CodeModeUpdate<'_>) {
         match &update {
             CodeModeUpdate::NestedCallStarted { call_id, name, .. } => {
-                self.running.push(((*call_id).to_owned(), (*name).to_owned()));
+                self.running
+                    .push(((*call_id).to_owned(), (*name).to_owned()));
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
                 self.running.retain(|(call_id, _)| *call_id != call.call_id);
@@ -438,7 +443,7 @@ fn disconnected(name: &str) -> CodeModeHostError {
     ))
 }
 
-pub const PLACEMENT_INSTRUCTIONS: &str = "Code Mode scripts run on one machine: the hand that sent the prompt, the only attached hand, or the session's configured executor. Inside a script any tool call runs on another attached hand when its arguments include hand: \"<name>\", so one script can work on several machines at once, for example with Promise.all; tools.hands() lists them. Relative paths resolve from each hand's working directory; query pwd through the shell when an absolute path is needed.";
+pub const PLACEMENT_INSTRUCTIONS: &str = "Code Mode scripts run on one machine: the hand that sent the prompt, the only attached hand, or the session's configured executor. Inside a script any tool call runs on another attached hand when its arguments include hand: \"<name>\", so one script can work on several machines at once, for example with Promise.all; tools.hands() lists them. Use `await copy(\"handA:/src\", \"handB:/dst\")` (or `await copy(\"./local\", \"handB:/dst\")`) to stream files or directories directly between hands at network speed with SHA-256 verification. Relative paths resolve from each hand's working directory; query pwd through the shell when an absolute path is needed.";
 
 const HANDS_DESCRIPTION: &str = "List the hands attached to this session: whole machines, each with its own files, processes and tools. `hands` names them, `here` names the hand this script runs on, or is null on the brain's own machine, and `about` describes each: its platform, shell and OS version, working directory, tools, and capabilities such as a phone's photos or a browser's location, each with a `permission` of granted, prompt or denied. For a hand with reported permissions, `permission_source` is `live` after a successful refresh or `last_advertised` when a failed refresh leaves the catalog permissions in use. Inside exec, any tool call runs on another hand when its arguments include `hand: \"<name>\"`, for example `await Promise.all(names.map(hand => tools.exec_command({ cmd: \"uptime\", hand })))`; a freeform tool takes `{ input, hand }`. Calls without `hand` run where the script runs. Naming a hand that is not attached fails without running anything, and a hand lost mid-call leaves that call's outcome unknown. A capability whose permission is prompt needs the hand's user to allow it: `tools.hands({ request: { hand, capability, reason } })` asks them, with `reason` shown to them, and answers the new permission; a capability's tools may also ask on their first call. A hand whose `about` says `tools_only`, such as a browser tab or a phone, runs no scripts: call its tools with `hand` from a script that runs elsewhere. A machine that only runs scripts and has no tools or capabilities of its own is not a hand to call: it is listed only when it is `here`.";
 
@@ -518,6 +523,65 @@ impl HandCalls for ExecutorCalls {
                 }
             }
             self.call(hand, name, input, context).await
+        })
+    }
+
+    fn copy<'a>(
+        &'a self,
+        from_hand: Option<&'a str>,
+        from_path: &'a str,
+        to_hand: Option<&'a str>,
+        to_path: &'a str,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        Box::pin(async move {
+            let Some(state) = self.state.upgrade() else {
+                return ToolOutput::error("this session's hands are gone; nothing was copied");
+            };
+            let resolved = state.read(|state| {
+                let default_name = state.default.as_deref().or_else(|| {
+                    (state.executors.len() == 1)
+                        .then(|| state.executors.keys().next().map(AsRef::<str>::as_ref))
+                        .flatten()
+                });
+                let from_name = from_hand.or(default_name);
+                let to_name = to_hand.or(default_name);
+                let (Some(from_name), Some(to_name)) = (from_name, to_name) else {
+                    return Err(
+                        "copy requires explicit hand names when multiple hands are attached"
+                            .to_owned(),
+                    );
+                };
+                let Some(from_host) = state.executors.get(from_name).cloned() else {
+                    return Err(format!("hand `{from_name}` is not attached"));
+                };
+                let Some(to_host) = state.executors.get(to_name).cloned() else {
+                    return Err(format!("hand `{to_name}` is not attached"));
+                };
+                Ok((from_host, to_host, from_name == to_name))
+            });
+            let (from_host, to_host, same_hand) = match resolved {
+                Ok(pair) => pair,
+                Err(message) => {
+                    return ToolOutput::error(message.clone())
+                        .with_structured_result(serde_json::json!(message));
+                }
+            };
+            match super::copy_between(
+                from_host.as_ref(),
+                from_path,
+                to_host.as_ref(),
+                to_path,
+                same_hand,
+            )
+            .await
+            {
+                Ok(result) => result.into_tool_output(),
+                Err(error) => {
+                    let msg = format!("cross-hand copy failed: {error}");
+                    ToolOutput::error(msg.clone()).with_structured_result(serde_json::json!(msg))
+                }
+            }
         })
     }
 }
@@ -1275,10 +1339,7 @@ impl CodeModeExecutors {
                     continue;
                 }
             };
-            match host
-                .wait_with_updates(input, context, &mut delivered)
-                .await
-            {
+            match host.wait_with_updates(input, context, &mut delivered).await {
                 Ok(execution)
                     if Self::missing_cell(&execution)
                         && (lost.is_some() || index + 1 < remaining) =>
@@ -1597,7 +1658,10 @@ mod tests {
     struct StaticHost(Vec<ToolDefinition>);
 
     impl CodeModeHost for StaticHost {
-        fn tool_definitions(&self, _session_id: &str) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
+        fn tool_definitions(
+            &self,
+            _session_id: &str,
+        ) -> Result<Vec<ToolDefinition>, CodeModeHostError> {
             Ok(self.0.clone())
         }
 
@@ -1621,7 +1685,8 @@ mod tests {
             .tool_definitions("sess-1")
             .expect_err("disconnected pinned hand must fail tool_definitions");
         assert!(
-            err.to_string().contains("hand `sandbox` selected for this session is not connected"),
+            err.to_string()
+                .contains("hand `sandbox` selected for this session is not connected"),
             "unexpected error: {err}"
         );
 
@@ -1635,7 +1700,9 @@ mod tests {
             serde_json::json!({"type": "object", "properties": {}}),
         );
         executors.insert("sandbox", Arc::new(StaticHost(vec![def])));
-        let defs = executors.tool_definitions("sess-1").expect("attached hand returns defs");
+        let defs = executors
+            .tool_definitions("sess-1")
+            .expect("attached hand returns defs");
         assert_eq!(defs.len(), 1);
         assert_eq!(defs[0].name(), "bash");
     }

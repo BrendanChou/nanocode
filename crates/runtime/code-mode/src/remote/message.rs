@@ -47,55 +47,7 @@ fn write_failed() -> CodeModeHostError {
 }
 
 impl<M: Send + 'static> MessageWriter<M> {
-    pub fn new<Si>(mut sink: Si) -> (Self, impl Future<Output = ()> + Send)
-    where
-        Si: Sink<M> + Unpin + Send + 'static,
-        M: From<String>,
-    {
-        let (writes, mut written) =
-            mpsc::unbounded_channel::<(Queued<M>, Option<oneshot::Sender<bool>>)>();
-        let failed = Arc::new(AtomicBool::new(false));
-        let failed_writer = Arc::clone(&failed);
-        let writer = async move {
-            let mut waiting = Vec::new();
-            while let Some(write) = written.recv().await {
-                let mut wrote = true;
-                let mut next = Some(write);
-                while let Some((queued, done)) = next.take() {
-                    match queued {
-                        Queued::Frames(frames) => {
-                            for frame in frames {
-                                if wrote && sink.feed(M::from(frame)).await.is_err() {
-                                    wrote = false;
-                                }
-                            }
-                        }
-                        Queued::Raw(messages) => {
-                            for message in messages {
-                                if wrote && sink.feed(message).await.is_err() {
-                                    wrote = false;
-                                }
-                            }
-                        }
-                    }
-                    waiting.extend(done);
-                    next = written.try_recv().ok();
-                }
-                wrote = wrote && sink.flush().await.is_ok();
-                for done in waiting.drain(..) {
-                    let _ = done.send(wrote);
-                }
-                if !wrote {
-                    failed_writer.store(true, Ordering::Release);
-                    return;
-                }
-            }
-            let _ = sink.close().await;
-        };
-        (Self { writes, failed }, writer)
-    }
-
-    pub fn compressed<Si>(
+    pub fn new<Si>(
         mut sink: Si,
         to_binary: fn(Vec<u8>) -> M,
     ) -> (Self, impl Future<Output = ()> + Send)
@@ -160,12 +112,11 @@ impl<M: Send + 'static> MessageWriter<M> {
     }
 
     #[cfg(not(target_family = "wasm"))]
-    pub fn spawn<Si>(sink: Si) -> Self
+    pub fn spawn<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> Self
     where
         Si: Sink<M> + Unpin + Send + 'static,
-        M: From<String>,
     {
-        let (writer, writing) = Self::new(sink);
+        let (writer, writing) = Self::new(sink, to_binary);
         nanocode_platform::spawn_task(writing);
         writer
     }
@@ -437,43 +388,13 @@ pub enum SocketMessage<M> {
 
 #[cfg(not(target_family = "wasm"))]
 #[expect(clippy::type_complexity, reason = "the link's boxed message stream")]
+#[allow(clippy::too_many_arguments)]
 pub fn websocket<St, M, E>(
     stream: St,
     writer: MessageWriter<M>,
     max_frame_bytes: Option<usize>,
     resumes: Option<String>,
-    classify: fn(M) -> SocketMessage<M>,
-    ping: fn() -> M,
-    (interval, timeout): (std::time::Duration, std::time::Duration),
-) -> (
-    MessageLink<nanocode_sync::stream::BoxStream<'static, Result<String, &'static str>>, M>,
-    impl Future<Output = &'static str> + Send,
-)
-where
-    St: Stream<Item = Result<M, E>> + Send + 'static,
-    M: Send + 'static,
-{
-    websocket_with_decoder(
-        stream,
-        writer,
-        max_frame_bytes,
-        resumes,
-        None,
-        classify,
-        ping,
-        (interval, timeout),
-    )
-}
-
-#[cfg(not(target_family = "wasm"))]
-#[expect(clippy::type_complexity, reason = "the link's boxed message stream")]
-#[allow(clippy::too_many_arguments)]
-pub fn websocket_with_decoder<St, M, E>(
-    stream: St,
-    writer: MessageWriter<M>,
-    max_frame_bytes: Option<usize>,
-    resumes: Option<String>,
-    decoder: Option<WireDecoder>,
+    mut decoder: WireDecoder,
     classify: fn(M) -> SocketMessage<M>,
     ping: fn() -> M,
     (interval, timeout): (std::time::Duration, std::time::Duration),
@@ -495,32 +416,24 @@ where
     let (replies, pong) = (writer.clone(), Arc::clone(&answered));
     let (tx, rx) = mpsc::unbounded_channel::<Received>();
     nanocode_platform::spawn_task(async move {
-        let mut decoder = decoder;
         let mut stream = std::pin::pin!(stream);
         while let Some(item) = stream.next().await {
             let message = item.map(classify).map_err(drop);
             match message {
-                Ok(SocketMessage::Text(text)) => {
-                    if tx.send(Ok(text)).is_err() {
-                        return;
-                    }
+                Ok(SocketMessage::Text(_)) => {
+                    let _ = tx.send(Err("hand wire requires zstd-stream binary frames".into()));
+                    return;
                 }
-                Ok(SocketMessage::Binary(bytes)) => match decoder.as_mut() {
-                    Some(decoder) => match decoder.decode(&bytes) {
-                        Ok(frames) => {
-                            for frame in frames {
-                                if tx.send(Ok(frame)).is_err() {
-                                    return;
-                                }
+                Ok(SocketMessage::Binary(bytes)) => match decoder.decode(&bytes) {
+                    Ok(frames) => {
+                        for frame in frames {
+                            if tx.send(Ok(frame)).is_err() {
+                                return;
                             }
                         }
-                        Err(err) => {
-                            let _ = tx.send(Err(err.to_string()));
-                            return;
-                        }
-                    },
-                    None => {
-                        let _ = tx.send(Err("unexpected binary frame".into()));
+                    }
+                    Err(err) => {
+                        let _ = tx.send(Err(err.to_string()));
                         return;
                     }
                 },

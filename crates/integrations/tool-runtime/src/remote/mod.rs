@@ -10,6 +10,8 @@ mod hand;
 #[cfg(not(target_family = "wasm"))]
 mod native;
 #[cfg(not(target_family = "wasm"))]
+pub mod peer;
+#[cfg(not(target_family = "wasm"))]
 mod pricing;
 mod read;
 #[cfg(not(target_family = "wasm"))]

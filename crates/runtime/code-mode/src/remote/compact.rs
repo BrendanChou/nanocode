@@ -8,7 +8,6 @@ use nanocode_sync::Atom;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json, value::RawValue};
 
-use super::nested;
 use crate::{
     ToolOutput, ToolOutputBody,
     contract::{ToolOutputWire, ToolProcessTraceWire},
@@ -111,20 +110,15 @@ impl Serialize for DirectRawOrNull<'_> {
 }
 
 pub(crate) enum FastCallEncode {
-    Direct {
-        text: String,
-        full_wire: Option<Box<ToolOutputWire>>,
-    },
+    Direct(String),
     Fallback(Box<ToolOutput>),
 }
 
-pub(crate) fn encode_wire_reply_direct(
+fn encode_wire_reply_direct(
     id: u64,
     wire: &ToolOutputWire,
-    compact: bool,
-    output_prefix: bool,
     max_frame_bytes: usize,
-) -> Result<Option<(String, bool)>, CodeModeHostError> {
+) -> Result<Option<String>, CodeModeHostError> {
     let ToolOutputBody::Text(ref text) = wire.output else {
         return Ok(None);
     };
@@ -134,8 +128,7 @@ pub(crate) fn encode_wire_reply_direct(
     let mut out_text: Option<&str> = Some(text.as_str());
     let mut out_prefix: Option<&str> = None;
     let mut structured = raw_opt.map(DirectRawOrNull::Raw);
-    let mut used_prefix = false;
-    if compact && null_result && text == "null" {
+    if null_result && text == "null" {
         out_text = None;
         structured = Some(DirectRawOrNull::Null);
     } else if raw_opt.is_some_and(|raw| {
@@ -144,8 +137,7 @@ pub(crate) fn encode_wire_reply_direct(
             && serde_json::from_str::<Cow<'_, str>>(s).is_ok_and(|decoded| decoded == text.as_str())
     }) {
         structured = Some(DirectRawOrNull::Null);
-    } else if compact
-        && let Some(raw) = raw_opt
+    } else if let Some(raw) = raw_opt
         && !null_result
     {
         let raw_str = raw.get();
@@ -158,13 +150,11 @@ pub(crate) fn encode_wire_reply_direct(
                     .is_ok_and(|parsed| encodes(text.as_str(), &parsed)))
         {
             out_text = None;
-        } else if output_prefix
-            && let Some(inner) = extract_raw_output(raw_str)
+        } else if let Some(inner) = extract_raw_output(raw_str)
             && let Some(head) = text.strip_suffix(inner.as_ref())
         {
             out_text = None;
             out_prefix = Some(head);
-            used_prefix = true;
         } else {
             let first = text.as_bytes().first().copied();
             let raw_first = raw_str.as_bytes().first().copied();
@@ -192,28 +182,20 @@ pub(crate) fn encode_wire_reply_direct(
     if encoded.len() > max_frame_bytes {
         return Ok(None);
     }
-    Ok(Some((encoded, used_prefix)))
+    Ok(Some(encoded))
 }
 
 pub(crate) fn encode_call_reply_fast(
     id: u64,
     output: ToolOutput,
-    compact: bool,
-    output_prefix: bool,
-    resumable: bool,
     max_frame_bytes: usize,
 ) -> Result<FastCallEncode, CodeModeHostError> {
     if !matches!(output.output, ToolOutputBody::Text(_)) {
         return Ok(FastCallEncode::Fallback(Box::new(output)));
     }
     let wire = output.into_wire().map_err(error)?;
-    if let Some((text, used_prefix)) =
-        encode_wire_reply_direct(id, &wire, compact, output_prefix, max_frame_bytes)?
-    {
-        return Ok(FastCallEncode::Direct {
-            text,
-            full_wire: (resumable && used_prefix).then(|| Box::new(wire)),
-        });
+    if let Some(text) = encode_wire_reply_direct(id, &wire, max_frame_bytes)? {
+        return Ok(FastCallEncode::Direct(text));
     }
     let output = ToolOutput::from_wire(wire).map_err(error)?;
     Ok(FastCallEncode::Fallback(Box::new(output)))
@@ -313,24 +295,7 @@ fn joined(prefix: Value, structured: Option<&Value>) -> Result<String, CodeModeH
     }
 }
 
-pub fn output_to_wire(output: ToolOutput, compact: bool) -> Result<Value, CodeModeHostError> {
-    encode_output(output, compact, false)
-}
-
-pub fn encode_output(
-    output: ToolOutput,
-    compact: bool,
-    output_prefix: bool,
-) -> Result<Value, CodeModeHostError> {
-    encode_output_sharing_images(output, compact, output_prefix, false)
-}
-
-pub fn encode_output_sharing_images(
-    output: ToolOutput,
-    compact: bool,
-    output_prefix: bool,
-    shared_images: bool,
-) -> Result<Value, CodeModeHostError> {
+pub fn encode_output(output: ToolOutput) -> Result<Value, CodeModeHostError> {
     let wire = output.into_wire().map_err(error)?;
     let null_result = wire
         .structured_result
@@ -338,8 +303,7 @@ pub fn encode_output_sharing_images(
         .is_some_and(|raw| serde_json::from_str::<()>(raw.get()).is_ok());
     let mut value = serde_json::to_value(wire).map_err(error)?;
     if let Some(fields) = value.as_object_mut() {
-        if compact
-            && null_result
+        if null_result
             && fields
                 .get("output")
                 .and_then(Value::as_str)
@@ -348,29 +312,17 @@ pub fn encode_output_sharing_images(
             fields.remove("output");
         } else if fields.get("structured_result") == fields.get("output") {
             fields.insert("structured_result".into(), Value::Null);
-        } else if compact && shared_images && fields.get("output").is_some_and(Value::is_array) {
+        } else if fields.get("output").is_some_and(Value::is_array) {
             share_images(fields);
-        } else if compact
-            && let (Some(Value::String(text)), Some(structured)) =
-                (fields.get("output"), fields.get("structured_result"))
+        } else if let (Some(Value::String(text)), Some(structured)) =
+            (fields.get("output"), fields.get("structured_result"))
             && !structured.is_null()
         {
-            let head = if encodes(text, structured) {
-                Some(None)
-            } else if output_prefix {
-                prefix(text, structured).map(|head| Some(head.to_owned()))
-            } else {
-                None
-            };
-            match head {
-                Some(None) => {
-                    fields.remove("output");
-                }
-                Some(Some(head)) => {
-                    fields.remove("output");
-                    fields.insert("output_prefix".into(), Value::String(head));
-                }
-                None => {}
+            if encodes(text, structured) {
+                fields.remove("output");
+            } else if let Some(head) = prefix(text, structured).map(str::to_owned) {
+                fields.remove("output");
+                fields.insert("output_prefix".into(), Value::String(head));
             }
         }
     }
@@ -582,9 +534,6 @@ impl Answers {
 
 #[derive(Default)]
 pub struct SentCalls {
-    compact: bool,
-    output_prefix: bool,
-    shared_images: bool,
     answers: Option<Arc<Answers>>,
     asks: Option<Arc<Answers>>,
     started: HashSet<String>,
@@ -594,23 +543,8 @@ pub struct SentCalls {
 
 impl SentCalls {
     #[must_use]
-    pub fn new(compact: bool) -> Self {
-        Self {
-            compact,
-            ..Self::default()
-        }
-    }
-
-    #[must_use]
-    pub const fn output_prefix(mut self, output_prefix: bool) -> Self {
-        self.output_prefix = output_prefix;
-        self
-    }
-
-    #[must_use]
-    pub const fn shared_images(mut self, shared_images: bool) -> Self {
-        self.shared_images = shared_images;
-        self
+    pub fn new() -> Self {
+        Self::default()
     }
 
     #[must_use]
@@ -660,9 +594,6 @@ impl SentCalls {
     }
 
     pub fn sent(&mut self, update: &CodeModeUpdate<'_>) {
-        if !self.compact {
-            return;
-        }
         match update {
             CodeModeUpdate::NestedCallStarted { call_id, .. } => {
                 self.started.insert((*call_id).to_owned());
@@ -696,9 +627,6 @@ impl SentCalls {
     }
 
     fn call(&self, call: &NestedToolCall) -> Value {
-        if !self.compact {
-            return nested(call);
-        }
         if let Some(asks) = &self.asks {
             asks.take(&asked_key(&call.call_id));
         }
@@ -747,7 +675,6 @@ impl SentCalls {
             {
                 fields.insert("structured_result".into(), call.structured_result.clone());
             } else if let ToolOutputBody::Text(text) = &call.output
-                && self.output_prefix
                 && let Some(head) = prefix(text, &call.structured_result)
             {
                 fields.insert("output_prefix".into(), Value::String(head.to_owned()));
@@ -759,9 +686,7 @@ impl SentCalls {
                 };
                 fields.insert("output".into(), output);
                 fields.insert("structured_result".into(), call.structured_result.clone());
-                if self.shared_images {
-                    share_images(&mut fields);
-                }
+                share_images(&mut fields);
             }
         } else {
             let output = match &call.output {

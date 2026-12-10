@@ -91,6 +91,8 @@ pub enum EmbeddedToolMode {
 
 pub const AUTO: &str = "auto";
 
+pub const COPY_HOST_TOOL: &str = "__nanocode_copy";
+
 pub trait HandCalls: Send + Sync + 'static {
     fn here(&self, hand: &str) -> bool;
 
@@ -122,6 +124,17 @@ pub trait HandCalls: Send + Sync + 'static {
         context: ToolContext<'a>,
     ) -> HostFuture<'a, ToolOutput> {
         self.call(hand, name, input, context)
+    }
+
+    fn copy<'a>(
+        &'a self,
+        _from_hand: Option<&'a str>,
+        _from_path: &'a str,
+        _to_hand: Option<&'a str>,
+        _to_path: &'a str,
+        _context: ToolContext<'a>,
+    ) -> HostFuture<'a, ToolOutput> {
+        Box::pin(async { ToolOutput::error("cross-hand copy is not available in this host") })
     }
 }
 
@@ -372,6 +385,16 @@ pub trait CodeModeHost: Send + Sync + 'static {
             )))
         })
     }
+    fn peer(
+        &self,
+        _operation: crate::remote::PeerOperation,
+    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        Box::pin(async {
+            Err(CodeModeHostError::new(
+                "this host does not support peer file transfer",
+            ))
+        })
+    }
 
     fn bind_session(&self, _session_id: &str, _backend: &str) {}
 
@@ -557,6 +580,12 @@ impl<T: CodeModeHost + ?Sized> CodeModeHost for std::sync::Arc<T> {
         reason: &'a str,
     ) -> HostFuture<'a, Result<crate::remote::HandPermission, CodeModeHostError>> {
         (**self).request_capability(name, reason)
+    }
+    fn peer(
+        &self,
+        operation: crate::remote::PeerOperation,
+    ) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        (**self).peer(operation)
     }
     fn bind_session(&self, session_id: &str, backend: &str) {
         (**self).bind_session(session_id, backend);

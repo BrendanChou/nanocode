@@ -104,6 +104,7 @@ const EXEC_DESCRIPTION: &str = r#"Run JavaScript code to orchestrate tool calls 
 - `audio(audioUrlOrItem)`: Appends audio from a base64 `data:` URL, `{ audio_url }`, or MCP `AudioContent` block (reaches the model only as an omission note).
 - `generatedImage(result)`: Appends `{ image_url | file_id, output_hint? }` (no HTTP(S) URLs).
 - `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.
+- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`"hand:path"`, `"./path"`, or `{ hand?, path }`).
 - `notify(value)`: Adds a separate output item after the cell's next result (stringified like `text(...)`).
 - `setTimeout(cb, delayMs?)` / `clearTimeout(id?)`: Schedule/cancel timers (pending timers do not keep `exec` alive; await a promise).
 - `ALL_TOOLS`: `{ name, description }` entries for enabled nested tools.
@@ -115,7 +116,7 @@ const EXEC_DESCRIPTION_COMPACT: &str = r#"Run JavaScript to orchestrate tool cal
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
-- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `audio(urlOrItem)` (omission note only); `generatedImage(result)`; `notify(value)`; `store(k, v)`/`load(k)`; `yield_control()`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
+- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `audio(urlOrItem)` (omission note only); `generatedImage(result)`; `notify(value)`; `store(k, v)`/`load(k)`; `copy(from, to)` (`"hand:path"` direct tunnel); `yield_control()`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
 
 const EXEC_DESCRIPTION_HEADLESS: &str = r#"Run JavaScript code to orchestrate tool calls in a fresh async module.
 - Nested tools live on `tools` as normalized identifiers (for example `await tools.example_tool(...)`, `await tools.mcp__ologs__get_profile(...)`), accepting and returning a string or object per their description.
@@ -131,6 +132,7 @@ const EXEC_DESCRIPTION_HEADLESS: &str = r#"Run JavaScript code to orchestrate to
 - `text(value)`: Appends text (process results format as unescaped text; other non-strings use `JSON.stringify(...)`).
 - `image(imageUrlOrItem, detail?)`: Appends an image from a base64 `data:` URL, `{ image_url }` or `{ file_id }` (never a local path; optional `detail`: `"auto"|"low"|"high"|"original"|null`), or an MCP `ImageContent` block (`image(result.content[0])`, optional `_meta["codex/imageDetail"]`). The second `detail` arg overrides embedded detail.
 - `store(key, value)` / `load(key)`: Persist/read serializable values across `exec` cells in the session.
+- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`"hand:path"`, `"./path"`, or `{ hand?, path }`).
 - `setTimeout(cb, delayMs?)` / `clearTimeout(id?)`: Schedule/cancel timers (pending timers do not keep `exec` alive; await a promise).
 - `ALL_TOOLS`: `{ name, description }` entries for enabled nested tools."#;
 
@@ -140,7 +142,7 @@ const EXEC_DESCRIPTION_COMPACT_HEADLESS: &str = r#"Run JavaScript to orchestrate
 - Optional first line `// @exec: {"yield_time_ms": 10000, "max_output_tokens": 1000}` sets when a cell that is still running yields (default 10000 ms, or when foreground commands finish) and output budget (default none, though the agent may still cut a long result, marked `…N tokens truncated…`).
 - Await every promise: timers drop when code ends, started nested calls still finish without returning values, and unhandled rejections fail the script.
 - Cells run in a strict-mode JavaScript engine with a subset of Node's built-in modules and no npm: `require` and `import()` load `node:path`, `node:crypto`, `node:zlib`, `node:util`, `node:url`, `node:events` and `node:os`, among others, and any module they do not have throws. `child_process` cannot start processes, and `node:fs` is an in-memory tree that ends with the cell unless the host connects its workspace. Assigning to an undeclared name throws. `WebAssembly` exports run synchronously when provided.
-- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `store(k, v)`/`load(k)`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
+- Globals: `text(value)` (process results unescaped; other non-strings JSON); `image(urlOrItem, detail?)` (`data:` URL, `{ image_url }`, `{ file_id }`, or `ImageContent`); `store(k, v)`/`load(k)`; `copy(from, to)`; `exit()`; `setTimeout`/`clearTimeout`; `ALL_TOOLS`."#;
 
 const MCP_TYPESCRIPT_COMPACT: &str = r#"type ImageContent = { type: "image"; data: string; mimeType: string };
 type ContentBlock = { type: "text"; text: string } | ImageContent | { type: "audio"; data: string; mimeType: string } | { type: "resource_link"; uri: string; name: string } | { type: "resource"; resource: { uri: string; text?: string; blob?: string } };

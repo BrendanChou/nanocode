@@ -506,6 +506,25 @@ impl Acceptor {
         })
     }
 
+    pub async fn copy_between(
+        &self,
+        from_key: &str,
+        from_path: &str,
+        to_key: &str,
+        to_path: &str,
+    ) -> Result<crate::remote::PeerCopyResult, CodeModeHostError> {
+        let (from_client, _) = self
+            .live(from_key)
+            .ok_or_else(|| CodeModeHostError::new(format!("hand `{from_key}` is not connected")))?;
+        let (to_client, _) = self
+            .live(to_key)
+            .ok_or_else(|| CodeModeHostError::new(format!("hand `{to_key}` is not connected")))?;
+        let from_host = crate::remote::RemoteCodeModeHost::new(from_client, Vec::new());
+        let to_host = crate::remote::RemoteCodeModeHost::new(to_client, Vec::new());
+        crate::remote::copy_between(&from_host, from_path, &to_host, to_path, from_key == to_key)
+            .await
+    }
+
     #[must_use]
     pub fn connected(&self, key: &str) -> bool {
         self.live(key).is_some()
