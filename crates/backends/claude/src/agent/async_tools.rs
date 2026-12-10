@@ -3,13 +3,42 @@ use nanocode_backend_claude_client::{ASYNC_WAIT_TOOL_NAME, ToolResultStatus};
 use nanocode_code_mode::code_mode_spec::{RUNNING_STATUS, unchanged_yield};
 use std::collections::BTreeMap;
 
-pub(super) type Cells = Arc<Atom<BTreeMap<String, u64>>>;
+pub(super) type Jobs = Arc<Atom<Board>>;
+
+#[derive(Clone, Default)]
+pub(super) struct Board {
+    jobs: BTreeMap<String, Job>,
+    next: u64,
+}
+
+#[derive(Clone)]
+struct Job {
+    order: u64,
+    work: Work,
+}
+
+#[derive(Clone)]
+enum Work {
+    Cell(u64),
+    Host(Arc<Live>),
+    Lost,
+}
+
+#[derive(Default)]
+struct Live {
+    done: nanocode_sync::Notify,
+    reply: Slot<std::result::Result<ClaudeToolReply, String>>,
+}
 
 const ARRIVED: &str = "A result arrived.";
+const DETACHED: &str = "This tool call is still running. Its result arrives later.";
+const STOPPED: &str = "This tool call was stopped before it finished. Its outcome is unknown.";
 const NOTHING_RUNNING: &str = "No call is running.";
 const LATE: &str = "_nanocode_late";
 const CALL: &str = "_nanocode_async_call";
 const WAITED: &str = "_nanocode_async_waited";
+const QUIET: &str = "_nanocode_async_quiet";
+const RUNNING: &str = "_nanocode_async_running";
 const CODE_EXEC: &str = "exec";
 const CODE_WAIT: &str = "wait";
 const MILLIS_PER_SECOND: u64 = 1000;
@@ -30,24 +59,39 @@ pub(super) fn install(
     dynamic: &mut Vec<DynamicToolsFactory>,
     hooks: &[Arc<dyn crate::ClaudeToolHooks>],
     code_cells: &mut HashSet<String>,
-) -> Option<Cells> {
+    after: Option<Duration>,
+) -> Option<Jobs> {
     let inner = Arc::new(Atom::new(None::<Handler>));
-    if handlers.contains_key(CODE_EXEC) {
+    let jobs = Jobs::default();
+    let code = handlers.contains_key(CODE_EXEC);
+    if code {
         inner.set(Some(handlers.remove(CODE_WAIT)?));
         definitions.retain(|definition| definition.name != CODE_WAIT);
-    } else if dynamic.is_empty() {
+    } else if dynamic.is_empty() && after.is_none() {
         return None;
-    } else {
+    }
+    if let Some(after) = after {
+        for (name, handler) in handlers.iter_mut() {
+            if !matches!(name.as_str(), CODE_EXEC | CODE_WAIT) && !code_cells.contains(name) {
+                *handler = detach(handler.clone(), jobs.clone(), after);
+            }
+        }
+    }
+    if !dynamic.is_empty() && (!code || after.is_some()) {
         *dynamic = std::mem::take(dynamic)
             .into_iter()
             .map(|factory| {
                 let inner = inner.clone();
                 let hooks = hooks.to_vec();
+                let jobs = jobs.clone();
                 Arc::new(move || {
                     let mut catalog = factory();
-                    if catalog.tools.iter().any(|(tool, _)| tool.name == CODE_EXEC)
-                        && let Some(at) =
-                            catalog.tools.iter().position(|(tool, _)| tool.name == CODE_WAIT)
+                    if !code
+                        && catalog.tools.iter().any(|(tool, _)| tool.name == CODE_EXEC)
+                        && let Some(at) = catalog
+                            .tools
+                            .iter()
+                            .position(|(tool, _)| tool.name == CODE_WAIT)
                     {
                         let (_, mut handler) = catalog.tools.remove(at);
                         for hook in hooks.iter().rev() {
@@ -55,61 +99,162 @@ pub(super) fn install(
                         }
                         inner.set(Some(handler));
                     }
+                    if let Some(after) = after {
+                        for (tool, handler) in &mut catalog.tools {
+                            if !matches!(tool.name.as_str(), CODE_EXEC | CODE_WAIT) {
+                                *handler = detach(handler.clone(), jobs.clone(), after);
+                            }
+                        }
+                    }
                     catalog
                 }) as DynamicToolsFactory
             })
             .collect();
-        code_cells.insert(ASYNC_WAIT_TOOL_NAME.into());
+        if !code {
+            code_cells.insert(ASYNC_WAIT_TOOL_NAME.into());
+        }
     }
-    let cells = Cells::default();
     handlers.insert(
         ASYNC_WAIT_TOOL_NAME.into(),
-        wait_handler(inner, cells.clone()),
+        wait_handler(inner, jobs.clone()),
     );
-    Some(cells)
+    Some(jobs)
 }
 
-fn oldest(cells: &Cells) -> Option<(String, u64)> {
-    cells.read(|cells| {
-        cells
-            .iter()
-            .min_by_key(|(_, cell)| **cell)
-            .map(|(call, cell)| (call.clone(), *cell))
+fn detach(handler: Handler, jobs: Jobs, after: Duration) -> Handler {
+    Arc::new(move |input, invocation| {
+        let call = invocation.call_id.clone();
+        let jobs = jobs.clone();
+        let mut work = handler(input, invocation);
+        Box::pin(async move {
+            if let Ok(reply) = nanocode_platform::timeout(after, &mut work).await {
+                return reply;
+            }
+            let live = Arc::new(Live::default());
+            let sink = live.clone();
+            nanocode_platform::spawn(async move {
+                sink.reply.put(work.await);
+                sink.done.notify_one();
+            });
+            enroll(&jobs, call, Work::Host(live));
+            Ok(ClaudeToolReply {
+                content: ToolResultContent::Text(DETACHED.into()),
+                is_error: false,
+                metadata: Some(json!({ RUNNING: true })),
+                structured_result: None,
+            })
+        })
     })
 }
 
-fn named(cells: &Cells, input: &Value) -> Option<(String, u64)> {
+fn enroll(jobs: &Jobs, call: String, work: Work) {
+    jobs.update(|board| {
+        let order = board.next;
+        board.next = order.saturating_add(1);
+        board.jobs.insert(
+            call.clone(),
+            Job {
+                order,
+                work: work.clone(),
+            },
+        );
+    });
+}
+
+fn forget(jobs: &Jobs, call: &str) {
+    jobs.update(|board| board.jobs.remove(call));
+}
+
+fn oldest(jobs: &Jobs) -> Option<(String, Work)> {
+    jobs.read(|board| {
+        board
+            .jobs
+            .iter()
+            .min_by_key(|(_, job)| job.order)
+            .map(|(call, job)| (call.clone(), job.work.clone()))
+    })
+}
+
+fn named(jobs: &Jobs, input: &Value) -> Option<(String, Work)> {
     let wanted = match input.get("cell_id")? {
         Value::String(text) => text.parse().ok()?,
         other => other.as_u64()?,
     };
-    cells.read(|cells| {
-        cells
+    jobs.read(|board| {
+        board
+            .jobs
             .iter()
-            .find(|(_, cell)| **cell == wanted)
-            .map(|(call, cell)| (call.clone(), *cell))
+            .find(|(_, job)| matches!(job.work, Work::Cell(cell) if cell == wanted))
+            .map(|(call, job)| (call.clone(), job.work.clone()))
     })
 }
 
-fn wait_handler(inner: Arc<Atom<Option<Handler>>>, cells: Cells) -> Handler {
+async fn receive(
+    live: &Live,
+    seconds: u64,
+) -> Option<std::result::Result<ClaudeToolReply, String>> {
+    nanocode_platform::timeout(Duration::from_secs(seconds), async {
+        loop {
+            if let Some(outcome) = live.reply.take() {
+                return outcome;
+            }
+            live.done.notified().await;
+        }
+    })
+    .await
+    .ok()
+}
+
+const fn failure(text: String) -> ClaudeToolReply {
+    ClaudeToolReply {
+        content: ToolResultContent::Text(text),
+        is_error: true,
+        metadata: None,
+        structured_result: None,
+    }
+}
+
+fn wait_handler(inner: Arc<Atom<Option<Handler>>>, jobs: Jobs) -> Handler {
     Arc::new(move |input, invocation| {
         let inner = inner.get();
-        let cells = cells.clone();
+        let jobs = jobs.clone();
         Box::pin(async move {
-            let (Some(inner), Some((call, cell))) = (
-                inner.as_ref().clone(),
-                named(&cells, &input).or_else(|| oldest(&cells)),
-            ) else {
-                return Ok(ClaudeToolReply::success(ToolResultContent::Text(
+            let nothing = || {
+                Ok(ClaudeToolReply::success(ToolResultContent::Text(
                     NOTHING_RUNNING.into(),
-                )));
+                )))
             };
-            let mut arguments = json!({ "cell_id": cell.to_string() });
-            if let Some(seconds) = input.get("timeout_seconds").and_then(Value::as_u64) {
-                arguments["yield_time_ms"] = json!(seconds.saturating_mul(MILLIS_PER_SECOND));
-            }
+            let Some((call, work)) = named(&jobs, &input).or_else(|| oldest(&jobs)) else {
+                return nothing();
+            };
+            let seconds = input.get("timeout_seconds").and_then(Value::as_u64);
             let began = nanocode_platform::now();
-            let mut reply = inner(arguments, invocation).await?;
+            let mut reply = match work {
+                Work::Cell(cell) => {
+                    let Some(inner) = inner.as_ref().clone() else {
+                        return nothing();
+                    };
+                    let mut arguments = json!({ "cell_id": cell.to_string() });
+                    if let Some(seconds) = seconds {
+                        arguments["yield_time_ms"] =
+                            json!(seconds.saturating_mul(MILLIS_PER_SECOND));
+                    }
+                    inner(arguments, invocation).await?
+                }
+                Work::Host(live) => {
+                    match receive(&live, seconds.unwrap_or(HOLD_SLICE_SECONDS)).await {
+                        Some(Ok(reply)) => reply,
+                        Some(Err(error)) => failure(error),
+                        None => ClaudeToolReply {
+                            content: ToolResultContent::Text(String::new()),
+                            is_error: false,
+                            metadata: Some(json!({ QUIET: true })),
+                            structured_result: None,
+                        },
+                    }
+                }
+                Work::Lost => failure(STOPPED.into()),
+            };
             let waited = nanocode_platform::elapsed(began).as_secs();
             let metadata = reply.metadata.get_or_insert_with(|| json!({}));
             if let Some(fields) = metadata.as_object_mut() {
@@ -141,7 +286,7 @@ fn running_cell(content: &ToolResultContent) -> Option<u64> {
 }
 
 pub(super) fn result(
-    cells: &Cells,
+    jobs: &Jobs,
     id: &str,
     name: &str,
     content: ToolResultContent,
@@ -152,7 +297,17 @@ pub(super) fn result(
         let Some(cell) = running_cell(&content) else {
             return Err(content);
         };
-        cells.update(|cells| cells.insert(id.to_owned(), cell));
+        enroll(jobs, id.to_owned(), Work::Cell(cell));
+        return Ok(ContentBlock::tool_result_with_status(
+            id,
+            content,
+            ToolResultStatus::Running,
+        ));
+    }
+    if metadata.is_some_and(|metadata| metadata.get(RUNNING).is_some()) {
+        if jobs.read(|board| !board.jobs.contains_key(id)) {
+            enroll(jobs, id.to_owned(), Work::Lost);
+        }
         return Ok(ContentBlock::tool_result_with_status(
             id,
             content,
@@ -166,8 +321,9 @@ pub(super) fn result(
     else {
         return Err(content);
     };
-    let running = running_cell(&content).is_some();
-    if running && leading_text(&content).is_some_and(|text| unchanged_yield(text, None)) {
+    let quiet = metadata.is_some_and(|metadata| metadata.get(QUIET).is_some());
+    let running = !quiet && running_cell(&content).is_some();
+    if quiet || running && leading_text(&content).is_some_and(|text| unchanged_yield(text, None)) {
         let waited = metadata
             .and_then(|metadata| metadata.get(WAITED))
             .and_then(Value::as_u64)
@@ -179,7 +335,7 @@ pub(super) fn result(
         ));
     }
     if !running {
-        cells.update(|cells| cells.remove(call));
+        forget(jobs, call);
     }
     let status = if running {
         ToolResultStatus::Running
@@ -230,9 +386,9 @@ pub(super) async fn hold(
     events: &AgentEventPublisher,
     cancel: &Cancellation,
 ) -> Option<Held> {
-    let cells = state.async_cells.as_ref()?;
+    let jobs = state.async_cells.as_ref()?;
     let handler = state.handlers.get(ASYNC_WAIT_TOOL_NAME)?;
-    let (call, _) = oldest(cells)?;
+    let (call, _) = oldest(jobs)?;
     let (sender, mut updates) = nanocode_sync::mpsc::unbounded_channel();
     let mut invocation = state.invocation(&call, events, cursor);
     invocation.progress = Some(ClaudeToolProgress(sender));
@@ -259,12 +415,12 @@ pub(super) async fn hold(
     let reply = match outcome? {
         Ok(reply) => reply,
         Err(_) => {
-            cells.update(|cells| cells.remove(&call));
+            forget(jobs, &call);
             return Some(Held::Quiet);
         }
     };
     let mut block = result(
-        cells,
+        jobs,
         &call,
         ASYNC_WAIT_TOOL_NAME,
         reply.content,

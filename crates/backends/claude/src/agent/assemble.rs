@@ -419,6 +419,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
             &mut builder.dynamic_tools,
             &builder.tool_hooks,
             &mut cells,
+            builder.async_tool_yield,
         )
     } else {
         None

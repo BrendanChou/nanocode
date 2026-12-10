@@ -1122,6 +1122,7 @@ pub struct ClaudeBuilder {
     host_context: Option<Arc<str>>,
     server_tools: Vec<ServerToolDefinition>,
     async_tools: bool,
+    async_tool_yield: Option<Duration>,
     parallel_tools: bool,
     parallel_safe_tools: HashSet<String>,
     client_tool_search: bool,
@@ -1240,6 +1241,7 @@ impl ClaudeBuilder {
             host_context: None,
             server_tools: Vec::new(),
             async_tools: false,
+            async_tool_yield: None,
             parallel_tools: false,
             parallel_safe_tools: HashSet::new(),
             client_tool_search: false,
@@ -1276,6 +1278,11 @@ impl ClaudeBuilder {
 
     pub const fn async_tools(mut self, enabled: bool) -> Self {
         self.async_tools = enabled;
+        self
+    }
+
+    pub const fn async_tool_yield(mut self, after: Duration) -> Self {
+        self.async_tool_yield = Some(after);
         self
     }
 
@@ -4250,7 +4257,7 @@ struct State {
     tools_ready: Vec<Arc<dyn Fn() -> Result<()> + Send + Sync>>,
     tool_hooks: Vec<Arc<dyn crate::ClaudeToolHooks>>,
     server_tools: Vec<ServerToolDefinition>,
-    async_cells: Option<async_tools::Cells>,
+    async_cells: Option<async_tools::Jobs>,
     handlers: HashMap<String, Handler>,
     discovered: Arc<Atom<HashSet<String>>>,
     client_tool_search: bool,
