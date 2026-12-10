@@ -1,6 +1,9 @@
 pub use nanocode_agent_config::configuration;
 pub use nanocode_agent_core::Agent;
 pub use nanocode_agent_core::*;
+#[cfg(nanocode_gates_only)]
+pub use nanocode_agent_config::gates_durability as durability;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_durability as durability;
 #[cfg(feature = "full")]
 mod delegates;
@@ -9,6 +12,7 @@ mod gate_children;
 pub mod gate_log;
 mod gate_wakes;
 mod gate_holds;
+#[cfg(not(nanocode_gates_only))]
 mod handoff;
 mod log_common;
 #[cfg(not(nanocode_gates_only))]
@@ -31,10 +35,13 @@ pub use gate_children::gate_children;
 pub use gate_log::{GateLog, GateTurns, SyncTurnFacts, TurnFacts, sim as gate_log_sim};
 pub use gate_wakes::GateWakes;
 pub use gate_holds::GateHolds;
+#[cfg(not(nanocode_gates_only))]
 pub use handoff::{
     Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
 };
-pub use log_common::{Exported, Fire, Heard, Imported, WakeError};
+#[cfg(not(nanocode_gates_only))]
+pub use log_common::{Exported, Imported};
+pub use log_common::{Fire, Heard, WakeError};
 #[cfg(not(nanocode_gates_only))]
 pub use one_log::{
     ChildScope, OneLog, OneLogJournals, OneLogOver, OneLogStore,

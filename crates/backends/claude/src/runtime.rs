@@ -161,7 +161,7 @@ impl RuntimeBackend for ClaudeHarness {
     fn validate_model(&self, model: &str) -> Result<()> {
         ModelSelection::new(self.id(), model).validate()
     }
-    fn checkpoint_format(&self) -> Option<Arc<dyn nanocode_durability::CheckpointFormat>> {
+    fn checkpoint_format(&self) -> Option<Arc<dyn crate::durability_rt::CheckpointFormat>> {
         Some(Arc::new(crate::durability::ClaudeCheckpointFormat))
     }
     fn gate_extract(&self, tools: Vec<String>) -> Option<Arc<dyn nanocode_gates::Extract>> {
@@ -203,10 +203,12 @@ impl RuntimeBackend for ClaudeHarness {
             let subagents = subagents
                 .filter(|_| !direct || remote || direct_subagents || spec.parent.is_some());
             let direct = direct && (cfg!(target_family = "wasm") || !remote);
+            #[cfg(not(nanocode_gates_only))]
             let fold_notice = !remote
                 && configure.is_none()
                 && spec.checkpoint.is_none()
                 && !matches!(settings.tools, Some(AgentTools::PerAgent(_)));
+            #[cfg(not(nanocode_gates_only))]
             let host = services.clone();
             let mixed = !services.direct_code_tools().is_empty();
             let shared = services.shared_tools(remote).await?;
@@ -342,7 +344,8 @@ impl RuntimeBackend for ClaudeHarness {
             }
 
             if let Some(state) = spec.durable_state {
-                use nanocode_durability::DurableAgentExt as _;
+                use crate::durability_rt::DurableAgentExt as _;
+                #[cfg(not(nanocode_gates_only))]
                 if fold_notice
                     && let Some(record) = state
                         .described_record()
@@ -426,7 +429,7 @@ impl nanocode_agent_config::configuration::DefaultRuntimeBackend for ClaudeHarne
             None
         }
     }
-    fn builtin_format() -> Arc<dyn nanocode_durability::CheckpointFormat> {
+    fn builtin_format() -> Arc<dyn crate::durability_rt::CheckpointFormat> {
         Arc::new(crate::durability::ClaudeCheckpointFormat)
     }
 }

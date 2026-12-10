@@ -9,7 +9,7 @@ use std::{
     time::Duration,
 };
 
-use nanocode_durability::facts::COMPLETION_REQUEST_PREFIX;
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 #[cfg(feature = "full")]
 use nanocode_subagents::{AgentId, AgentUpdate, Restoration, ScopedAgentUpdate};
 use nanocode_sync::future::{Either, select};
@@ -934,9 +934,12 @@ pub(crate) fn accepted_bytes(
 
 impl<L: ?Sized> Shared<L> {
     fn boundary(&self, event: &SessionEvent, request_id: Option<&str>) -> bool {
+        #[cfg(feature = "full")]
         let SessionEvent::Agent { event, .. } = event else {
             return false;
         };
+        #[cfg(not(feature = "full"))]
+        let SessionEvent::Agent { event, .. } = event;
         match event.kind {
             AgentEventKind::ToolCall => serde_json::from_str::<Nested>(event.payload.get())
                 .is_ok_and(|nested| nested.parent_call_id.is_none()),
@@ -956,15 +959,18 @@ impl<L: ?Sized> Shared<L> {
     }
 
     fn attribute(&self, event: &SessionEvent) -> Option<String> {
+        #[cfg(feature = "full")]
         let (event, agent) = match event {
             SessionEvent::Agent { event, .. } => (event, true),
-            #[cfg(feature = "full")]
             SessionEvent::Subagent(ScopedAgentUpdate {
                 update: AgentUpdate::Event { event, .. },
                 ..
             }) => (event, false),
-            #[cfg(feature = "full")]
             SessionEvent::Subagent(_) => return None,
+        };
+        #[cfg(not(feature = "full"))]
+        let (event, agent) = match event {
+            SessionEvent::Agent { event, .. } => (event, true),
         };
         let ids: Identifiers = serde_json::from_str(event.payload.get()).unwrap_or_default();
         let accepted = ids
@@ -1979,6 +1985,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         Ok(())
     }
 
+    #[cfg(feature = "full")]
     fn completion_turns(&self) -> Vec<String> {
         self.agent
             .turn_controls()

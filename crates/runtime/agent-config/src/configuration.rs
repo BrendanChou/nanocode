@@ -1,7 +1,10 @@
 use std::{path::Path, sync::Arc};
 
 use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
-use nanocode_durability::{CheckpointFormat, SessionStore, SharedStore};
+#[cfg(nanocode_gates_only)]
+use crate::gates_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
+#[cfg(not(nanocode_gates_only))]
+use nanocode_durability::{self as durability, CheckpointFormat, SessionStore, SharedStore};
 use nanocode_tool_host::{Tools, ToolsBuildError, image::ImageHistory};
 
 pub type AgentResult = Result<(crate::Agent, crate::AgentEvents)>;
@@ -157,11 +160,11 @@ pub trait RuntimeDefaults: Clone + Default + Send + Sync + 'static {
     const SUBAGENTS: bool = true;
     fn preferred_backend(existing: &[BackendId]) -> Option<BackendId>;
     fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>>;
-    fn default_store() -> nanocode_durability::Result<SessionStore>;
-    fn default_store_async() -> Option<BackendFuture<nanocode_durability::Result<SessionStore>>> {
+    fn default_store() -> durability::Result<SessionStore>;
+    fn default_store_async() -> Option<BackendFuture<durability::Result<SessionStore>>> {
         None
     }
-    fn default_gates() -> Option<nanocode_durability::Result<Arc<nanocode_gates::GateFacts>>> {
+    fn default_gates() -> Option<durability::Result<Arc<nanocode_gates::GateFacts>>> {
         None
     }
     fn build(self) -> Result<Arc<Self::Host>>;

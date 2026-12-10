@@ -883,7 +883,17 @@ impl GateSession {
         self.ack().await
     }
 
-    pub(crate) async fn drain(
+    #[inline(never)]
+    pub(crate) fn drain<'a>(
+        &'a mut self,
+        extract: &'a dyn Extract,
+        tools: &'a dyn Tools,
+        keys: &'a AtomMap<String, Key>,
+    ) -> crate::GateFuture<'a, Result<(), GatesError>> {
+        Box::pin(self.drain_inner(extract, tools, keys))
+    }
+
+    async fn drain_inner(
         &mut self,
         extract: &dyn Extract,
         tools: &dyn Tools,
@@ -894,7 +904,16 @@ impl GateSession {
     }
 
     #[inline(never)]
-    async fn reopened(
+    fn reopened<'a>(
+        &'a mut self,
+        extract: &'a dyn Extract,
+        tools: &'a dyn Tools,
+        keys: &'a AtomMap<String, Key>,
+    ) -> crate::GateFuture<'a, Result<(), GatesError>> {
+        Box::pin(self.reopened_inner(extract, tools, keys))
+    }
+
+    async fn reopened_inner(
         &mut self,
         extract: &dyn Extract,
         tools: &dyn Tools,
@@ -1918,7 +1937,12 @@ impl GateFactLog {
             .map_err(stored)
     }
 
-    pub async fn task(&self) -> Result<&GateTask, GatesError> {
+    #[inline(never)]
+    pub fn task<'a>(&'a self) -> crate::GateFuture<'a, Result<&'a GateTask, GatesError>> {
+        Box::pin(self.task_inner())
+    }
+
+    async fn task_inner(&self) -> Result<&GateTask, GatesError> {
         self.absent_at_replay.store(false, Ordering::Release);
         self.task
             .get_or_try_init(|| async {
@@ -2699,7 +2723,12 @@ fn touched(
 }
 
 impl SessionIndex {
-    async fn sessions(&self) -> Result<&Atom<Sessions>, StoreError> {
+    #[inline(never)]
+    fn sessions<'a>(&'a self) -> crate::GateFuture<'a, Result<&'a Atom<Sessions>, StoreError>> {
+        Box::pin(self.sessions_inner())
+    }
+
+    async fn sessions_inner(&self) -> Result<&Atom<Sessions>, StoreError> {
         self.sessions
             .get_or_try_init(|| async {
                 let mut sessions = Sessions::default();

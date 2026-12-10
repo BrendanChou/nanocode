@@ -1,30 +1,43 @@
 #[cfg(feature = "full")]
 use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
+#[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::ToolInput;
-use nanocode_turnlog::{Outcome, Phase, Turn, Unfit};
+#[cfg(not(nanocode_gates_only))]
+use nanocode_turnlog::{Outcome, Phase, Turn};
+use nanocode_turnlog::Unfit;
 use serde::Serialize;
-use serde_json::{Map, Value, value::RawValue};
+#[cfg(not(nanocode_gates_only))]
+use serde_json::{Map, Value};
+use serde_json::value::RawValue;
 
+#[cfg(not(nanocode_gates_only))]
 use crate::{
     durability::{
-        StoreError, StoreRecord,
+        StoreRecord,
         facts::{Decision, Fact, Marker, Outcome as FactOutcome, StoredFact},
     },
-    events::AgentEventKind,
     input::Prompt,
-    session_log::{LoggedEvent, TurnRecord, TurnRetry, TurnState},
+    session_log::{TurnRetry, TurnState},
+};
+use crate::{
+    SessionEvent,
+    durability::StoreError,
+    events::AgentEventKind,
+    session_log::{LoggedEvent, TurnRecord},
     stored_event::Stored,
     turn_inbox::Envelope,
     turn_log::Recording,
-    SessionEvent,
 };
 
 #[cfg(not(nanocode_gates_only))]
 pub(crate) mod shared;
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) const TOOLS_MARK: &str = "$nanocode_tools";
+#[cfg(not(nanocode_gates_only))]
 pub(crate) const STORED_MARK: &str = "$nanocode_stored";
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Serialize)]
 pub(crate) struct Lifecycle<'a> {
     #[serde(rename = "type")]
@@ -32,6 +45,7 @@ pub(crate) struct Lifecycle<'a> {
     pub(crate) request_id: &'a str,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Serialize)]
 pub(crate) struct Finished<'a> {
     #[serde(rename = "type")]
@@ -42,6 +56,7 @@ pub(crate) struct Finished<'a> {
     pub(crate) fields: &'a Map<String, Value>,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Serialize)]
 pub(crate) struct Retrying<'a> {
     #[serde(rename = "type")]
@@ -61,10 +76,12 @@ pub(crate) fn raw(value: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
     serde_json::value::to_raw_value(value).map_err(encoding)
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("turn log state is invalid: {detail}"))
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) const fn outcome(state: TurnState) -> Option<Outcome> {
     match state {
         TurnState::Cancelled => Some(Outcome::Cancelled),
@@ -74,6 +91,7 @@ pub(crate) const fn outcome(state: TurnState) -> Option<Outcome> {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 fn telemetry(event: &SessionEvent) -> bool {
     let kind = match event {
         SessionEvent::Agent { event, .. } => event.kind,
@@ -102,6 +120,7 @@ fn telemetry(event: &SessionEvent) -> bool {
     )
 }
 
+#[cfg(not(nanocode_gates_only))]
 fn retry_of(retry: Option<&nanocode_turnlog::Retry>) -> Option<TurnRetry> {
     retry.map(|retry| TurnRetry {
         attempts: retry.attempts,
@@ -111,6 +130,7 @@ fn retry_of(retry: Option<&nanocode_turnlog::Retry>) -> Option<TurnRetry> {
     })
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn record_of(turn: &Turn) -> Result<TurnRecord, StoreError> {
     let prompt = || {
         serde_json::from_str::<Prompt>(turn.prompt.get())
@@ -188,6 +208,7 @@ pub(crate) fn logged(
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) const fn fact_outcome(outcome: Outcome) -> FactOutcome {
     match outcome {
         Outcome::Cancelled => FactOutcome::Cancelled,
@@ -196,13 +217,16 @@ pub(crate) const fn fact_outcome(outcome: Outcome) -> FactOutcome {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn stored_key(state: &str, key: &str) -> String {
     format!("{state}
 {key}")
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) type Encoded = Vec<(Option<Box<RawValue>>, Box<RawValue>, Option<String>)>;
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
     let mut encoded = Vec::with_capacity(recording.events.len());
     for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
@@ -227,6 +251,22 @@ pub(crate) fn encoded(recording: &Recording<'_>) -> Result<Encoded, String> {
     Ok(encoded)
 }
 
+pub(crate) fn encoded_live(
+    recording: &Recording<'_>,
+) -> Result<Vec<(Box<RawValue>, Option<String>)>, String> {
+    let mut encoded = Vec::with_capacity(recording.events.len());
+    for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
+        let live = serde_json::value::to_raw_value(&Envelope {
+            event,
+            annotation: recording.annotation,
+        })
+        .map_err(|error| format!("encode agent event: {error}"))?;
+        encoded.push((live, request_id.clone()));
+    }
+    Ok(encoded)
+}
+
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError> {
     match input {
         ToolInput::Function(input) => Ok(input.clone()),
@@ -235,8 +275,10 @@ pub(crate) fn tool_input(input: &ToolInput) -> Result<Box<RawValue>, StoreError>
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn unknown_outcome() -> Result<Box<RawValue>, StoreError> {
     use nanocode_tool_host::ToolOutput;
     let wire = ToolOutput::error(UNKNOWN_OUTCOME)
@@ -246,14 +288,15 @@ pub(crate) fn unknown_outcome() -> Result<Box<RawValue>, StoreError> {
         .map_err(|error| StoreError::NotCommitted(format!("encode an unknown outcome: {error}")))
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Clone)]
 pub(crate) struct FactScope {
     pub(crate) state: String,
     pub(crate) turns: bool,
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn in_scope(scope: &FactScope, held: Option<&str>, fact: &StoredFact) -> bool {
-    #[cfg(not(nanocode_gates_only))]
     if crate::one_log::facts_sim::mutated(crate::one_log::facts_sim::Mutation::ScopeLeaks) {
         return true;
     }
@@ -267,12 +310,14 @@ pub(crate) fn in_scope(scope: &FactScope, held: Option<&str>, fact: &StoredFact)
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Clone, Copy)]
 pub(crate) enum Owners {
     TurnOrNone,
     Turn,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Clone, Debug)]
 pub struct Exported {
     pub revision: u64,
@@ -280,6 +325,7 @@ pub struct Exported {
     pub records: Vec<StoreRecord>,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Imported {
     Copied,

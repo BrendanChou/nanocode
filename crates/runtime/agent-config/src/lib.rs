@@ -4,6 +4,8 @@ pub use nanocode_agent_core::{
 use nanocode_agent_core::{AgentHandle, backend::AgentFactory};
 use std::sync::Arc;
 pub mod configuration;
+#[cfg(nanocode_gates_only)]
+pub mod gates_durability;
 pub struct HarnessRequest {
     pub model: ModelSelection,
 
@@ -17,7 +19,10 @@ pub struct HarnessRequest {
 
     pub checkpoint: Option<SessionCheckpoint>,
 
+    #[cfg(not(nanocode_gates_only))]
     pub durable_state: Option<nanocode_durability::DurableSession>,
+    #[cfg(nanocode_gates_only)]
+    pub durable_state: Option<gates_durability::DurableSession>,
 
     pub spawn_factory: Arc<dyn AgentFactory>,
 }

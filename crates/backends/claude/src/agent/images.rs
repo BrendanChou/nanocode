@@ -5,7 +5,7 @@ use crate::{
     prompt::{IMAGE_UNPROCESSABLE, IMAGE_URL_UNSUPPORTED, ImageResolution, prepare_base64},
 };
 use nanocode_agent_core::NanocodeError;
-use nanocode_durability::{BlobUrl, agent_store_error, base64_data_url};
+use crate::durability_rt::{BlobUrl, agent_store_error, base64_data_url};
 use nanocode_tool_host::image::{ImageHistory, ImageWindow};
 use serde_json::{Value, json};
 

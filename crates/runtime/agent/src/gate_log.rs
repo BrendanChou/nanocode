@@ -7,7 +7,7 @@ use nanocode_agent_core::{
     ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
 };
 use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
-use nanocode_durability::facts::{
+use crate::durability::facts::{
     Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Intent as FactIntent,
     IntentTarget, Marker, ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
 };
@@ -27,7 +27,7 @@ use crate::{
     durability::StoreError,
     events::AgentEventKind,
     input::Prompt,
-    log_common::{encoded, logged, raw},
+    log_common::{logged, raw},
     session_log::{
         LogPage, LoggedEvent, Replaced, Started, Submission, Submitted, TurnRecord, TurnState,
         edited, now, submission_digest,
@@ -901,7 +901,7 @@ impl GateLog {
             after_model_call_index: Option<u64>,
         }
 
-        let encoded = encoded(&recording)?;
+        let encoded = crate::log_common::encoded_live(&recording)?;
         let mut notices: Vec<(Option<String>, RecordedContextNotice)> = Vec::new();
         for (event, request_id) in recording.events.iter().zip(recording.request_ids) {
             if let SessionEvent::Agent { event, .. } = event
@@ -955,7 +955,7 @@ impl GateLog {
         Ok(encoded
             .into_iter()
             .zip(first..)
-            .map(|((_, live, request_id), seq)| logged(seq, request_id.as_deref(), at, live))
+            .map(|((live, request_id), seq)| logged(seq, request_id.as_deref(), at, live))
             .collect())
     }
 }

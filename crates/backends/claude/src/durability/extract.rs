@@ -39,6 +39,31 @@ struct StatusOnly {
     success: bool,
 }
 
+fn decided_tag(tag: &str) -> Decided {
+    if SESSION.contains(&tag) {
+        Decided::Template
+    } else if COMPACTION.contains(&tag) {
+        Decided::Compaction
+    } else {
+        Decided::Turn
+    }
+}
+
+fn result_status(raw: &str) -> Result<Status, String> {
+    if raw.ends_with(r#","success":true}"#) || raw == r#"{"success":true}"# {
+        return Ok(Status::Ok);
+    }
+    if raw.ends_with(r#","success":false}"#) || raw == r#"{"success":false}"# {
+        return Ok(Status::Error);
+    }
+    let wire: StatusOnly = serde_json::from_str(raw).map_err(|error| error.to_string())?;
+    Ok(if wire.success {
+        Status::Ok
+    } else {
+        Status::Error
+    })
+}
+
 fn written(output: ToolOutput) -> Result<Box<RawValue>, String> {
     let reply = crate::claude_tools::tool_reply(output)?;
     let wire = super::tool_output(&reply.content, reply.is_error, reply.metadata.as_ref())
@@ -106,13 +131,7 @@ impl Extract for ClaudeExtract {
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
-        let wire: StatusOnly =
-            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
-        let status = if wire.success {
-            Status::Ok
-        } else {
-            Status::Error
-        };
+        let status = result_status(output.get())?;
         Ok((status, output.get().as_bytes().to_vec()))
     }
 
@@ -120,18 +139,17 @@ impl Extract for ClaudeExtract {
         &self,
         output: &'a RawValue,
     ) -> Result<(Status, std::borrow::Cow<'a, [u8]>), String> {
-        let wire: StatusOnly =
-            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
-        let status = if wire.success {
-            Status::Ok
-        } else {
-            Status::Error
-        };
+        let status = result_status(output.get())?;
         Ok((status, std::borrow::Cow::Borrowed(output.get().as_bytes())))
     }
 
     fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
-        if !output.get().contains(r#""output":"1\t"#) {
+        let raw = output.get();
+        if raw.starts_with(r#"{"output":""#) {
+            if !raw.starts_with(r#"{"output":"1\t"#) {
+                return None;
+            }
+        } else if !raw.contains(r#""output":"1\t"#) {
             return None;
         }
         let wire: ToolOutputWire = serde_json::from_str(output.get()).ok()?;
@@ -172,20 +190,42 @@ impl Extract for ClaudeExtract {
     }
 
     fn decided(&self, decision: &RawValue) -> Decided {
-        let tag = match serde_json::from_str::<Tagged>(decision.get()) {
+        let raw = decision.get().trim_start();
+        if let Some(rest) = raw.strip_prefix('"')
+            && let Some(end) = rest.find('"')
+            && !rest.as_bytes()[..end].contains(&b'\\')
+            && rest[end + 1..].trim().is_empty()
+        {
+            return decided_tag(&rest[..end]);
+        }
+        if let Some(rest) = raw.strip_prefix('{') {
+            let rest = rest.trim_start();
+            if let Some(key_rest) = rest.strip_prefix('"')
+                && let Some(end) = key_rest.find('"')
+                && !key_rest.as_bytes()[..end].contains(&b'\\')
+                && key_rest[end + 1..].trim_start().starts_with(':')
+            {
+                let tag = &key_rest[..end];
+                if SESSION.contains(&tag) || COMPACTION.contains(&tag) {
+                    if let Ok(Tagged::Variant(variant)) = serde_json::from_str::<Tagged>(raw) {
+                        if variant.len() != 1 {
+                            return Decided::Template;
+                        }
+                    } else {
+                        return Decided::Template;
+                    }
+                    return decided_tag(tag);
+                }
+            }
+        }
+        let tag = match serde_json::from_str::<Tagged>(raw) {
             Ok(Tagged::Unit(tag)) => tag,
             Ok(Tagged::Variant(variant)) if variant.len() == 1 => {
                 variant.into_keys().next().unwrap_or_default()
             }
             Ok(Tagged::Variant(_)) | Err(_) => return Decided::Template,
         };
-        if SESSION.contains(&tag.as_str()) {
-            Decided::Template
-        } else if COMPACTION.contains(&tag.as_str()) {
-            Decided::Compaction
-        } else {
-            Decided::Turn
-        }
+        decided_tag(&tag)
     }
 
     fn settled_call(&self, decision: &RawValue) -> Option<String> {

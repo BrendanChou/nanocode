@@ -1,6 +1,225 @@
 use super::*;
 use serde_json::json;
 
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn emit_model_call_completed(
+    state: &State,
+    events: Option<&AgentEventPublisher>,
+    index: u32,
+    started: nanocode_platform::Instant,
+    response: &crate::MessageResponse,
+    attempt: u32,
+    first_event: u64,
+    first_output: Option<u64>,
+    dispatch: Option<u64>,
+    mut timing: telemetry::CallTiming,
+    thread: Option<ThreadMode>,
+    hedge: HedgeOutcome,
+    speed: Option<crate::Speed>,
+    tool_results: &[String],
+) {
+    let Some(events) = events else { return };
+    let duration_ns = u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+    timing.total_ns = duration_ns;
+    telemetry::record_model_response(
+        &nanocode_trace::Span::current(),
+        response,
+        &telemetry::ModelCallTiming {
+            attempt,
+            first_event_ns: first_event,
+            first_output_ns: first_output,
+            dispatch_ns: dispatch,
+        },
+    );
+    let input_tokens = response
+        .usage
+        .input_tokens
+        .saturating_add(response.usage.cache_read_input_tokens)
+        .saturating_add(response.usage.cache_creation_input_tokens);
+    state.emit(
+        events,
+        AgentEventKind::ModelCallCompleted,
+        event::ModelCallCompleted {
+            call_index: index.saturating_add(1),
+            model: &response.model,
+            response_id: &response.id,
+            attempt,
+            connection_generation: 0,
+            status: response.stop_reason.unwrap_or(StopReason::Unknown),
+            duration_ns,
+            time_to_first_event_ns: first_event,
+            time_to_first_output_ns: first_output,
+            time_to_dispatch_ns: dispatch,
+            tool_calls: response
+                .content
+                .iter()
+                .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
+                .count(),
+            usage: event::ModelCallUsage {
+                input_tokens,
+                input_tokens_details: event::InputTokensDetails {
+                    cached_tokens: response.usage.cache_read_input_tokens,
+                    cache_write_tokens: response.usage.cache_creation_input_tokens,
+                },
+                output_tokens: response.usage.output_tokens,
+                output_tokens_details: (response.usage.reasoning_output_tokens > 0).then_some(
+                    event::OutputTokensDetails {
+                        reasoning_tokens: response.usage.reasoning_output_tokens,
+                    },
+                ),
+                total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
+            },
+            speed: match speed {
+                Some(crate::Speed::Fast) => "fast",
+                Some(crate::Speed::Standard) | None => "standard",
+            },
+            timing,
+            message_thread: thread.map(|mode| event::MessageThread {
+                mode: mode.as_str(),
+                create_reason: mode.create_reason().map(CreateReason::as_str),
+            }),
+            hedge,
+            tool_results,
+        },
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn process_stream_event(
+    state: &State,
+    events: Option<&AgentEventPublisher>,
+    index: u32,
+    started: nanocode_platform::Instant,
+    next: Option<std::result::Result<StreamEvent, ClaudeError>>,
+    pipeline: &mut telemetry::CallPipeline,
+    first_event: &mut Option<u64>,
+    first_output: &mut Option<u64>,
+    response_completed_ns: &mut Option<u64>,
+    recovery: &mut Option<ServerRecovery>,
+    shown: &mut Option<String>,
+    message_id: &mut Option<String>,
+    thinking_item: &mut Option<(usize, String)>,
+    tool_blocks: &mut HashMap<usize, (String, String)>,
+    accumulator: &mut Option<MessageAccumulator>,
+) -> Option<std::result::Result<crate::MessageResponse, ClaudeError>> {
+    let event = match next {
+        Some(Ok(event)) => event,
+        Some(Err(error)) => return Some(Err(error)),
+        None => return Some(Err(ClaudeError::IncompleteStream)),
+    };
+    let elapsed_ns = || {
+        u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX)
+    };
+    pipeline.event_count = pipeline.event_count.saturating_add(1);
+    if first_event.is_none() {
+        *first_event = Some(elapsed_ns());
+    }
+    if let Some(recovery) = recovery.as_mut() {
+        recovery.observe(&event);
+    }
+    if let StreamEvent::MessageStart { message } = &event {
+        *message_id = Some(shown.get_or_insert_with(|| message.id.clone()).clone());
+    }
+    if let StreamEvent::ContentBlockStart {
+        index: block,
+        content_block: ContentBlock::ToolUse { id, name, .. },
+    } = &event
+        && state.tool_input_deltas
+    {
+        tool_blocks.insert(*block, (id.clone(), name.clone()));
+    }
+    let delta = match &event {
+        StreamEvent::ContentBlockStart {
+            index: block,
+            content_block: ContentBlock::Thinking { thinking, .. },
+        } if !thinking.is_empty() => {
+            Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
+        }
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::TextDelta { text },
+        } if !text.is_empty() => Some((AgentEventKind::AssistantDelta, *block, text)),
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::ThinkingDelta { thinking },
+        } if !thinking.is_empty() => {
+            Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
+        }
+        StreamEvent::ContentBlockDelta {
+            index: block,
+            delta: ContentDelta::InputJsonDelta { partial_json },
+        } if !partial_json.is_empty() && tool_blocks.contains_key(block) => {
+            Some((AgentEventKind::ToolInputDelta, *block, partial_json))
+        }
+        _ => None,
+    };
+    if let Some((kind, block, text)) = delta {
+        let model_elapsed_ns = elapsed_ns();
+        first_output.get_or_insert(model_elapsed_ns);
+        if let Some(events) = events {
+            if kind == AgentEventKind::ReasoningSummaryDelta
+                && let Some(id) = message_id.as_ref()
+                && thinking_item
+                    .as_ref()
+                    .is_none_or(|(cached, _)| *cached != block)
+            {
+                *thinking_item = Some((block, format!("{id}:thinking:{block}")));
+            }
+            let tool = (kind == AgentEventKind::ToolInputDelta)
+                .then(|| tool_blocks.get(&block))
+                .flatten();
+            let item_id = match (kind, thinking_item.as_ref()) {
+                (AgentEventKind::ToolInputDelta, _) => None,
+                (AgentEventKind::ReasoningSummaryDelta, Some((_, item))) => Some(item.as_str()),
+                _ => message_id.as_deref(),
+            };
+            let emit_started = nanocode_platform::now();
+            let _ = events.emit_text_delta(
+                kind,
+                TextDeltaRef {
+                    model_call_index: index.saturating_add(1),
+                    item_id: item_id.map(std::borrow::Cow::Borrowed),
+                    call_id: tool.map(|(id, _)| std::borrow::Cow::Borrowed(id.as_str())),
+                    tool: tool.map(|(_, name)| std::borrow::Cow::Borrowed(name.as_str())),
+                    phase: None,
+                    text: std::borrow::Cow::Borrowed(text),
+                    model_elapsed_ns: Some(model_elapsed_ns),
+                },
+                None,
+            );
+            pipeline.display_delta_emit_ns = pipeline
+                .display_delta_emit_ns
+                .saturating_add(telemetry::elapsed_ns(emit_started));
+            pipeline.display_delta_count = pipeline.display_delta_count.saturating_add(1);
+            pipeline.display_delta_bytes = pipeline
+                .display_delta_bytes
+                .saturating_add(u64::try_from(text.len()).unwrap_or(u64::MAX));
+        }
+    }
+    let pushed = match accumulator.as_mut() {
+        Some(accumulator) => accumulator.push(event),
+        None => MessageAccumulator::new(event).map(|started| {
+            *accumulator = Some(started);
+            false
+        }),
+    };
+    match pushed {
+        Err(error) => Some(Err(error)),
+        Ok(true) => {
+            *response_completed_ns = Some(elapsed_ns());
+            let collect_started = nanocode_platform::now();
+            let collected = accumulator
+                .take()
+                .map_or(Err(ClaudeError::IncompleteStream), MessageAccumulator::finish);
+            pipeline.collect_ns = telemetry::elapsed_ns(collect_started);
+            Some(collected)
+        }
+        Ok(false) => None,
+    }
+}
+
 pub(super) fn request_response<'a>(
     state: &'a State,
     messages: &'a [HistoryMessage],
@@ -19,74 +238,26 @@ pub(super) fn request_response<'a>(
                          first_event: u64,
                          first_output: Option<u64>,
                          dispatch: Option<u64>,
-                         mut timing: telemetry::CallTiming,
+                         timing: telemetry::CallTiming,
                          thread: Option<ThreadMode>,
                          hedge: HedgeOutcome,
                          speed: Option<crate::Speed>,
                          tool_results: &[String]| {
-            let Some(events) = events else { return };
-            let duration_ns = elapsed_ns();
-            timing.total_ns = duration_ns;
-            telemetry::record_model_response(
-                &nanocode_trace::Span::current(),
-                response,
-                &telemetry::ModelCallTiming {
-                    attempt,
-                    first_event_ns: first_event,
-                    first_output_ns: first_output,
-                    dispatch_ns: dispatch,
-                },
-            );
-
-            let input_tokens = response
-                .usage
-                .input_tokens
-                .saturating_add(response.usage.cache_read_input_tokens)
-                .saturating_add(response.usage.cache_creation_input_tokens);
-            state.emit(
+            emit_model_call_completed(
+                state,
                 events,
-                AgentEventKind::ModelCallCompleted,
-                event::ModelCallCompleted {
-                    call_index: index.saturating_add(1),
-                    model: &response.model,
-                    response_id: &response.id,
-                    attempt,
-                    connection_generation: 0,
-                    status: response.stop_reason.unwrap_or(StopReason::Unknown),
-                    duration_ns,
-                    time_to_first_event_ns: first_event,
-                    time_to_first_output_ns: first_output,
-                    time_to_dispatch_ns: dispatch,
-                    tool_calls: response
-                        .content
-                        .iter()
-                        .filter(|block| matches!(block, ContentBlock::ToolUse { .. }))
-                        .count(),
-                    usage: event::ModelCallUsage {
-                        input_tokens,
-                        input_tokens_details: event::InputTokensDetails {
-                            cached_tokens: response.usage.cache_read_input_tokens,
-                            cache_write_tokens: response.usage.cache_creation_input_tokens,
-                        },
-                        output_tokens: response.usage.output_tokens,
-                        output_tokens_details: (response.usage.reasoning_output_tokens > 0)
-                            .then_some(event::OutputTokensDetails {
-                                reasoning_tokens: response.usage.reasoning_output_tokens,
-                            }),
-                        total_tokens: input_tokens.saturating_add(response.usage.output_tokens),
-                    },
-                    speed: match speed {
-                        Some(crate::Speed::Fast) => "fast",
-                        Some(crate::Speed::Standard) | None => "standard",
-                    },
-                    timing,
-                    message_thread: thread.map(|mode| event::MessageThread {
-                        mode: mode.as_str(),
-                        create_reason: mode.create_reason().map(CreateReason::as_str),
-                    }),
-                    hedge,
-                    tool_results,
-                },
+                index,
+                started,
+                response,
+                attempt,
+                first_event,
+                first_output,
+                dispatch,
+                timing,
+                thread,
+                hedge,
+                speed,
+                tool_results,
             );
         };
         let client = state
@@ -516,132 +687,24 @@ pub(super) fn request_response<'a>(
                             .receive_decode_ns
                             .saturating_add(telemetry::elapsed_ns(receive_started));
                         let ended = loop {
-                            let event = match next {
-                                Some(Ok(event)) => event,
-                                Some(Err(error)) => break Some(Err(error)),
-                                None => break Some(Err(ClaudeError::IncompleteStream)),
-                            };
-                            pipeline.event_count = pipeline.event_count.saturating_add(1);
-                            if first_event.is_none() {
-                                first_event = Some(elapsed_ns());
-                            }
-                            if let Some(recovery) = &mut recovery {
-                                recovery.observe(&event);
-                            }
-                            if let StreamEvent::MessageStart { message } = &event {
-                                message_id =
-                                    Some(shown.get_or_insert_with(|| message.id.clone()).clone());
-                            }
-                            if let StreamEvent::ContentBlockStart {
-                                index: block,
-                                content_block: ContentBlock::ToolUse { id, name, .. },
-                            } = &event
-                                && state.tool_input_deltas
-                            {
-                                tool_blocks.insert(*block, (id.clone(), name.clone()));
-                            }
-                            let shown = match &event {
-                                StreamEvent::ContentBlockStart {
-                                    index: block,
-                                    content_block: ContentBlock::Thinking { thinking, .. },
-                                } if !thinking.is_empty() => {
-                                    Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::TextDelta { text },
-                                } if !text.is_empty() => {
-                                    Some((AgentEventKind::AssistantDelta, *block, text))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::ThinkingDelta { thinking },
-                                } if !thinking.is_empty() => {
-                                    Some((AgentEventKind::ReasoningSummaryDelta, *block, thinking))
-                                }
-                                StreamEvent::ContentBlockDelta {
-                                    index: block,
-                                    delta: ContentDelta::InputJsonDelta { partial_json },
-                                } if !partial_json.is_empty()
-                                    && tool_blocks.contains_key(block) =>
-                                {
-                                    Some((AgentEventKind::ToolInputDelta, *block, partial_json))
-                                }
-                                _ => None,
-                            };
-                            if let Some((kind, block, text)) = shown {
-                                let model_elapsed_ns = elapsed_ns();
-                                first_output.get_or_insert(model_elapsed_ns);
-                                if let Some(events) = events {
-                                    if kind == AgentEventKind::ReasoningSummaryDelta
-                                        && let Some(id) = &message_id
-                                        && thinking_item
-                                            .as_ref()
-                                            .is_none_or(|(cached, _)| *cached != block)
-                                    {
-                                        thinking_item =
-                                            Some((block, format!("{id}:thinking:{block}")));
-                                    }
-                                    let tool = (kind == AgentEventKind::ToolInputDelta)
-                                        .then(|| tool_blocks.get(&block))
-                                        .flatten();
-                                    let item_id = match (kind, &thinking_item) {
-                                        (AgentEventKind::ToolInputDelta, _) => None,
-                                        (
-                                            AgentEventKind::ReasoningSummaryDelta,
-                                            Some((_, item)),
-                                        ) => Some(item.as_str()),
-                                        _ => message_id.as_deref(),
-                                    };
-                                    let emit_started = nanocode_platform::now();
-                                    let _ = events.emit_text_delta(
-                                        kind,
-                                        TextDeltaRef {
-                                            model_call_index: index.saturating_add(1),
-                                            item_id: item_id.map(std::borrow::Cow::Borrowed),
-                                            call_id: tool.map(|(id, _)| {
-                                                std::borrow::Cow::Borrowed(id.as_str())
-                                            }),
-                                            tool: tool.map(|(_, name)| {
-                                                std::borrow::Cow::Borrowed(name.as_str())
-                                            }),
-                                            phase: None,
-                                            text: std::borrow::Cow::Borrowed(text),
-                                            model_elapsed_ns: Some(model_elapsed_ns),
-                                        },
-                                        None,
-                                    );
-                                    pipeline.display_delta_emit_ns = pipeline
-                                        .display_delta_emit_ns
-                                        .saturating_add(telemetry::elapsed_ns(emit_started));
-                                    pipeline.display_delta_count =
-                                        pipeline.display_delta_count.saturating_add(1);
-                                    pipeline.display_delta_bytes =
-                                        pipeline.display_delta_bytes.saturating_add(
-                                            u64::try_from(text.len()).unwrap_or(u64::MAX),
-                                        );
-                                }
-                            }
-                            let pushed = match &mut accumulator {
-                                Some(accumulator) => accumulator.push(event),
-                                None => MessageAccumulator::new(event).map(|started| {
-                                    accumulator = Some(started);
-                                    false
-                                }),
-                            };
-                            match pushed {
-                                Err(error) => break Some(Err(error)),
-                                Ok(true) => {
-                                    response_completed_ns = Some(elapsed_ns());
-                                    let collect_started = nanocode_platform::now();
-                                    let collected = accumulator.take().map_or(
-                                        Err(ClaudeError::IncompleteStream),
-                                        MessageAccumulator::finish,
-                                    );
-                                    pipeline.collect_ns = telemetry::elapsed_ns(collect_started);
-                                    break Some(collected);
-                                }
-                                Ok(false) => {}
+                            if let Some(finished) = process_stream_event(
+                                state,
+                                events,
+                                index,
+                                started,
+                                next,
+                                &mut pipeline,
+                                &mut first_event,
+                                &mut first_output,
+                                &mut response_completed_ns,
+                                &mut recovery,
+                                &mut shown,
+                                &mut message_id,
+                                &mut thinking_item,
+                                &mut tool_blocks,
+                                &mut accumulator,
+                            ) {
+                                break Some(finished);
                             }
                             let receive_started = nanocode_platform::now();
                             let ready = stream.next().now_or_never();

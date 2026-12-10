@@ -2,7 +2,9 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 #[cfg(feature = "full")]
 use nanocode_subagents::{AgentId, AgentUpdate, ScopedAgentUpdate};
-use serde::{Deserialize, Serialize, Serializer, de::Error as _, ser::SerializeMap};
+#[cfg(not(nanocode_gates_only))]
+use serde::Deserialize;
+use serde::{Serialize, Serializer, de::Error as _, ser::SerializeMap};
 use serde_json::{
     Value,
     value::{RawValue, to_raw_value},
@@ -68,23 +70,27 @@ impl Serialize for Stored<'_> {
                 )?;
                 map.end()
             }
+            #[cfg(feature = "full")]
             (event, _) => event.serialize(serializer),
         }
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Deserialize)]
 struct Kinded {
     #[serde(rename = "type")]
     kind: AgentEventKind,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Deserialize)]
 struct ChildBody {
     #[serde(default)]
     event: Option<Kinded>,
 }
 
+#[cfg(not(nanocode_gates_only))]
 #[derive(Deserialize)]
 struct Body {
     #[serde(default)]
@@ -93,6 +99,7 @@ struct Body {
     update: Option<ChildBody>,
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn calls_tool(body: &RawValue) -> bool {
     serde_json::from_str::<Body>(body.get()).is_ok_and(|body| {
         body.event

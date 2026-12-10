@@ -3,7 +3,7 @@ use nanocode_agent_core::{
     NanocodeError, Result,
     input::{Prompt, PromptInput, PromptMessageRole, UserInput},
 };
-use nanocode_durability::BlobUrl;
+use crate::durability_rt::BlobUrl;
 use nanocode_image::prepare_base64_images;
 use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::image::ImageHistory;
@@ -341,7 +341,7 @@ pub(crate) async fn freeze(
     images
         .load_prompt(&mut prompt.instruction)
         .await
-        .map_err(nanocode_durability::agent_store_error)?;
+        .map_err(crate::durability_rt::agent_store_error)?;
     if let PromptInput::Content(items) = &mut prompt.instruction {
         if items.len() > 100 {
             return Err(invalid("Claude prompt exceeds 100 content items"));
@@ -398,7 +398,7 @@ pub(crate) async fn freeze(
                     let image_url = images
                         .store(&image_url)
                         .await
-                        .map_err(nanocode_durability::agent_store_error)?
+                        .map_err(crate::durability_rt::agent_store_error)?
                         .unwrap_or(image_url);
                     UserInput::Image { image_url, detail }
                 }

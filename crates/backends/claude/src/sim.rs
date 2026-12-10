@@ -157,6 +157,7 @@ pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn reopened(builder: crate::ClaudeBuilder, notice: &str) -> crate::ClaudeBuilder {
     if !mutated(Mutation::InitialNoticeReopened) {
         return builder;
@@ -253,6 +254,7 @@ pub fn records_reparsed() -> u64 {
     RECORDS_REPARSED.with(std::cell::Cell::get)
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn reparsed() {
     RECORDS_REPARSED.with(|reparsed| reparsed.set(reparsed.get() + 1));
 }
@@ -281,6 +283,7 @@ pub fn scratch_opened() -> u64 {
     SCRATCH_OPENED.with(std::cell::Cell::get)
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn opened_scratch() {
     SCRATCH_OPENED.with(|opened| opened.set(opened.get() + 1));
 }
@@ -302,6 +305,7 @@ pub fn conversation_loaded() -> Loaded {
     CONVERSATION_LOADED.with(std::cell::Cell::get)
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) fn loaded(keys: u64, bytes: u64) {
     CONVERSATION_LOADED.with(|loaded| {
         let before = loaded.get();

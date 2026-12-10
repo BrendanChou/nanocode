@@ -15,10 +15,14 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
             }
             blocks.iter().fold((0, 0), |(chars, tokens), block| {
                 let text = block["text"].as_str().unwrap_or_default();
-                (
-                    chars + text.chars().count(),
-                    tokens + super::estimate_text_tokens(text),
-                )
+                let next_chars = if chars >= MIN_CLEARABLE_CHARS {
+                    chars
+                } else if text.len() >= (MIN_CLEARABLE_CHARS - chars) * 4 {
+                    MIN_CLEARABLE_CHARS
+                } else {
+                    chars + text.chars().count()
+                };
+                (next_chars, tokens + super::estimate_text_tokens(text))
             })
         }
     };
@@ -26,5 +30,7 @@ pub(super) fn result_tokens(block: &ContentBlock) -> Option<u64> {
 }
 
 pub(crate) fn text_result_tokens(text: &str) -> Option<u64> {
-    (text.chars().count() >= MIN_CLEARABLE_CHARS).then(|| super::estimate_text_tokens(text))
+    (text.len() >= MIN_CLEARABLE_CHARS * 4
+        || text.chars().nth(MIN_CLEARABLE_CHARS - 1).is_some())
+    .then(|| super::estimate_text_tokens(text))
 }

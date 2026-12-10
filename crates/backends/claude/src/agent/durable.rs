@@ -3,8 +3,11 @@ use crate::{
     MessageResponse,
     execution::{BeginRequest, ClaudeContinuation, EncodedState, JournalWrite, Settlement},
 };
-use nanocode_durability::{EncodedPayload, Sequence, SequenceLog};
+use crate::durability_rt::EncodedPayload;
+#[cfg(not(nanocode_gates_only))]
+use crate::durability_rt::{Sequence, SequenceLog};
 use serde_json::value::RawValue;
+#[cfg(not(nanocode_gates_only))]
 use std::collections::BTreeSet;
 
 const HOST_CRASHED: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
@@ -266,6 +269,7 @@ pub(super) struct Deferred {
 }
 
 impl Deferred {
+    #[cfg(not(nanocode_gates_only))]
     pub(super) const fn new(messages: bool) -> Self {
         Self {
             messages,
@@ -369,6 +373,7 @@ impl Snapshot {
         configured == stored
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn decode_paged(head: Value, pages: ContinuationPages) -> Result<Self> {
         let mut snapshot = serde_json::from_value::<Self>(head).map_err(provider_error)?;
         apply_pages(&mut snapshot.conversation, pages)?;
@@ -571,7 +576,7 @@ impl Effect<'_> {
                 None => wire.durable_input().map_err(provider_error)?,
             },
             wire: self.held.is_none().then_some(wire),
-            recovery: nanocode_durability::StepRecovery::Rerun,
+            recovery: crate::durability_rt::StepRecovery::Rerun,
         };
         self.admit(writes, request).await
     }
@@ -603,7 +608,7 @@ impl Effect<'_> {
             kind: "tool".to_owned(),
             input,
             wire: None,
-            recovery: nanocode_durability::StepRecovery::AtMostOnce,
+            recovery: crate::durability_rt::StepRecovery::AtMostOnce,
         };
         self.admit(writes, request).await
     }
@@ -685,6 +690,7 @@ pub(super) struct Journal {
     writes: Vec<JournalWrite>,
 }
 impl Journal {
+    #[cfg(not(nanocode_gates_only))]
     fn advance(&mut self, state: EncodedState) {
         self.writes
             .retain(|write| !matches!(write, JournalWrite::Advance(_)));
@@ -736,11 +742,13 @@ fn is_code_tool(tool: &ClaudeToolSpec) -> bool {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 struct RestoreBatch {
     count: usize,
     largest: u64,
 }
 
+#[cfg(not(nanocode_gates_only))]
 impl RestoreBatch {
     fn read(&mut self, records: &[EncodedPayload], share: u64) {
         assert!(!records.is_empty(), "a restore batch reads a record");
@@ -760,12 +768,14 @@ impl RestoreBatch {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 struct Indexed {
     messages: Vec<HistoryMessage>,
     tool_uses: Vec<String>,
     texts: Vec<String>,
 }
 
+#[cfg(not(nanocode_gates_only))]
 impl Indexed {
     fn scan(&mut self, session_id: &str, message: &HistoryMessage) {
         self.texts
@@ -814,7 +824,15 @@ impl State {
             .collect())
     }
 
-    pub(super) async fn load_all(&self, lists: &[&[HistoryMessage]]) -> Result<()> {
+    #[inline(never)]
+    pub(super) fn load_all<'a>(
+        &'a self,
+        lists: &'a [&'a [HistoryMessage]],
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.load_all_inner(lists))
+    }
+
+    async fn load_all_inner(&self, lists: &[&[HistoryMessage]]) -> Result<()> {
         for messages in lists {
             if messages.iter().any(HistoryMessage::is_unloaded) {
                 drop(self.load_stored(messages).await?);
@@ -833,6 +851,12 @@ impl State {
         Ok(conversation)
     }
 
+    #[cfg(nanocode_gates_only)]
+    pub(super) async fn restore_deferred(&self, _conversation: &mut Conversation) -> Result<()> {
+        Ok(())
+    }
+
+    #[cfg(not(nanocode_gates_only))]
     pub(super) async fn restore_deferred(&self, conversation: &mut Conversation) -> Result<()> {
         let Some(deferred) = conversation.deferred else {
             return Ok(());
@@ -848,6 +872,7 @@ impl State {
         Ok(())
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) async fn restored_conversation(
         &self,
         deferred: Deferred,
@@ -900,6 +925,7 @@ impl State {
         Ok((restored, stopped))
     }
 
+    #[cfg(not(nanocode_gates_only))]
     async fn indexed_messages(
         &self,
         policy: &dyn ClaudeExecutionPolicy,
@@ -1055,7 +1081,15 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn snapshot(&self, conversation: &Conversation) -> Result<Snapshot> {
+    pub(super) fn snapshot(
+        &self,
+        conversation: &Conversation,
+    ) -> std::future::Ready<Result<Snapshot>> {
+        std::future::ready(self.snapshot_sync(conversation))
+    }
+
+    #[inline(never)]
+    fn snapshot_sync(&self, conversation: &Conversation) -> Result<Snapshot> {
         Ok(Snapshot {
             conversation: conversation.clone(),
             developer_notices: Vec::clone(&self.developer_notices.get()),
@@ -1148,6 +1182,7 @@ impl State {
     ) -> Result<Cursor> {
         let mut cursor: Cursor =
             serde_json::from_value(continuation.head).map_err(recovery_error)?;
+        #[cfg(not(nanocode_gates_only))]
         if let Some(pages) = continuation.pages {
             apply_pages(&mut cursor.snapshot.conversation, pages)?;
         }
@@ -1400,15 +1435,29 @@ impl State {
     }
 
     pub(super) fn pages_messages(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_some_and(|policy| policy.pages_messages())
+        #[cfg(nanocode_gates_only)]
+        {
+            false
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.policy
+                .as_ref()
+                .is_some_and(|policy| policy.pages_messages())
+        }
     }
 
     fn journals_continuation(&self) -> bool {
-        self.policy
-            .as_ref()
-            .is_none_or(|policy| policy.journals_continuation())
+        #[cfg(nanocode_gates_only)]
+        {
+            self.policy.is_none()
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.policy
+                .as_ref()
+                .is_none_or(|policy| policy.journals_continuation())
+        }
     }
 
     pub(super) fn retain_pending(&self, cursor: &mut Cursor, pending: &history::History) {
@@ -1421,7 +1470,82 @@ impl State {
             cursor.pending.refill(pending);
         }
     }
-    pub(super) async fn defer_cursor(
+    #[cfg(nanocode_gates_only)]
+    pub(super) fn defer_cursor(
+        &self,
+        cursor: &mut Cursor,
+        conversation: &mut Conversation,
+        journal: &mut Journal,
+    ) -> std::future::Ready<Result<()>> {
+        std::future::ready(self.defer_cursor_sync(cursor, conversation, journal))
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    #[inline(never)]
+    pub(super) fn defer_cursor<'a>(
+        &'a self,
+        cursor: &'a mut Cursor,
+        conversation: &'a mut Conversation,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.defer_cursor_inner(cursor, conversation, journal))
+    }
+
+    #[cfg(nanocode_gates_only)]
+    #[inline(never)]
+    fn defer_cursor_sync(
+        &self,
+        cursor: &mut Cursor,
+        conversation: &mut Conversation,
+        journal: &mut Journal,
+    ) -> Result<()> {
+        if self.code_only && !is_code_only_catalog(&cursor.template.tools) {
+            cursor.template.tools = self.code_only_tools();
+            self.classify_code_only_tools(cursor);
+            cursor.tool_search = false;
+        }
+        if self.persists(cursor) && !self.journals_continuation() {
+            let committed = std::mem::take(&mut conversation.messages);
+            let snapshot = self.snapshot_sync(conversation);
+            conversation.messages = committed;
+            let mut snapshot = snapshot?;
+            snapshot.context = None;
+            if !crate::sim::mutated(crate::sim::Mutation::RetryReadmits) {
+                let (mut messages, mut pending) = self.held.take().map_or_else(
+                    || self.held_lists.take().unwrap_or_default(),
+                    |held| (held.snapshot.conversation.messages, held.pending),
+                );
+                messages.refill(&conversation.messages);
+                snapshot.conversation.messages = messages;
+                let kept_snapshot = std::mem::take(&mut cursor.snapshot);
+                let kept_pending = std::mem::take(&mut cursor.pending);
+                let mut held = cursor.clone();
+                cursor.snapshot = kept_snapshot;
+                cursor.pending = kept_pending;
+                pending.refill(&cursor.pending);
+                held.pending = pending;
+                held.snapshot = snapshot;
+                assert_eq!(
+                    held.pending.len(),
+                    cursor.pending.len(),
+                    "a held cursor holds the pending history"
+                );
+                let round = held.index;
+                drop(self.held.put(held));
+                if let (Some(policy), Some(operation)) =
+                    (self.policy.as_deref(), cursor.operation.as_deref())
+                {
+                    policy.passed(operation, round);
+                }
+            }
+            journal.operation.clone_from(&cursor.operation);
+            self.persistence_ready.notify_waiters();
+        }
+        Ok(())
+    }
+
+    #[cfg(not(nanocode_gates_only))]
+    async fn defer_cursor_inner(
         &self,
         cursor: &mut Cursor,
         conversation: &mut Conversation,
@@ -1435,7 +1559,7 @@ impl State {
 
         if self.persists(cursor) && !self.journals_continuation() {
             let committed = std::mem::take(&mut conversation.messages);
-            let snapshot = self.snapshot(conversation).await;
+            let snapshot = self.snapshot_sync(conversation);
             conversation.messages = committed;
             let mut snapshot = snapshot?;
             snapshot.context = None;
@@ -1470,21 +1594,29 @@ impl State {
             journal.operation.clone_from(&cursor.operation);
             self.persistence_ready.notify_waiters();
         } else if self.persists(cursor) {
-            cursor.snapshot = self.snapshot(&Conversation::default()).await?;
-            cursor.snapshot.context = None;
-            cursor.snapshot.conversation = std::mem::take(conversation);
-            let mut paging = self.paging.take().unwrap_or_default();
-            paging.stored(self.policy.as_deref());
-            let pooled = self.pool_template(cursor, &mut paging).await;
-            let encoded =
-                pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
-            self.paging.put(paging);
-            *conversation = std::mem::take(&mut cursor.snapshot).conversation;
-            journal.operation.clone_from(&cursor.operation);
-            journal.advance(encoded?);
+            #[cfg(not(nanocode_gates_only))]
+            {
+                cursor.snapshot = self.snapshot(&Conversation::default()).await?;
+                cursor.snapshot.context = None;
+                cursor.snapshot.conversation = std::mem::take(conversation);
+                let mut paging = self.paging.take().unwrap_or_default();
+                paging.stored(self.policy.as_deref());
+                let pooled = self.pool_template(cursor, &mut paging).await;
+                let encoded =
+                    pooled.and_then(|()| encode_cursor(cursor, self.pages_messages(), &mut paging));
+                self.paging.put(paging);
+                *conversation = std::mem::take(&mut cursor.snapshot).conversation;
+                journal.operation.clone_from(&cursor.operation);
+                journal.advance(encoded?);
+            }
+            #[cfg(nanocode_gates_only)]
+            {
+                let _ = (conversation, journal);
+            }
         }
         Ok(())
     }
+    #[cfg(not(nanocode_gates_only))]
     async fn pool_template(&self, cursor: &Cursor, paging: &mut Paging) -> Result<()> {
         let Some(policy) = self
             .policy
@@ -1503,7 +1635,18 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn flush_for_lifecycle(
+    #[inline(never)]
+    pub(super) fn flush_for_lifecycle<'a>(
+        &'a self,
+        event: &'a crate::ClaudeLifecycleEvent,
+        cursor: &'a mut Cursor,
+        conversation: &'a mut Conversation,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.flush_for_lifecycle_inner(event, cursor, conversation, journal))
+    }
+
+    async fn flush_for_lifecycle_inner(
         &self,
         event: &crate::ClaudeLifecycleEvent,
         cursor: &mut Cursor,
@@ -1537,7 +1680,15 @@ impl State {
         }
         Ok(())
     }
-    pub(super) async fn flush_journal(&self, journal: &mut Journal) -> Result<()> {
+    #[inline(never)]
+    pub(super) fn flush_journal<'a>(
+        &'a self,
+        journal: &'a mut Journal,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.flush_journal_inner(journal))
+    }
+
+    async fn flush_journal_inner(&self, journal: &mut Journal) -> Result<()> {
         let (Some(policy), Some(operation)) = (&self.policy, journal.operation.clone()) else {
             return Ok(());
         };
@@ -1556,6 +1707,7 @@ impl State {
         Ok(())
     }
     fn committed(&self) {
+        #[cfg(not(nanocode_gates_only))]
         if let Some(mut paging) = self.paging.take() {
             paging.committed(self.memory_budget.is_some());
             self.paging.put(paging);
@@ -1650,22 +1802,38 @@ impl State {
                 settlement,
             ));
         }
-        let mut snapshot = self.snapshot(&Conversation::default()).await?;
-        snapshot.conversation = std::mem::take(conversation);
-        let mut paging = self.paging.take().unwrap_or_default();
-        paging.stored(Some(&**policy));
-        let checkpoint = encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
-        self.paging.put(paging);
-        *conversation = snapshot.conversation;
-        let checkpoint = checkpoint?;
-        let settlement = settlement_of(
-            result,
-            conversation
-                .messages
-                .last()
-                .filter(|_| policy.pages_messages()),
-        )?;
-        Ok((checkpoint, settlement))
+        #[cfg(not(nanocode_gates_only))]
+        {
+            let mut snapshot = self.snapshot(&Conversation::default()).await?;
+            snapshot.conversation = std::mem::take(conversation);
+            let mut paging = self.paging.take().unwrap_or_default();
+            paging.stored(Some(&**policy));
+            let checkpoint = encode_snapshot(&mut snapshot, policy.pages_messages(), &mut paging);
+            self.paging.put(paging);
+            *conversation = snapshot.conversation;
+            let checkpoint = checkpoint?;
+            let settlement = settlement_of(
+                result,
+                conversation
+                    .messages
+                    .last()
+                    .filter(|_| policy.pages_messages()),
+            )?;
+            Ok((checkpoint, settlement))
+        }
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = conversation;
+            let json = serde_json::value::to_raw_value(&Value::Null).map_err(provider_error)?;
+            let settlement = settlement_of(result, None)?;
+            Ok((
+                EncodedState {
+                    json,
+                    records: Vec::new(),
+                },
+                settlement,
+            ))
+        }
     }
 
     async fn clear_operation(&self, key: BackendTurnKey) -> Result<()> {
@@ -1677,13 +1845,25 @@ impl State {
             })
             .await
     }
-    pub(super) async fn durable_tool(
+    #[inline(never)]
+    pub(super) fn durable_tool<'a>(
+        &'a self,
+        control: (&'a Cursor, &'a Cancellation),
+        call: (&'a str, &'a str, super::history::ToolInput, bool),
+        handler: Option<&'a Handler>,
+        events: &'a AgentEventPublisher,
+        journal: (Vec<JournalWrite>, crate::durability_rt::ResultTiming),
+    ) -> AgentFuture<'a, Result<(ContentBlock, Option<JournalWrite>)>> {
+        Box::pin(self.durable_tool_inner(control, call, handler, events, journal))
+    }
+
+    async fn durable_tool_inner(
         &self,
         control: (&Cursor, &Cancellation),
         call: (&str, &str, super::history::ToolInput, bool),
         handler: Option<&Handler>,
         events: &AgentEventPublisher,
-        journal: (Vec<JournalWrite>, nanocode_durability::ResultTiming),
+        journal: (Vec<JournalWrite>, crate::durability_rt::ResultTiming),
     ) -> Result<(ContentBlock, Option<JournalWrite>)> {
         #[derive(Serialize)]
         struct Call<'a> {
@@ -1936,8 +2116,8 @@ impl State {
                 discovered: &self.discovered.get(),
             })?;
             match timing {
-                nanocode_durability::ResultTiming::NextCommit => deferred = Some(completion),
-                nanocode_durability::ResultTiming::Now => {
+                crate::durability_rt::ResultTiming::NextCommit => deferred = Some(completion),
+                crate::durability_rt::ResultTiming::Now => {
                     self.policy_writes(effect, vec![completion]).await?;
                 }
             }
@@ -1972,6 +2152,7 @@ impl State {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
     payloads: Vec<EncodedPayload>,
 ) -> Result<Vec<T>> {
@@ -1984,7 +2165,48 @@ pub(super) fn decode_pages<T: serde::de::DeserializeOwned>(
     Ok(decoded)
 }
 
-fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
+#[cfg(nanocode_gates_only)]
+pub(super) async fn retain_code_calls(
+    _policy: Option<&dyn ClaudeExecutionPolicy>,
+    conversation: &mut Conversation,
+    tool_use_id: &str,
+    calls: Vec<Value>,
+) -> Result<()> {
+    conversation.push_code_round(tool_use_id, calls);
+    let mut bytes = conversation
+        .code_calls
+        .iter()
+        .map(|round| round.bytes() as u64)
+        .sum::<u64>();
+    while conversation.code_calls_over(bytes) {
+        let dropped = conversation.code_calls.remove(0).bytes() as u64;
+        bytes = bytes
+            .checked_sub(dropped)
+            .expect("a dropped code round was counted in the window's bytes");
+        conversation.code_calls_omitted_rounds =
+            conversation.code_calls_omitted_rounds.saturating_add(1);
+    }
+    Ok(())
+}
+
+#[cfg(not(nanocode_gates_only))]
+pub(crate) use legacy_paging::CodeCallPages;
+#[cfg(not(nanocode_gates_only))]
+use legacy_paging::{
+    BODY_READS_IN_BUDGET, RECORD_READ_BYTES_PER_VALUE_BYTE, RESTORE_BATCH_GROWTH, TemplatePrompt,
+    apply_pages, decode_stored, encode_cursor, encode_snapshot, read_cost, template_record,
+};
+#[cfg(not(nanocode_gates_only))]
+pub(super) use legacy_paging::{
+    Paging, StoredRecords, load_paged, materialize_code_calls, prepend_compacted,
+    retain_code_calls, unpage,
+};
+
+#[cfg(not(nanocode_gates_only))]
+mod legacy_paging {
+use super::*;
+
+pub(super) fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Result<()> {
     conversation.messages = decode_stored(pages.messages)?.into();
     if let Some(code_calls) = pages.code_calls {
         conversation.code_calls = decode_pages(code_calls)?;
@@ -2004,7 +2226,7 @@ fn apply_pages(conversation: &mut Conversation, pages: ContinuationPages) -> Res
     Ok(())
 }
 
-fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
+pub(super) fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
     let mut messages = Vec::with_capacity(payloads.len());
     for payload in payloads {
         messages.push(HistoryMessage::restored_stored(payload).map_err(provider_error)?);
@@ -2012,7 +2234,7 @@ fn decode_stored(payloads: Vec<EncodedPayload>) -> Result<Vec<HistoryMessage>> {
     Ok(messages)
 }
 
-pub(super) fn prepend_compacted(
+pub(in crate::agent) fn prepend_compacted(
     conversation: &mut Conversation,
     persisted: Vec<EncodedPayload>,
 ) -> Result<()> {
@@ -2096,7 +2318,7 @@ impl CodeCallPages {
         })
     }
 
-    pub(super) const fn rounds(&self) -> usize {
+    pub(in crate::agent) const fn rounds(&self) -> usize {
         self.len - self.skip
     }
 
@@ -2188,7 +2410,7 @@ fn json_bytes(payloads: &[EncodedPayload]) -> u64 {
         .sum()
 }
 
-pub(super) async fn materialize_code_calls(
+pub(in crate::agent) async fn materialize_code_calls(
     policy: Option<&dyn ClaudeExecutionPolicy>,
     conversation: &mut Conversation,
 ) -> Result<()> {
@@ -2208,7 +2430,7 @@ pub(super) async fn materialize_code_calls(
     Ok(())
 }
 
-pub(super) async fn retain_code_calls(
+pub(in crate::agent) async fn retain_code_calls(
     policy: Option<&dyn ClaudeExecutionPolicy>,
     conversation: &mut Conversation,
     tool_use_id: &str,
@@ -2258,7 +2480,7 @@ pub(super) async fn retain_code_calls(
     Ok(())
 }
 
-pub(super) async fn load_paged(
+pub(in crate::agent) async fn load_paged(
     policy: &dyn ClaudeExecutionPolicy,
     messages: &[&HistoryMessage],
 ) -> Result<Vec<HistoryMessage>> {
@@ -2314,7 +2536,7 @@ pub(super) async fn load_paged(
         .collect()
 }
 
-pub(super) async fn unpage(
+pub(in crate::agent) async fn unpage(
     conversation: &mut Conversation,
     policy: &dyn ClaudeExecutionPolicy,
 ) -> Result<()> {
@@ -2646,21 +2868,21 @@ impl ToolIds {
 }
 
 #[derive(Serialize)]
-struct TemplatePrompt<'a> {
+pub(super) struct TemplatePrompt<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    system: Option<&'a Arc<Value>>,
+    pub(super) system: Option<&'a Arc<Value>>,
     #[serde(skip_serializing_if = "<[_]>::is_empty")]
-    tools: &'a [ClaudeToolSpec],
+    pub(super) tools: &'a [ClaudeToolSpec],
 }
 
-const BODY_READS_IN_BUDGET: u64 = 4;
+pub(super) const BODY_READS_IN_BUDGET: u64 = 4;
 const RECORDS_KEPT_IN_BUDGET: u64 = 4;
 const RECORDS_STATE: &str = "";
-const RESTORE_BATCH_GROWTH: usize = 2;
-const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
+pub(super) const RESTORE_BATCH_GROWTH: usize = 2;
+pub(super) const RECORD_READ_BYTES_PER_VALUE_BYTE: u64 = 4;
 const RECORD_READ_IN_BUDGET: u64 = 2;
 
-fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
+pub(super) fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
     let cost = bytes.saturating_mul(RECORD_READ_BYTES_PER_VALUE_BYTE);
     let capped = cost.min(bytes_max / RECORD_READ_IN_BUDGET);
     assert!(
@@ -2670,16 +2892,16 @@ fn read_cost(bytes: u64, bytes_max: u64) -> u64 {
     capped
 }
 
-pub(super) struct StoredRecords {
+pub(in crate::agent) struct StoredRecords {
     policy: Arc<dyn ClaudeExecutionPolicy>,
     budget: nanocode_sync::Budget,
-    kept: nanocode_durability::RecordCache,
+    kept: crate::durability_rt::RecordCache,
     hits: std::sync::atomic::AtomicU64,
     spilled: std::sync::atomic::AtomicBool,
 }
 
 impl StoredRecords {
-    pub(super) fn new(
+    pub(in crate::agent) fn new(
         policy: Arc<dyn ClaudeExecutionPolicy>,
         budget: nanocode_sync::Budget,
     ) -> Self {
@@ -2688,7 +2910,7 @@ impl StoredRecords {
             .expect("stored records read under a bounded budget");
         let kept_bytes =
             usize::try_from(bytes_max / RECORDS_KEPT_IN_BUDGET).expect("a budget share fits usize");
-        let kept = nanocode_durability::RecordCache::new(kept_bytes)
+        let kept = crate::durability_rt::RecordCache::new(kept_bytes)
             .expect("a record cache needs no I/O")
             .with_memory_budget(budget.clone());
         Self {
@@ -2996,7 +3218,7 @@ impl<T: Paged> Pages<T> {
                 items[unchanged..].iter().map(|item| {
                     let record = item
                         .record()
-                        .map_err(nanocode_durability::Error::InvalidPayload)?;
+                        .map_err(crate::durability_rt::Error::InvalidPayload)?;
                     Ok(match stored {
                         Some(stored) if stored.contains(record.key()) => record.reference(),
                         _ => record,
@@ -3117,7 +3339,7 @@ impl RoundPages {
 
 #[derive(Default)]
 pub(super) struct CompactedLog {
-    log: SequenceLog,
+    pub(super) log: SequenceLog,
 }
 
 impl CompactedLog {
@@ -3144,7 +3366,7 @@ impl CompactedLog {
                 tail.drain(..).map(|item| {
                     let record = item
                         .record()
-                        .map_err(nanocode_durability::Error::InvalidPayload)?;
+                        .map_err(crate::durability_rt::Error::InvalidPayload)?;
                     Ok(match stored {
                         Some(stored) if stored.contains(record.key()) => record.reference(),
                         _ => record,
@@ -3168,26 +3390,26 @@ impl CompactedLog {
 }
 
 #[derive(Default)]
-pub(super) struct Paging {
+pub(in crate::agent) struct Paging {
     paged: Pages<PagedGroup>,
     messages: Pages<HistoryMessage>,
     code_calls: RoundPages,
-    compacted: CompactedLog,
+    pub(super) compacted: CompactedLog,
     pending: Pages<HistoryMessage>,
     tools: ToolIds,
     template: Option<Arc<EncodedTemplate>>,
-    pooled: Option<String>,
+    pub(super) pooled: Option<String>,
     stored: Option<HashSet<String>>,
 }
 
 impl Paging {
-    fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
+    pub(super) fn stored(&mut self, policy: Option<&dyn ClaudeExecutionPolicy>) {
         if let Some(stored) = policy.and_then(ClaudeExecutionPolicy::take_stored_records) {
             self.stored = Some(stored);
         }
     }
 
-    fn committed(&mut self, index_only: bool) {
+    pub(super) fn committed(&mut self, index_only: bool) {
         self.stored = None;
         let messages = self.messages.committed();
         self.code_calls.committed();
@@ -3224,7 +3446,7 @@ impl EncodedTemplate {
     }
 }
 
-fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<EncodedPayload> {
+pub(super) fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<EncodedPayload> {
     static LAST: std::sync::LazyLock<nanocode_sync::Atom<Option<Arc<EncodedTemplate>>>> =
         std::sync::LazyLock::new(nanocode_sync::Atom::default);
     if let Some(template) = &paging.template
@@ -3249,7 +3471,7 @@ fn template_record(prompt: &TemplatePrompt<'_>, paging: &mut Paging) -> Result<E
     Ok(record)
 }
 
-fn encode_snapshot(
+pub(super) fn encode_snapshot(
     snapshot: &mut Snapshot,
     paged: bool,
     paging: &mut Paging,
@@ -3371,7 +3593,7 @@ fn pending_shared(cursor: &Cursor) -> (Option<u32>, usize) {
     (base, skipped)
 }
 
-fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
+pub(super) fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Result<EncodedState> {
     let (base, skipped) = pending_shared(cursor);
     if paged {
         let mut detached = Detached::take(&mut cursor.snapshot.conversation);
@@ -3404,6 +3626,8 @@ fn encode_cursor(cursor: &mut Cursor, paged: bool, paging: &mut Paging) -> Resul
             records: Vec::new(),
         })
         .map_err(provider_error)
+}
+
 }
 
 fn settlement_of(result: &Result<TurnResult>, last: Option<&HistoryMessage>) -> Result<Settlement> {
@@ -3566,6 +3790,7 @@ pub fn decode_checkpoint(checkpoint: Value) -> Result<ClaudeCheckpointView> {
 /// the whole conversation: opening a stored session asks for it first, and
 /// on a session of thousands of messages the full round trip took as long
 /// as the rest of the open.
+#[cfg(not(nanocode_gates_only))]
 pub fn checkpoint_thinking(checkpoint: &Value) -> Result<Thinking> {
     let invalid = |message: String| NanocodeError::InvalidCheckpoint(message);
     if checkpoint.get("provider").and_then(Value::as_str) != Some("claude")
@@ -4027,7 +4252,7 @@ mod compacted_tests {
                 snapshot.conversation.compacted.push(message);
             }
             let encoded = encode_snapshot(&mut snapshot, true, &mut paging).unwrap();
-            let mut records: Vec<nanocode_durability::StoreRecord> = Vec::new();
+            let mut records: Vec<crate::durability_rt::StoreRecord> = Vec::new();
             for mut record in encoded.records {
                 record.stage(&mut records);
             }
