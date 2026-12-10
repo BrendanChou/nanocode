@@ -1,4 +1,4 @@
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 const VERSION: u8 = 1;
 const HEAD: usize = 32;
@@ -13,7 +13,7 @@ pub(crate) struct WireText {
     section: nanocode_sync::SectionBytes,
     chunks: Box<[Chunk]>,
     places: Box<[(u32, u32, u32)]>,
-    last: Mutex<Option<(usize, Arc<[u8]>)>>,
+    last: nanocode_sync::Atom<Option<(usize, Arc<[u8]>)>>,
 }
 
 fn word(bytes: &[u8], at: usize) -> Option<usize> {
@@ -98,7 +98,7 @@ impl WireText {
             section: section.clone(),
             chunks: chunks.into_boxed_slice(),
             places: places.into_boxed_slice(),
-            last: Mutex::new(None),
+            last: nanocode_sync::Atom::new(None),
         })
     }
 
@@ -109,19 +109,17 @@ impl WireText {
     }
 
     fn chunk(&self, chunk: usize) -> Option<Arc<[u8]>> {
-        let mut last = self
-            .last
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((held, plain)) = last.as_ref()
-            && *held == chunk
-        {
-            return Some(Arc::clone(plain));
+        if let Some(cached) = self.last.read(|last| {
+            last.as_ref()
+                .filter(|(held, _)| *held == chunk)
+                .map(|(_, plain)| Arc::clone(plain))
+        }) {
+            return Some(cached);
         }
         let entry = self.chunks.get(chunk)?;
         let plain: Arc<[u8]> =
             inflate(&self.section.read(entry.frame.clone())?, entry.plain_len)?.into();
-        *last = Some((chunk, Arc::clone(&plain)));
+        self.last.set(Some((chunk, Arc::clone(&plain))));
         Some(plain)
     }
 

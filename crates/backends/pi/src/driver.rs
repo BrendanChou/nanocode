@@ -526,7 +526,7 @@ pub struct Inner {
     thinking: Atom<Thinking>,
     auto_compact: Atom<Option<u64>>,
     messages: Atom<Vec<PiMessage>>,
-    folded: std::sync::Mutex<Option<Folded<PiFold>>>,
+    folded: Atom<Option<Folded<PiFold>>>,
     active: Atom<Option<ActiveTurn>>,
     steers: Atom<Vec<PendingSteer>>,
     turn_counter: AtomicU64,
@@ -560,7 +560,7 @@ impl Driver {
                 thinking: Atom::new(thinking),
                 auto_compact: Atom::new(auto_compact),
                 messages: Atom::new(messages),
-                folded: std::sync::Mutex::new(folded),
+                folded: Atom::new(folded),
                 active: Atom::new(None),
                 steers: Atom::new(Vec::new()),
                 turn_counter: AtomicU64::new(0),
@@ -1224,26 +1224,17 @@ impl Inner {
 
     async fn commit_pi_fact(&self, fact: OwnedFact<PiDecision>) -> Option<u64> {
         let log = self.config.fact_log.as_ref()?;
-        let current = self
-            .folded
-            .lock()
-            .ok()
-            .and_then(|mut guard| guard.take())
-            .unwrap_or_default();
+        let current = self.folded.update(|opt| opt.take()).unwrap_or_default();
         match commit_fact(log.as_ref(), current, fact.clone()).await {
             Ok((updated, seq)) => {
-                if let Ok(mut guard) = self.folded.lock() {
-                    *guard = Some(updated);
-                }
+                self.folded.set(Some(updated));
                 Some(seq)
             }
             Err(StoreError::NotCommitted(_)) => {
                 let refolded = fold_facts::<PiFold>(log.as_ref()).await.ok()?;
                 match commit_fact(log.as_ref(), refolded, fact).await {
                     Ok((updated, seq)) => {
-                        if let Ok(mut guard) = self.folded.lock() {
-                            *guard = Some(updated);
-                        }
+                        self.folded.set(Some(updated));
                         Some(seq)
                     }
                     Err(_) => None,
@@ -1264,9 +1255,7 @@ impl Inner {
         }
         let has_template = self
             .folded
-            .lock()
-            .ok()
-            .and_then(|guard| guard.as_ref().map(|folded| folded.state().has_template()))
+            .read(|opt| opt.as_ref().map(|folded| folded.state().has_template()))
             .unwrap_or(false);
         if !has_template {
             let _ = self
@@ -1304,32 +1293,29 @@ impl Inner {
         let Some(log) = self.config.fact_log.as_ref() else {
             return (false, Vec::new(), None);
         };
-        if let Ok(folded) = fold_facts::<PiFold>(log.as_ref()).await
-            && let Ok(mut guard) = self.folded.lock()
-        {
-            *guard = Some(folded);
+        if let Ok(folded) = fold_facts::<PiFold>(log.as_ref()).await {
+            self.folded.set(Some(folded));
         }
-        let Ok(guard) = self.folded.lock() else {
-            return (false, Vec::new(), None);
-        };
-        let Some(folded) = guard.as_ref() else {
-            return (false, Vec::new(), None);
-        };
-        if !folded.state().messages.is_empty() {
-            self.messages.set(folded.state().messages.clone());
-        }
-        if let Some(req_id) = request_id
-            && folded.state().active_turn.as_deref() == Some(req_id)
-        {
-            let pending = folded.state().pending_tool_calls();
-            let tail = if pending.is_empty() {
-                folded.state().completed_tail_text()
-            } else {
-                None
+        self.folded.read(|opt| {
+            let Some(folded) = opt.as_ref() else {
+                return (false, Vec::new(), None);
             };
-            return (true, pending, tail);
-        }
-        (false, Vec::new(), None)
+            if !folded.state().messages.is_empty() {
+                self.messages.set(folded.state().messages.clone());
+            }
+            if let Some(req_id) = request_id
+                && folded.state().active_turn.as_deref() == Some(req_id)
+            {
+                let pending = folded.state().pending_tool_calls();
+                let tail = if pending.is_empty() {
+                    folded.state().completed_tail_text()
+                } else {
+                    None
+                };
+                return (true, pending, tail);
+            }
+            (false, Vec::new(), None)
+        })
     }
 
     async fn run_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<TurnResult> {

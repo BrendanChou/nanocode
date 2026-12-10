@@ -1,6 +1,8 @@
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, OnceLock, Weak};
+
+use crate::Atom;
 
 pub trait RowSource: Send + Sync {
     fn read(&self, key: &[u8], out: &mut [u8]) -> bool;
@@ -40,11 +42,12 @@ pub type RowCheck = (u64, u64, fn(&[u8], u64) -> u64);
 pub struct Rows {
     id: u64,
     source: Arc<dyn RowSource>,
-    live: Mutex<BTreeMap<Vec<u8>, Vec<Weak<RowPart>>>>,
+    live: Atom<BTreeMap<Vec<u8>, Vec<Weak<RowPart>>>>,
 }
 
 const CACHE_BYTES: usize = 4 << 20;
 
+#[derive(Clone)]
 struct Cached {
     rows: u64,
     key: Vec<u8>,
@@ -58,10 +61,10 @@ std::thread_local! {
 }
 static ROW_LOADS: AtomicU64 = AtomicU64::new(0);
 static SQL_ROWS: OnceLock<Arc<Rows>> = OnceLock::new();
-static CACHE: Mutex<VecDeque<Cached>> = Mutex::new(VecDeque::new());
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+fn row_cache() -> &'static Atom<VecDeque<Cached>> {
+    static CACHE: OnceLock<Atom<VecDeque<Cached>>> = OnceLock::new();
+    CACHE.get_or_init(|| Atom::new(VecDeque::new()))
 }
 
 pub fn install_row_source(source: Arc<dyn RowSource>) {
@@ -84,40 +87,46 @@ pub fn row_loads() -> u64 {
 }
 
 fn cached(rows: u64, key: &[u8]) -> Option<(Arc<Vec<u8>>, Option<(u64, u64)>)> {
-    let mut cache = locked(&CACHE);
-    let at = cache
-        .iter()
-        .position(|entry| entry.rows == rows && entry.key == key)?;
-    let entry = cache.remove(at)?;
-    let body = Arc::clone(&entry.body);
-    let verified = entry.verified;
-    cache.push_back(entry);
-    Some((body, verified))
+    row_cache().update(|cache| {
+        let at = cache
+            .iter()
+            .position(|entry| entry.rows == rows && entry.key == key)?;
+        let entry = cache.remove(at)?;
+        let body = Arc::clone(&entry.body);
+        let verified = entry.verified;
+        cache.push_back(entry);
+        Some((body, verified))
+    })
 }
 
 fn cache(rows: u64, key: &[u8], body: &Arc<Vec<u8>>, verified: Option<(u64, u64)>) {
-    let mut cache = locked(&CACHE);
-    cache.retain(|entry| !(entry.rows == rows && entry.key == key));
-    cache.push_back(Cached {
-        rows,
-        key: key.to_vec(),
-        body: Arc::clone(body),
-        verified,
-    });
-    let mut total: usize = cache.iter().map(|entry| entry.body.len()).sum();
-    while total > CACHE_BYTES && cache.len() > 1 {
-        if let Some(entry) = cache.pop_front() {
-            total -= entry.body.len();
+    row_cache().update(|cache| {
+        cache.retain(|entry| !(entry.rows == rows && entry.key == key));
+        cache.push_back(Cached {
+            rows,
+            key: key.to_vec(),
+            body: Arc::clone(body),
+            verified,
+        });
+        let mut total: usize = cache.iter().map(|entry| entry.body.len()).sum();
+        while total > CACHE_BYTES && cache.len() > 1 {
+            if let Some(entry) = cache.pop_front() {
+                total -= entry.body.len();
+            }
         }
-    }
+    });
 }
 
 fn forget(rows: u64, key: &[u8]) {
-    locked(&CACHE).retain(|entry| !(entry.rows == rows && entry.key == key));
+    row_cache().update(|cache| {
+        cache.retain(|entry| !(entry.rows == rows && entry.key == key));
+    });
 }
 
 fn forget_prefix(rows: u64, prefix: &[u8]) {
-    locked(&CACHE).retain(|entry| !(entry.rows == rows && entry.key.starts_with(prefix)));
+    row_cache().update(|cache| {
+        cache.retain(|entry| !(entry.rows == rows && entry.key.starts_with(prefix)));
+    });
 }
 
 impl Rows {
@@ -126,7 +135,7 @@ impl Rows {
         Arc::new(Self {
             id: NEXT_ROWS.fetch_add(1, Ordering::Relaxed),
             source,
-            live: Mutex::new(BTreeMap::new()),
+            live: Atom::new(BTreeMap::new()),
         })
     }
 
@@ -147,16 +156,17 @@ impl Rows {
             check,
             kept: OnceLock::new(),
         });
-        let mut live = locked(&self.live);
-        let parts = live.entry(key).or_default();
-        parts.retain(|part| part.strong_count() > 0);
-        parts.push(Arc::downgrade(&part));
+        self.live.update(|live| {
+            let parts = live.entry(key.clone()).or_default();
+            parts.retain(|part| part.strong_count() > 0);
+            parts.push(Arc::downgrade(&part));
+        });
         ROW_PARTS.set(ROW_PARTS.get() + 1);
         part
     }
 
     pub fn retire(&self, key: &[u8]) {
-        let parts = locked(&self.live).remove(key);
+        let parts = self.live.update(|live| live.remove(key));
         for part in parts.into_iter().flatten() {
             if let Some(part) = part.upgrade() {
                 part.keep();
@@ -166,11 +176,12 @@ impl Rows {
     }
 
     pub fn retire_prefix(&self, prefix: &[u8]) {
-        let keys: Vec<Vec<u8>> = locked(&self.live)
-            .range(prefix.to_vec()..)
-            .take_while(|(key, _)| key.starts_with(prefix))
-            .map(|(key, _)| key.clone())
-            .collect();
+        let keys: Vec<Vec<u8>> = self.live.read(|live| {
+            live.range(prefix.to_vec()..)
+                .take_while(|(key, _)| key.starts_with(prefix))
+                .map(|(key, _)| key.clone())
+                .collect()
+        });
         for key in keys {
             self.retire(&key);
         }
@@ -179,15 +190,16 @@ impl Rows {
 
     #[must_use]
     pub fn unretired(&self) -> Vec<Vec<u8>> {
-        locked(&self.live)
-            .iter()
-            .filter(|(_, parts)| {
-                parts
-                    .iter()
-                    .any(|part| part.upgrade().is_some_and(|part| part.kept.get().is_none()))
-            })
-            .map(|(key, _)| key.clone())
-            .collect()
+        self.live.read(|live| {
+            live.iter()
+                .filter(|(_, parts)| {
+                    parts
+                        .iter()
+                        .any(|part| part.upgrade().is_some_and(|part| part.kept.get().is_none()))
+                })
+                .map(|(key, _)| key.clone())
+                .collect()
+        })
     }
 
     fn load(&self, key: &[u8], len: usize, check: Option<RowCheck>) -> Option<Arc<Vec<u8>>> {
@@ -364,14 +376,18 @@ impl RowPart {
 
 impl Drop for RowPart {
     fn drop(&mut self) {
-        let mut live = locked(&self.rows.live);
-        if let Some(parts) = live.get_mut(&self.key) {
-            parts.retain(|part| part.strong_count() > 0);
-            if parts.is_empty() {
-                live.remove(&self.key);
-                drop(live);
-                forget(self.rows.id, &self.key);
+        let removed = self.rows.live.update(|live| {
+            if let Some(parts) = live.get_mut(&self.key) {
+                parts.retain(|part| part.strong_count() > 0);
+                if parts.is_empty() {
+                    live.remove(&self.key);
+                    return true;
+                }
             }
+            false
+        });
+        if removed {
+            forget(self.rows.id, &self.key);
         }
     }
 }

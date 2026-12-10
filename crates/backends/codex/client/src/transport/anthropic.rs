@@ -38,33 +38,32 @@ fn cache_control_value(one_hour: bool) -> Value {
 }
 
 fn session_cache_ttl_state(session_id: &str, now_ms: u64) -> bool {
-    use std::sync::{Mutex, OnceLock};
-    static SESSIONS: OnceLock<Mutex<HashMap<String, (u64, bool)>>> = OnceLock::new();
+    use std::sync::OnceLock;
+    static SESSIONS: OnceLock<nanocode_sync::Atom<BTreeMap<String, (u64, bool)>>> = OnceLock::new();
     if session_id.is_empty() {
         return false;
     }
-    let map = SESSIONS.get_or_init(|| Mutex::new(HashMap::new()));
-    let Ok(mut guard) = map.lock() else {
-        return false;
-    };
-    if let Some((last_ms, one_hour)) = guard.get_mut(session_id) {
-        if *last_ms > 0 && now_ms.saturating_sub(*last_ms) > CACHE_LIFETIME_MS {
-            *one_hour = true;
+    let sessions = SESSIONS.get_or_init(|| nanocode_sync::Atom::new(BTreeMap::new()));
+    sessions.update(|map| {
+        if let Some((last_ms, one_hour)) = map.get_mut(session_id) {
+            if *last_ms > 0 && now_ms.saturating_sub(*last_ms) > CACHE_LIFETIME_MS {
+                *one_hour = true;
+            }
+            let upgraded = *one_hour;
+            *last_ms = now_ms;
+            return upgraded;
         }
-        let upgraded = *one_hour;
-        *last_ms = now_ms;
-        return upgraded;
-    }
-    if guard.len() >= SESSION_CACHE_TRACKER_CAP
-        && let Some(oldest_key) = guard
-            .iter()
-            .min_by_key(|(_, (ts, _))| *ts)
-            .map(|(k, _)| k.clone())
-    {
-        guard.remove(&oldest_key);
-    }
-    guard.insert(session_id.to_owned(), (now_ms, false));
-    false
+        if map.len() >= SESSION_CACHE_TRACKER_CAP
+            && let Some(oldest_key) = map
+                .iter()
+                .min_by_key(|(_, (ts, _))| *ts)
+                .map(|(k, _)| k.clone())
+        {
+            map.remove(&oldest_key);
+        }
+        map.insert(session_id.to_owned(), (now_ms, false));
+        false
+    })
 }
 
 fn is_local_compaction_item(item: Option<&Value>) -> bool {

@@ -7,7 +7,7 @@ mod sequences;
 
 use std::cell::RefCell;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 use crate::{
     block::{BLOCK_HEADER_SIZE, BLOCK_SIZE_MAX, BlockType},
@@ -125,27 +125,30 @@ struct PrimedTables {
     primed_end: usize,
 }
 
+const PRIMED_SLOTS: usize = 16;
+
+struct PrimedEntry {
+    key: PrimedKey,
+    tables: Arc<PrimedTables>,
+}
+
 pub struct PreparedDictionary {
     bytes: &'static [u8],
     hits: AtomicUsize,
-    primed: Mutex<Vec<(PrimedKey, Arc<PrimedTables>)>>,
+    slots: [OnceLock<PrimedEntry>; PRIMED_SLOTS],
 }
 
 impl PreparedDictionary {
     #[must_use]
-    pub const fn new(bytes: &'static [u8]) -> Self {
+    pub fn new(bytes: &'static [u8]) -> Self {
         Self {
             bytes,
             hits: AtomicUsize::new(0),
-            primed: Mutex::new(Vec::new()),
+            slots: std::array::from_fn(|_| OnceLock::new()),
         }
     }
 
-    fn tables(&self, key: PrimedKey) -> Arc<PrimedTables> {
-        let mut guard = self.primed.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((_, tables)) = guard.iter().find(|(k, _)| *k == key) {
-            return Arc::clone(tables);
-        }
+    fn build_tables(&self, key: PrimedKey) -> Arc<PrimedTables> {
         let mut matcher = Matcher::new(key.strategy, key.hash_log, key.chain_log, key.match_min, 0);
         matcher.prepare(
             key.strategy,
@@ -158,12 +161,39 @@ impl PreparedDictionary {
         let primed_end = self.bytes.len().saturating_sub(8);
         matcher.prime_range(self.bytes, 0, primed_end);
         let (long, short) = matcher.collect_sparse();
-        let tables = Arc::new(PrimedTables {
+        Arc::new(PrimedTables {
             long,
             short,
             primed_end,
-        });
-        guard.push((key, Arc::clone(&tables)));
+        })
+    }
+
+    fn tables(&self, key: PrimedKey) -> Arc<PrimedTables> {
+        for slot in &self.slots {
+            if let Some(entry) = slot.get() {
+                if entry.key == key {
+                    return Arc::clone(&entry.tables);
+                }
+            }
+        }
+        let tables = self.build_tables(key);
+        for slot in &self.slots {
+            if slot.get().is_some() {
+                continue;
+            }
+            let entry = PrimedEntry {
+                key,
+                tables: Arc::clone(&tables),
+            };
+            if slot.set(entry).is_ok() {
+                return tables;
+            }
+            if let Some(stored) = slot.get() {
+                if stored.key == key {
+                    return Arc::clone(&stored.tables);
+                }
+            }
+        }
         tables
     }
 

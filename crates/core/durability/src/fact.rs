@@ -1061,6 +1061,17 @@ impl<F: DurableFold> Default for Folded<F> {
     }
 }
 
+impl<F: DurableFold + Clone> Clone for Folded<F> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            seq: self.seq,
+            applied: self.applied,
+            values: self.values.clone(),
+        }
+    }
+}
+
 impl<F: DurableFold> Folded<F> {
     #[must_use]
     pub const fn state(&self) -> &F {

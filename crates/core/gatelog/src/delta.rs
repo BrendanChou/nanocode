@@ -1,5 +1,3 @@
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-
 use nanocode_digest::xxh64;
 use nanocode_durability_core::StoreError;
 use nanocode_sync::AtomMap;
@@ -27,18 +25,14 @@ pub(crate) const fn is_delta(body: &[u8]) -> bool {
     matches!(body.first(), Some(&DELTA_MARK | &DELTA_WINDOW_MARK))
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Window {
     seq: u64,
     last_len: usize,
     buf: Vec<u8>,
 }
 
-pub(crate) type Windows = AtomMap<u64, Arc<Mutex<Window>>>;
-
-fn lock(window: &Mutex<Window>) -> MutexGuard<'_, Window> {
-    window.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) type Windows = AtomMap<u64, Window>;
 
 pub(crate) fn encode_next(
     windows: &Windows,
@@ -48,10 +42,9 @@ pub(crate) fn encode_next(
     record: &[u8],
     known_plain: Option<(u8, &[u8])>,
 ) -> Delta {
-    let held = windows.get(&session_key).filter(|_| !whole);
-    let guard = held.as_deref().map(lock);
-    let previous = guard
-        .as_deref()
+    let held = if whole { None } else { windows.get(&session_key) };
+    let previous = held
+        .as_ref()
         .filter(|window| window.seq.checked_add(1) == Some(seq))
         .map(|window| {
             let tail = &window.buf[window.buf.len().saturating_sub(window.last_len)..];
@@ -61,34 +54,37 @@ pub(crate) fn encode_next(
 }
 
 pub(crate) fn remember(windows: &Windows, session_key: u64, seq: u64, chained: bool, plain: &[u8]) {
-    let Some(held) = windows.get(&session_key) else {
+    if !windows.contains_key(&session_key) {
         if !chained {
             let mut window = Window::default();
             window.buf.reserve_exact(plain.len().min(DELTA_WINDOW_MAX));
             push_window(&mut window.buf, plain);
             window.seq = seq;
             window.last_len = plain.len().min(DELTA_WINDOW_MAX);
-            windows.insert(session_key, Arc::new(Mutex::new(window)));
+            windows.insert(session_key, window);
         }
         return;
-    };
-    let mut window = lock(&held);
-    if chained && window.seq.checked_add(1) != Some(seq) {
-        drop(window);
-        windows.remove_if(&session_key, |_| true);
-        return;
     }
-    if !chained {
-        window.buf.clear();
-    }
-    let want = (window.buf.len() + plain.len()).min(DELTA_WINDOW_MAX);
-    if window.buf.capacity() < want {
-        let more = want - window.buf.len();
-        window.buf.reserve_exact(more);
-    }
-    push_window(&mut window.buf, plain);
-    window.seq = seq;
-    window.last_len = plain.len().min(DELTA_WINDOW_MAX);
+    windows.update(|map| {
+        let Some(window) = map.get_mut(&session_key) else {
+            return;
+        };
+        if chained && window.seq.checked_add(1) != Some(seq) {
+            map.remove(&session_key);
+            return;
+        }
+        if !chained {
+            window.buf.clear();
+        }
+        let want = (window.buf.len() + plain.len()).min(DELTA_WINDOW_MAX);
+        if window.buf.capacity() < want {
+            let more = want - window.buf.len();
+            window.buf.reserve_exact(more);
+        }
+        push_window(&mut window.buf, plain);
+        window.seq = seq;
+        window.last_len = plain.len().min(DELTA_WINDOW_MAX);
+    });
 }
 
 fn push_window(window: &mut Vec<u8>, plain: &[u8]) {
