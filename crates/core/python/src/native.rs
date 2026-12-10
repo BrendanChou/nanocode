@@ -54,14 +54,31 @@ struct Job {
 }
 
 /// Whether the program this run starts names a package with compiled-in extensions.
+fn extension_roots() -> &'static [&'static [u8]] {
+    static ROOTS: OnceLock<Vec<&'static [u8]>> = OnceLock::new();
+    ROOTS.get_or_init(|| {
+        let mut seen = std::collections::BTreeSet::new();
+        let mut roots = Vec::new();
+        for name in nanocode_python_capi::extension_names()
+            .map(|name| name.split('.').next().unwrap_or(name))
+            .chain(DEPENDENTS)
+        {
+            if seen.insert(name) {
+                roots.push(name.as_bytes());
+            }
+        }
+        roots
+    })
+}
+
 pub fn wanted(run: &Run, files: &dyn Files) -> bool {
     let Some(text) = program(run, files) else {
         return false;
     };
-    let mut names = nanocode_python_capi::extension_names()
-        .map(|name| name.split('.').next().unwrap_or(name))
-        .chain(DEPENDENTS);
-    names.any(|name| names_word(&text, name.as_bytes()))
+    if text.is_empty() {
+        return false;
+    }
+    extension_roots().iter().any(|name| names_word(&text, name))
 }
 
 fn names_word(text: &[u8], name: &[u8]) -> bool {
@@ -81,12 +98,20 @@ fn names_word(text: &[u8], name: &[u8]) -> bool {
 }
 
 fn find(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    if needle.is_empty() || haystack.len() < needle.len() {
-        return None;
+    let (&first, rest) = needle.split_first()?;
+    let limit = haystack.len().checked_sub(needle.len())?;
+    let mut at = 0;
+    while at <= limit {
+        let offset = haystack[at..=limit]
+            .iter()
+            .position(|&byte| byte == first)?;
+        let pos = at + offset;
+        if &haystack[pos + 1..pos + needle.len()] == rest {
+            return Some(pos);
+        }
+        at = pos + 1;
     }
-    haystack
-        .windows(needle.len())
-        .position(|window| window == needle)
+    None
 }
 
 /// The program's text: the -c command, the -m module's name, the script, or stdin.

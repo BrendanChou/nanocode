@@ -280,19 +280,56 @@ def _archive(base):
     return None
 
 
+_dir_cache = {}
+_dir_cache_gen = -1
+
+
+def _dir_entries(base):
+    global _dir_cache_gen
+    gen = posix._fs_gen
+    if _dir_cache_gen != gen:
+        _dir_cache.clear()
+        _dir_cache_gen = gen
+    cached = _dir_cache.get(base, 0)
+    if cached != 0:
+        return cached
+    try:
+        kind = posix.stat(base).st_mode & 0o170000
+    except OSError:
+        result = 'archive' if _archive(base) is not None else None
+    else:
+        if kind == 0o040000:
+            try:
+                result = frozenset(posix.listdir(base))
+            except OSError:
+                result = None
+        elif kind == 0o100000:
+            result = 'archive'
+        else:
+            result = None
+    if len(_dir_cache) < 512:
+        _dir_cache[base] = result
+    return result
+
+
 class _Finder:
     @staticmethod
     def find_spec(name, path=None, target=None):
         if path is None and name in _stdlib:
             return None
         tail = name.rpartition('.')[2]
+        py_name = tail + '.py'
+        pyc_name = tail + '.pyc'
         portions = []
         for base in sys.path if path is None else path:
             if not isinstance(base, str):
                 continue
             if not base.startswith('/'):
                 base = posix.getcwd() if base in ('', '.') else posix.getcwd() + '/' + base
-            if _archive(base) is not None:
+            entries = _dir_entries(base)
+            if entries is None:
+                continue
+            if entries == 'archive':
                 import zipimport
                 try:
                     importer = zipimport.zipimporter(base)
@@ -303,13 +340,33 @@ class _Finder:
                     _loaded.append(name)
                     return spec
                 continue
-            base = base.rstrip('/') + '/' + tail
-            try:
-                if posix.stat(base).st_mode & 0o170000 == 0o040000:
-                    portions.append(base)
-            except OSError:
-                pass
-            for file, package in ((base + '/__init__.py', True), (base + '/__init__.pyc', True), (base + '.py', False), (base + '.pyc', False)):
+            has_pkg = tail in entries
+            has_py = py_name in entries
+            has_pyc = pyc_name in entries
+            if not (has_pkg or has_py or has_pyc):
+                continue
+            prefix = base.rstrip('/') + '/' + tail
+            candidates = []
+            if has_pkg:
+                try:
+                    if posix.stat(prefix).st_mode & 0o170000 == 0o040000:
+                        portions.append(prefix)
+                        sub = _dir_entries(prefix)
+                        if isinstance(sub, frozenset):
+                            if '__init__.py' in sub:
+                                candidates.append((prefix + '/__init__.py', True))
+                            if '__init__.pyc' in sub:
+                                candidates.append((prefix + '/__init__.pyc', True))
+                        else:
+                            candidates.append((prefix + '/__init__.py', True))
+                            candidates.append((prefix + '/__init__.pyc', True))
+                except OSError:
+                    pass
+            if has_py:
+                candidates.append((prefix + '.py', False))
+            if has_pyc:
+                candidates.append((prefix + '.pyc', False))
+            for file, package in candidates:
                 try:
                     if posix.stat(file).st_mode & 0o170000 != 0o100000:
                         continue
@@ -321,7 +378,7 @@ class _Finder:
                 if file.endswith('.pyc'):
                     spec.cached = file
                 if package:
-                    spec.submodule_search_locations = [base]
+                    spec.submodule_search_locations = [prefix]
                 _loaded.append(name)
                 return spec
         if not portions:
@@ -333,7 +390,7 @@ class _Finder:
 
     @staticmethod
     def invalidate_caches():
-        pass
+        _dir_cache.clear()
 
     @staticmethod
     def find_distributions(context=None):

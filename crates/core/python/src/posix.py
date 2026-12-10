@@ -67,6 +67,16 @@ def _named(fn):
     return _rename_function(call, fn)
 
 
+_fs_gen = 0
+_parent_kind = {}
+
+
+def _bump_fs():
+    global _fs_gen
+    _fs_gen += 1
+    _parent_kind.clear()
+
+
 def _under_file(path, dir_fd=None):
     try:
         target = _abs(path, dir_fd)
@@ -74,9 +84,15 @@ def _under_file(path, dir_fd=None):
         return False
     parent = target.rsplit(b'/', 1)[0]
     while parent:
-        try:
-            kind = _host.stat(parent)[0]
-        except OSError:
+        kind = _parent_kind.get(parent)
+        if kind is None:
+            try:
+                kind = _host.stat(parent)[0]
+            except OSError:
+                kind = -1
+            if len(_parent_kind) < 2048:
+                _parent_kind[parent] = kind
+        if kind < 0:
             parent = parent.rsplit(b'/', 1)[0]
             continue
         return kind != 1
@@ -378,6 +394,7 @@ def scandir(path='.'):
 @_named
 def mkdir(path, mode=0o777, *, dir_fd=None):
     _host.mkdir(_abs(path, dir_fd), mode & ~_umask & 0o777)
+    _bump_fs()
 
 
 @_named
@@ -387,12 +404,14 @@ def rmdir(path, *, dir_fd=None):
     if tail in ('.', b'.'):
         raise _fail(_errno.EINVAL, path)
     _host.remove(_abs(path, dir_fd), True)
+    _bump_fs()
 
 
 @_named
 def unlink(path, *, dir_fd=None):
     target = _abs(path, dir_fd)
     _host.remove(target, False)
+    _bump_fs()
     for file in _files.values():
         if isinstance(file, _File) and file.path == target and not file.gone:
             _forget(file)
@@ -420,6 +439,7 @@ def rename(src, dst, *, src_dir_fd=None, dst_dir_fd=None):
     if target.startswith(source + b'/'):
         raise _fail(_errno.EINVAL, src)
     _host.rename(source, target)
+    _bump_fs()
 
 
 @_named2
@@ -494,6 +514,7 @@ def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
         src = src.encode('utf-8', 'surrogateescape')
     try:
         _host.symlink(src, _abs(dst, dir_fd))
+        _bump_fs()
     except OSError as error:
         if error.errno == _errno.ENOTSUP:
             raise _fail(_errno.EPERM, dst) from None
@@ -511,6 +532,7 @@ def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
             _host.symlink(_host.readlink(source), _abs(dst, dst_dir_fd))
         else:
             _host.link(source, _abs(dst, dst_dir_fd))
+        _bump_fs()
     except OSError as error:
         if error.errno == _errno.ENOTSUP:
             raise _fail(_errno.EPERM, dst) from None
@@ -592,6 +614,7 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
             if not flags & O_CREAT:
                 raise _fail(_errno.ENOTDIR if _under_file(path, dir_fd) else _errno.ENOENT, path) from None
             _host.write(target, b'', 2)
+            _bump_fs()
             file.data = bytearray()
         else:
             if flags & O_NOFOLLOW and kind == 2:
@@ -637,6 +660,7 @@ def _reset():
     _files.clear()
     _fd_redirect.clear()
     _programs.clear()
+    _bump_fs()
     _inline_depth = 0
     _run += 1
     _cwd = _host.cwd()

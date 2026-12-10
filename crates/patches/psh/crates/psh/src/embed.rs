@@ -151,11 +151,23 @@ impl HostFile for SinkFile {
 /// engine thread the runs share, or on a new one while that thread is busy. `ended` is
 /// called on that thread with the status once the shell and what it held are gone, or
 /// with the panic that ended the run.
+fn open_dev_null() -> io::Result<std::fs::File> {
+    static DEV_NULL: OnceLock<Option<std::fs::File>> = OnceLock::new();
+    if let Some(file) = DEV_NULL
+        .get_or_init(|| std::fs::File::open("/dev/null").ok())
+        .as_ref()
+        && let Ok(cloned) = file.try_clone()
+    {
+        return Ok(cloned);
+    }
+    std::fs::File::open("/dev/null")
+}
+
 pub fn start(
     command: Command,
     ended: impl FnOnce(std::thread::Result<i32>) + Send + 'static,
 ) -> io::Result<Running> {
-    let stdin = std::fs::File::open("/dev/null")?;
+    let stdin = open_dev_null()?;
     let running = Running(Arc::default());
     let shared = running.clone();
     let run: Run = Box::new(move || {

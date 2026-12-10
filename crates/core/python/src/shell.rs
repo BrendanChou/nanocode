@@ -29,13 +29,42 @@ pub struct Command {
     rest: Rc<dyn Commands>,
 }
 
+#[cfg(not(target_family = "wasm"))]
+thread_local! {
+    static IDLE_PYTHON: RefCell<Vec<Python>> = const { RefCell::new(Vec::new()) };
+}
+
+fn take_idle_python() -> io::Result<Option<Python>> {
+    #[cfg(not(target_family = "wasm"))]
+    if nanocode_platform::lend().is_none() {
+        return Ok(IDLE_PYTHON.with(|pool| pool.borrow_mut().pop()));
+    }
+    Ok(None)
+}
+
 struct Kept {
     budget: Budget,
     python: OnceCell<Python>,
     running: Cell<bool>,
-    /// A run here needed the compiled-in extensions, so every later one goes where they are.
     #[cfg(not(target_family = "wasm"))]
     native: Cell<bool>,
+}
+
+impl Drop for Kept {
+    fn drop(&mut self) {
+        #[cfg(not(target_family = "wasm"))]
+        if !self.running.get()
+            && nanocode_platform::lend().is_none()
+            && let Some(python) = self.python.take()
+        {
+            let _ = IDLE_PYTHON.try_with(|pool| {
+                let mut pool = pool.borrow_mut();
+                if pool.len() < 2 {
+                    pool.push(python);
+                }
+            });
+        }
+    }
 }
 
 const MIB: u64 = 1 << 20;
@@ -209,7 +238,10 @@ impl Kept {
         let python = match self.python.get() {
             Some(python) => python,
             None => {
-                let python = Python::new()?;
+                let python = match take_idle_python()? {
+                    Some(python) => python,
+                    None => Python::new()?,
+                };
                 self.python.get_or_init(|| python)
             }
         };
