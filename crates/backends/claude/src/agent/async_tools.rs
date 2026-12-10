@@ -27,12 +27,40 @@ pub(super) fn is_wait(state: &State, name: &str) -> bool {
 pub(super) fn install(
     definitions: &mut Vec<ToolDefinition>,
     handlers: &mut HashMap<String, Handler>,
+    dynamic: &mut Vec<DynamicToolsFactory>,
+    hooks: &[Arc<dyn crate::ClaudeToolHooks>],
+    code_cells: &mut HashSet<String>,
 ) -> Option<Cells> {
-    if !handlers.contains_key(CODE_EXEC) {
+    let inner = Arc::new(Atom::new(None::<Handler>));
+    if handlers.contains_key(CODE_EXEC) {
+        inner.set(Some(handlers.remove(CODE_WAIT)?));
+        definitions.retain(|definition| definition.name != CODE_WAIT);
+    } else if dynamic.is_empty() {
         return None;
+    } else {
+        *dynamic = std::mem::take(dynamic)
+            .into_iter()
+            .map(|factory| {
+                let inner = inner.clone();
+                let hooks = hooks.to_vec();
+                Arc::new(move || {
+                    let mut catalog = factory();
+                    if catalog.tools.iter().any(|(tool, _)| tool.name == CODE_EXEC)
+                        && let Some(at) =
+                            catalog.tools.iter().position(|(tool, _)| tool.name == CODE_WAIT)
+                    {
+                        let (_, mut handler) = catalog.tools.remove(at);
+                        for hook in hooks.iter().rev() {
+                            handler = hooked_handler(CODE_WAIT.into(), handler, hook.clone());
+                        }
+                        inner.set(Some(handler));
+                    }
+                    catalog
+                }) as DynamicToolsFactory
+            })
+            .collect();
+        code_cells.insert(ASYNC_WAIT_TOOL_NAME.into());
     }
-    let inner = handlers.remove(CODE_WAIT)?;
-    definitions.retain(|definition| definition.name != CODE_WAIT);
     let cells = Cells::default();
     handlers.insert(
         ASYNC_WAIT_TOOL_NAME.into(),
@@ -63,12 +91,15 @@ fn named(cells: &Cells, input: &Value) -> Option<(String, u64)> {
     })
 }
 
-fn wait_handler(inner: Handler, cells: Cells) -> Handler {
+fn wait_handler(inner: Arc<Atom<Option<Handler>>>, cells: Cells) -> Handler {
     Arc::new(move |input, invocation| {
-        let inner = inner.clone();
+        let inner = inner.get();
         let cells = cells.clone();
         Box::pin(async move {
-            let Some((call, cell)) = named(&cells, &input).or_else(|| oldest(&cells)) else {
+            let (Some(inner), Some((call, cell))) = (
+                inner.as_ref().clone(),
+                named(&cells, &input).or_else(|| oldest(&cells)),
+            ) else {
                 return Ok(ClaudeToolReply::success(ToolResultContent::Text(
                     NOTHING_RUNNING.into(),
                 )));

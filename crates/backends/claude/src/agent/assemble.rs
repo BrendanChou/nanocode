@@ -410,7 +410,13 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         }
     }
     let async_cells = if builder.async_tools {
-        super::async_tools::install(&mut definitions, &mut handlers)
+        super::async_tools::install(
+            &mut definitions,
+            &mut handlers,
+            &mut builder.dynamic_tools,
+            &builder.tool_hooks,
+            &mut cells,
+        )
     } else {
         None
     };
