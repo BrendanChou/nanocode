@@ -70,7 +70,7 @@ impl Emitter {
     pub(crate) fn new(block_max: usize) -> Self {
         Self {
             literals: Vec::with_capacity(block_max),
-            sequences: Vec::with_capacity(block_max / MATCH_MIN),
+            sequences: Vec::with_capacity((block_max / 16).max(64)),
             repeats: REPEAT_OFFSETS_START,
         }
     }
@@ -542,9 +542,18 @@ impl Matcher {
                 if cand >= prev_pos || !reaches(distance_max, cand, pos) {
                     break;
                 }
-                if (read32(data, cand) & w_mask) == w32 {
+                let off = pos - cand;
+                let maybe_better = if best_off != 0 && pos + best_len < end {
+                    if off >= best_off {
+                        data[cand + best_len] == data[pos + best_len]
+                    } else {
+                        data[cand + best_len - 1] == data[pos + best_len - 1]
+                    }
+                } else {
+                    true
+                };
+                if maybe_better && (read32(data, cand) & w_mask) == w32 {
                     let len = min_m + common(data, cand + min_m, pos + min_m, end);
-                    let off = pos - cand;
                     if len > best_len || (len == best_len && (best_off == 0 || off < best_off)) {
                         best_len = len;
                         best_off = off;

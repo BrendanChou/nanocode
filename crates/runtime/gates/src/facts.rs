@@ -480,6 +480,35 @@ const fn closing(outcome: &FactOutcome) -> Outcome {
     }
 }
 
+fn clone_blobs(blobs: &BTreeMap<Digest, Arc<RawValue>>) -> BTreeMap<Digest, Box<RawValue>> {
+    let mut out = BTreeMap::new();
+    for (digest, json) in blobs {
+        out.insert(*digest, (**json).to_owned());
+    }
+    out
+}
+
+fn take_blobs(blobs: BTreeMap<Digest, Arc<RawValue>>) -> BTreeMap<Digest, Box<RawValue>> {
+    let mut out = BTreeMap::new();
+    for (digest, json) in blobs {
+        out.insert(digest, (*json).to_owned());
+    }
+    out
+}
+
+fn clone_named_blobs(
+    blobs: &BTreeMap<Digest, Arc<RawValue>>,
+    named: &HashSet<Digest>,
+) -> BTreeMap<Digest, Box<RawValue>> {
+    let mut out = BTreeMap::new();
+    for (digest, json) in blobs {
+        if named.contains(digest) {
+            out.insert(*digest, (**json).to_owned());
+        }
+    }
+    out
+}
+
 impl GateSession {
     pub(crate) async fn facts(
         &mut self,
@@ -489,7 +518,10 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
     ) -> Result<(), GatesError> {
         for appended in appended {
-            let blobs: BTreeMap<Digest, Arc<RawValue>> = appended.blobs.into_iter().collect();
+            let mut blobs: BTreeMap<Digest, Arc<RawValue>> = BTreeMap::new();
+            for (digest, json) in appended.blobs {
+                blobs.insert(digest, json);
+            }
             for (seq, fact) in (appended.first..).zip(appended.facts) {
                 if let Fact::Marker(Marker::Blob { digest, .. }) = &fact {
                     self.facts.blobs.push(*digest);
@@ -843,6 +875,7 @@ impl GateSession {
         self.facts(buffered, extract, tools, keys).await
     }
 
+    #[inline(never)]
     async fn reopened(
         &mut self,
         extract: &dyn Extract,
@@ -1199,12 +1232,7 @@ impl GateSession {
                 let replay = Replay {
                     snapshot: Some(snapshot),
                     facts: self.log.tail.clone(),
-                    blobs: self
-                        .log
-                        .blobs
-                        .iter()
-                        .map(|(digest, json)| (*digest, (**json).to_owned()))
-                        .collect(),
+                    blobs: clone_blobs(&self.log.blobs),
                 };
                 self.log.read_by(reader);
                 reader.store(self.log.last, Ordering::Release);
@@ -1226,12 +1254,7 @@ impl GateSession {
                 )
                 .collect();
             facts.extend(self.log.tail.iter().cloned());
-            let blobs = self
-                .log
-                .blobs
-                .iter()
-                .map(|(digest, json)| (*digest, (**json).to_owned()))
-                .collect();
+            let blobs = clone_blobs(&self.log.blobs);
             (facts, blobs)
         } else {
             let settled = (self.log.blobs.is_empty() || self.log.all_caught_up(self.log.last))
@@ -1245,10 +1268,7 @@ impl GateSession {
                 let base = self.log.prefix[0].0 - 1;
                 let entries = self.writer()?.live().len();
                 let facts = std::mem::take(&mut self.log.prefix);
-                let blobs = std::mem::take(&mut self.log.blobs)
-                    .into_iter()
-                    .map(|(digest, json)| (digest, (*json).to_owned()))
-                    .collect();
+                let blobs = take_blobs(std::mem::take(&mut self.log.blobs));
                 self.log.released = Some(Released { base, entries });
                 (facts, blobs)
             } else {
@@ -1259,12 +1279,7 @@ impl GateSession {
                     .chain(&self.log.tail)
                     .cloned()
                     .collect();
-                let blobs = self
-                    .log
-                    .blobs
-                    .iter()
-                    .map(|(digest, json)| (*digest, (**json).to_owned()))
-                    .collect();
+                let blobs = clone_blobs(&self.log.blobs);
                 (facts, blobs)
             }
         };
@@ -1521,13 +1536,7 @@ impl GateSession {
         for (_, fact) in &unseen {
             self.log.named(fact, &mut named);
         }
-        let blobs = self
-            .log
-            .blobs
-            .iter()
-            .filter(|(digest, _)| named.contains(*digest))
-            .map(|(digest, json)| (*digest, (**json).to_owned()))
-            .collect();
+        let blobs = clone_named_blobs(&self.log.blobs, &named);
         let first = self.log.last + 1;
         let mut sink = Collect {
             next: first,
@@ -1671,13 +1680,8 @@ impl GateSession {
             })
             .collect();
         calls.sort_by_key(|call| call.block);
-        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied).then(|| {
-            self.log
-                .blobs
-                .iter()
-                .map(|(digest, json)| (*digest, (**json).to_owned()))
-                .collect::<BTreeMap<_, _>>()
-        });
+        let copied = crate::sim::mutated(crate::sim::Mutation::BlobsCopied)
+            .then(|| clone_blobs(&self.log.blobs));
         if let Batch::Gated { keys: gated, .. } = self.batch(calls).await? {
             for (call, key) in gated {
                 if let Some(known) = self.facts.id_of(call.call, call.block) {

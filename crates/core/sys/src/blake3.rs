@@ -223,6 +223,7 @@ mod lanes {
         }
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     fn blocks_at<'a, const LANES: usize, const BLOCKS: usize>(
         inputs: &[&'a [[u8; BLOCK_BYTES]; BLOCKS]; LANES],
         block: usize,
@@ -1074,7 +1075,7 @@ mod lanes {
     mod simd128 {
         use super::{
             BLOCK_BYTES, CHAINING_BYTES, CHAINING_WORDS, IV, LANES_MIN, Lanes, MESSAGE_SCHEDULE,
-            array, blocks_at,
+            array,
         };
         use core::arch::wasm32::*;
 
@@ -1088,13 +1089,14 @@ mod lanes {
             let (groups, inputs_rest) = inputs.as_chunks::<LANES_MIN>();
             let (output_groups, outputs_rest) = outputs.as_chunks_mut::<LANES_MIN>();
             for (group, output) in groups.iter().zip(output_groups) {
-                hash4(group.each_ref(), lanes, output);
+                hash4(array::from_fn(|lane| group[lane].as_slice()), BLOCKS, lanes, output);
                 lanes = lanes.advanced(LANES_MIN);
             }
             if let Some(last) = inputs_rest.len().checked_sub(1) {
                 let mut padded = [[0u8; CHAINING_BYTES]; LANES_MIN];
                 hash4(
-                    array::from_fn(|lane| &inputs_rest[lane.min(last)]),
+                    array::from_fn(|lane| inputs_rest[lane.min(last)].as_slice()),
+                    BLOCKS,
                     lanes,
                     &mut padded,
                 );
@@ -1180,8 +1182,10 @@ mod lanes {
             message
         }
 
-        fn hash4<const BLOCKS: usize>(
-            inputs: [&[[u8; BLOCK_BYTES]; BLOCKS]; LANES_MIN],
+        #[inline(never)]
+        fn hash4(
+            inputs: [&[[u8; BLOCK_BYTES]]; LANES_MIN],
+            blocks: usize,
             lanes: Lanes,
             outputs: &mut [[u8; CHAINING_BYTES]; LANES_MIN],
         ) {
@@ -1192,14 +1196,14 @@ mod lanes {
             let (counter_low, counter_high) = lanes.counter_words::<LANES_MIN>();
             let counter_low = set4(counter_low);
             let counter_high = set4(counter_high);
-            for block in 0..BLOCKS {
-                let m = message(blocks_at(&inputs, block));
+            for block in 0..blocks {
+                let m = message(array::from_fn(|lane| &inputs[lane][block]));
                 lanes_compress!(
                     h,
                     m,
                     counter_low,
                     counter_high,
-                    lanes.block_flags(block, BLOCKS)
+                    lanes.block_flags(block, blocks)
                 );
             }
             let low = transpose([h[0], h[1], h[2], h[3]]);

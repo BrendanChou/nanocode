@@ -8,6 +8,7 @@ pub use delta::{KEYFRAME_EVERY, PlainGate, rebuild_gate_rows};
 mod dictionary;
 mod gate;
 mod live;
+#[cfg(not(nanocode_gates_only))]
 mod log;
 mod memory;
 mod shard;
@@ -34,6 +35,7 @@ pub use live::{
     Cursor, Entries, GateMeta, LiveColdSource, LiveContext, LiveEntry, LiveError, LiveSections,
     Resume, StreamingLiveSections,
 };
+#[cfg(not(nanocode_gates_only))]
 pub use log::{MigratedSession, Reclaimed};
 pub use memory::{Fault, MemoryGates, Meter, Reads};
 pub use shard::{Flushed, PackStore, ShardGates, ShardPolicy, Spilled};
@@ -49,6 +51,7 @@ pub use wire::{
     ENTRY_HEADER_MAX, Encoded, Entry, FRAME_HASH, GATE_ENVELOPE_MAX, GateChunks, HASH_BYTES, Hash,
     Header, ID_BYTES, InputClass, Kind, Outcome, SnapshotReader, SnapshotWriter, Status,
     VARINT_MAX, ValueKind, WireError, chunk_body, decode, decode_entries, encode, entries_body,
-    kept_gates, pack_chunks, put_entry, put_kept, put_var, seal_stream_with, session_key,
+    kept_gates, open_template, pack_chunks, put_entry, put_kept, put_var, seal_stream_with,
+    session_key,
     unpack_chunks, var_len,
 };
