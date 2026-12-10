@@ -57,6 +57,22 @@ impl Sql for Counted {
         self.trips.fetch_add(1, Ordering::Relaxed);
         self.inner.transaction(operation, statements)
     }
+
+    fn binary_rows(&self) -> bool {
+        self.inner.binary_rows()
+    }
+
+    fn stream<'a>(
+        &'a self,
+        access: nanocode_durability_core::SqlAccess,
+        settle: nanocode_durability_core::Settle,
+        operation: &'static str,
+        statements: &'a [nanocode_durability_core::SqlQuery<'a>],
+        sink: &'a mut dyn nanocode_durability_core::SqlSink,
+    ) -> nanocode_durability_core::StoreFuture<'a, Result<(), StoreError>> {
+        self.trips.fetch_add(1, Ordering::Relaxed);
+        self.inner.stream(access, settle, operation, statements, sink)
+    }
 }
 
 fn check(name: &str, ok: bool, detail: &str, failed: &mut u32) {
