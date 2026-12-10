@@ -224,7 +224,9 @@ pub(crate) struct Appended {
 enum Retained {
     #[default]
     Unread,
-    Held,
+    Held {
+        entries: Option<usize>,
+    },
     Kept {
         entries: usize,
     },
@@ -691,12 +693,15 @@ impl GateSession {
     ) -> Result<(), GatesError> {
         match fact {
             Fact::Input(input) => {
-                self.facts.turn.clone_from(&input.turn);
                 let framed = framed(&input, self.facts.unkeyed);
                 if !framed.keyed {
                     self.facts.unkeyed += 1;
                 }
-                self.input(framed.class, framed.id, &framed.bytes)?;
+                if self.input(framed.class, framed.id, &framed.bytes)?
+                    == nanocode_gatelog::Accepted::New
+                {
+                    self.facts.turn.clone_from(&input.turn);
+                }
             }
             Fact::ModelOut(out) => {
                 if let Some(decision) = self.facts.compacting.take()
@@ -781,6 +786,18 @@ impl GateSession {
                     },
             }) => {
                 if self.facts.turn.is_empty() && self.facts.replied == turn {
+                    return Ok(());
+                }
+                if *self.writer()?.turn() == nanocode_gatelog::Turn::Open
+                    && !crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen)
+                {
+                    self.facts.replied = turn;
+                    match self.facts.compacted {
+                        Some(through) => self.log.compacted(through),
+                        None => self.log.trim(),
+                    }
+                    self.facts.closed();
+                    keys.update(nanocode_sync::Map::clear);
                     return Ok(());
                 }
                 if let Some(cost) = cost_usd {
@@ -893,7 +910,11 @@ impl GateSession {
         self.log.tail.clear();
         self.log.digests.clear();
         self.log.blobs.clear();
-        self.log.retained = Retained::Held;
+        let entries = {
+            let writer = self.writer()?;
+            writer.pending().is_empty().then(|| writer.live().len())
+        };
+        self.log.retained = Retained::Held { entries };
         self.log.trimmed = None;
         self.log.released = None;
         self.log.waypoints = waypoints;
@@ -1240,7 +1261,7 @@ impl GateSession {
                 return Ok((replay, self.log.last));
             }
         }
-        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+        if !matches!(self.log.retained, Retained::Held { .. }) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
         self.log.read_by(reader);
@@ -1299,7 +1320,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
         visit: impl FnOnce(&mut dyn Iterator<Item = &StoredFact>) -> R,
     ) -> Result<(R, u64), GatesError> {
-        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+        if !matches!(self.log.retained, Retained::Held { .. }) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
         if let Some(released) = self.log.released {
@@ -1344,28 +1365,41 @@ impl GateSession {
             }
         };
         if matches!(self.log.retained, Retained::Unread)
-            && self.held.is_some()
-            && self.held_entries.0 == self.held_entries.1
-            && self.held_entries.1 == self.writer()?.live().len()
             && self.log.trimmed.is_none()
             && self.writer()?.pending().is_empty()
             && self.log.tail.is_empty()
         {
             let entries = self.writer()?.live().len();
-            self.turn_facts(entries, extract, &mut |fact| {
-                each(&mut state, &inlined(fact));
-            })
-            .await?;
-            let last = self
-                .held
-                .as_ref()
-                .map_or(self.log.last, |kept| kept.fold.seq);
-            return Ok((state, last));
+            let held_matches = self.held.is_some()
+                && self.held_entries.0 == self.held_entries.1
+                && self.held_entries.1 == entries;
+            if held_matches || !crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen) {
+                self.turn_facts(entries, extract, &mut |fact| {
+                    each(&mut state, &inlined(fact));
+                })
+                .await?;
+                let last = if held_matches {
+                    self.held
+                        .as_ref()
+                        .map_or(self.log.last, |kept| kept.fold.seq)
+                } else {
+                    self.log.last
+                };
+                return Ok((state, last));
+            }
         }
         let turn_entries = if self.log.trimmed.is_none() {
             match self.log.retained {
                 Retained::Kept { entries } => Some(entries),
-                Retained::Held => self.log.released.map(|released| released.entries),
+                Retained::Held { entries } => self
+                    .log
+                    .released
+                    .map(|released| released.entries)
+                    .or_else(|| {
+                        (!crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen))
+                            .then_some(entries)
+                            .flatten()
+                    }),
                 _ => None,
             }
         } else {
@@ -1381,10 +1415,26 @@ impl GateSession {
             }
             return Ok((state, self.log.last));
         }
-        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+        if !matches!(self.log.retained, Retained::Held { .. }) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
-        if let Some(released) = self.log.released {
+        let held_entries = match self.log.retained {
+            Retained::Held { entries }
+                if !crate::sim::mutated(crate::sim::Mutation::ReplyWhenOpen) =>
+            {
+                self.log
+                    .released
+                    .map(|released| released.entries)
+                    .or(entries)
+            }
+            _ => None,
+        };
+        if let Some(entries) = held_entries {
+            self.turn_facts(entries, extract, &mut |fact| {
+                each(&mut state, &inlined(fact));
+            })
+            .await?;
+        } else if let Some(released) = self.log.released {
             for fact in self
                 .rebuild_prefix(released.base, released.entries, extract, tools)
                 .await?
@@ -1410,7 +1460,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
         visit: impl FnOnce(&mut dyn Iterator<Item = (u64, &StoredFact)>) -> R,
     ) -> Result<(R, u64), GatesError> {
-        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+        if !matches!(self.log.retained, Retained::Held { .. }) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
         if let Some(released) = self.log.released {
@@ -1450,7 +1500,7 @@ impl GateSession {
         keys: &AtomMap<String, Key>,
         visit: &mut Visit<'_>,
     ) -> Result<u64, GatesError> {
-        if !matches!(self.log.retained, Retained::Held) || self.log.trimmed.is_some() {
+        if !matches!(self.log.retained, Retained::Held { .. }) || self.log.trimmed.is_some() {
             self.reopened(extract, tools, keys).await?;
         }
         let walked = if let Some(released) = self.log.released {

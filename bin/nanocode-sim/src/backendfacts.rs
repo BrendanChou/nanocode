@@ -136,10 +136,11 @@ pub enum BackendFactsMutation {
     HarnessDeduplicated,
     CompactionUnrendered,
     ExecNamedCell,
+    ReplyWhenOpen,
 }
 
 impl BackendFactsMutation {
-    pub const ALL: [Self; 74] = [
+    pub const ALL: [Self; 75] = [
         Self::ResultWithoutIntent,
         Self::MediaUnrendered,
         Self::UndecidedNotice,
@@ -214,6 +215,7 @@ impl BackendFactsMutation {
         Self::HarnessDeduplicated,
         Self::CompactionUnrendered,
         Self::ExecNamedCell,
+        Self::ReplyWhenOpen,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -293,6 +295,7 @@ impl BackendFactsMutation {
             Self::HarnessDeduplicated => "harness_deduplicated",
             Self::CompactionUnrendered => "compaction_unrendered",
             Self::ExecNamedCell => "exec_named_cell",
+            Self::ReplyWhenOpen => "reply_when_open",
         }
     }
 
@@ -1396,6 +1399,7 @@ fn owned_mutation(mutation: BackendFactsMutation) {
         BackendFactsMutation::HarnessDeduplicated => {
             nanocode_gates::sim::Mutation::HarnessDeduplicated
         }
+        BackendFactsMutation::ReplyWhenOpen => nanocode_gates::sim::Mutation::ReplyWhenOpen,
         _ => nanocode_gates::sim::Mutation::None,
     });
 }

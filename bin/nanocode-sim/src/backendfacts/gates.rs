@@ -17,9 +17,13 @@ use nanocode::{
         transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     },
     durability::DurableSession,
+    session_host::{Submission, TurnState},
 };
+use nanocode_agent::{GateLog, TurnLog};
+use nanocode_agent_core::input::Prompt;
 use nanocode_durability_core::{
-    DurableFold, Fact, FactLog, Marker, Outcome, TurnStatus, commit_fact, fold_facts,
+    DurableFold, Fact, FactLog, Input, InputKind, Marker, Outcome, TurnStatus, Value as FactValue,
+    commit_fact, fold_facts,
 };
 use nanocode_gatelog::{
     AtRisk, Codec, Dictionary, GateStore, LEVEL_MIN, Level, MemoryGates, Meter, Reads, Session,
@@ -35,7 +39,7 @@ use nanocode_tool_host::{
     embedded::HostFuture,
 };
 use nanocode_workspace_fs::{Batch, Blob, Digest, Entry, Failure, Manifest, PARENT_MODE, Store};
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json, value::to_raw_value};
 
 use crate::{
     executor::{Clock, Ended, Executor, Task},
@@ -1123,6 +1127,155 @@ fn turn_cost(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> 
         .ok_or("the turn cost check never finished")?
 }
 
+async fn reply_when_open_checked(shared: Arc<Shared>) -> Result<(), String> {
+    let gates = Arc::new(MemoryGates::without_snapshots());
+    let facts = GateFacts::new(config(Arc::clone(&gates), Arc::clone(&shared)));
+    let log = facts.log(SESSION);
+    let turns = GateLog::open(Arc::clone(&log), SESSION)
+        .await
+        .map_err(|error| format!("reply_when_open open: {error}"))?;
+    let host_turn = "host-turn-1";
+    let pass_turn = "pass-turn-1";
+    let empty_meta = to_raw_value(&json!({})).map_err(|error| error.to_string())?;
+    let submission = Submission {
+        request_id: host_turn.to_owned(),
+        prompt: Prompt::new("first host turn"),
+        hand: None,
+        metadata: empty_meta.clone(),
+    };
+    let _ = turns
+        .submit(&submission)
+        .await
+        .map_err(|error| format!("reply_when_open submit: {error}"))?;
+    let _ = turns
+        .start(host_turn)
+        .await
+        .map_err(|error| format!("reply_when_open start: {error}"))?;
+    let harness_val = to_raw_value(&json!({})).map_err(|error| error.to_string())?;
+    let finished_val =
+        to_raw_value(&json!({"status": "completed"})).map_err(|error| error.to_string())?;
+    let harness_meta = empty_meta.clone();
+    let _ = log
+        .append_at_tip(Box::new(move |_, sink| {
+            sink.append(Fact::Input(Input {
+                turn: pass_turn.to_owned(),
+                kind: InputKind::Harness,
+                value: FactValue::Inline(harness_val),
+                metadata: FactValue::Inline(harness_meta),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            }))
+        }))
+        .await
+        .map_err(|error| format!("reply_when_open harness: {error}"))?;
+    let pass_finished_val = finished_val.clone();
+    let _ = log
+        .append_at_tip(Box::new(move |_, sink| {
+            sink.append(Fact::Marker(Marker::Status {
+                turn: pass_turn.to_owned(),
+                status: TurnStatus::Finished {
+                    last: 0,
+                    outcome: Outcome::Completed,
+                    result: pass_finished_val,
+                    cost_usd: None,
+                },
+            }))
+        }))
+        .await
+        .map_err(|error| format!("reply_when_open pass finish: {error}"))?;
+    let after_pass = gates.meter();
+    turns
+        .finish(host_turn, TurnState::Completed, &Map::new())
+        .await
+        .map_err(|error| format!("reply_when_open host finish: {error}"))?;
+    if gates.meter() != after_pass {
+        return Err(format!(
+            "reply_when_open_extra_gate: finishing an already-replied host turn wrote gates ({:?} -> {:?})",
+            after_pass,
+            gates.meter()
+        ));
+    }
+    let copy = Arc::new(gates.copied());
+    let reopened_facts = GateFacts::new(config(Arc::clone(&copy), shared));
+    let reopened_log = reopened_facts.log(SESSION);
+    let reopened_turns = GateLog::open(Arc::clone(&reopened_log), SESSION)
+        .await
+        .map_err(|error| format!("reply_when_open reopen: {error}"))?;
+    let pending = reopened_turns
+        .pending()
+        .await
+        .map_err(|error| format!("reply_when_open pending: {error}"))?;
+    if !pending.is_empty() {
+        return Err(format!(
+            "reply_when_open_pending: reopened gate log still reports pending turns {pending:?}"
+        ));
+    }
+    let before_dup = copy.meter();
+    let _ = reopened_log
+        .append_at_tip(Box::new(move |_, sink| {
+            sink.append(Fact::Marker(Marker::Status {
+                turn: host_turn.to_owned(),
+                status: TurnStatus::Finished {
+                    last: 0,
+                    outcome: Outcome::Failed,
+                    result: finished_val,
+                    cost_usd: Some(TURN_COST),
+                },
+            }))
+        }))
+        .await
+        .map_err(|error| format!("reply_when_open duplicate finish after reopen: {error}"))?;
+    if copy.meter() != before_dup {
+        return Err(format!(
+            "reply_when_open_orphan_gate: duplicate finish after reopen wrote gates ({:?} -> {:?})",
+            before_dup,
+            copy.meter()
+        ));
+    }
+    let next_turn = "host-turn-2";
+    let next_submission = Submission {
+        request_id: next_turn.to_owned(),
+        prompt: Prompt::new("second host turn"),
+        hand: None,
+        metadata: empty_meta,
+    };
+    let _ = reopened_turns
+        .submit(&next_submission)
+        .await
+        .map_err(|error| format!("reply_when_open next submit: {error}"))?;
+    let _ = reopened_turns
+        .start(next_turn)
+        .await
+        .map_err(|error| format!("reply_when_open next start: {error}"))?;
+    reopened_turns
+        .finish(next_turn, TurnState::Completed, &Map::new())
+        .await
+        .map_err(|error| format!("reply_when_open next finish: {error}"))?;
+    let remaining = reopened_turns
+        .pending()
+        .await
+        .map_err(|error| format!("reply_when_open final pending: {error}"))?;
+    if !remaining.is_empty() {
+        return Err(format!(
+            "reply_when_open_remaining: second host turn stayed pending: {remaining:?}"
+        ));
+    }
+    Ok(())
+}
+
+fn reply_when_open(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
+    let mut executor = Executor::new(Arc::clone(clock), Rng::derive(seed, SCOPE));
+    let out = RefCell::new(None);
+    let task: Task<'_> = Box::pin(async {
+        out.replace(Some(reply_when_open_checked(Shared::new(draws)).await));
+    });
+    executor.run(vec![task], None);
+    out.into_inner()
+        .ok_or("the reply_when_open check never finished")?
+}
+
 fn close_carried(seed: u64, clock: &Arc<Clock>, draws: Draws) -> Result<(), String> {
     let shared = {
         let mut s = Shared::new(Draws {
@@ -1212,6 +1365,7 @@ pub(super) fn run(seed: u64) -> Result<u64, String> {
         }
         code_calls_compacted(seed, &clock)?;
         turn_cost(seed, &clock, draws)?;
+        reply_when_open(seed, &clock, draws)?;
         kept::check(seed, &clock, draws)?;
         pages::check(seed, &clock, draws)?;
         Ok(swept)
