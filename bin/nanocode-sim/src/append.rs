@@ -69,7 +69,6 @@ pub enum AppendMutation {
     RetrySkipsReadBack,
     ConflictSkipsReadBack,
     AbandonRunningJob,
-    OwnRowFences,
     GroupCommitOff,
     QueueDeadlineFixed,
     QueueRunsDropped,
@@ -80,6 +79,7 @@ pub enum AppendMutation {
     RangesTextOrder,
     CheckpointPlainInsert,
     ExtendsPastNext,
+    RetryRebuildsAppend,
 }
 
 impl AppendMutation {
@@ -88,7 +88,6 @@ impl AppendMutation {
         Self::RetrySkipsReadBack,
         Self::ConflictSkipsReadBack,
         Self::AbandonRunningJob,
-        Self::OwnRowFences,
         Self::GroupCommitOff,
         Self::QueueDeadlineFixed,
         Self::QueueRunsDropped,
@@ -99,6 +98,7 @@ impl AppendMutation {
         Self::RangesTextOrder,
         Self::CheckpointPlainInsert,
         Self::ExtendsPastNext,
+        Self::RetryRebuildsAppend,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -113,7 +113,6 @@ impl AppendMutation {
             Self::RetrySkipsReadBack => "retry_skips_read_back",
             Self::ConflictSkipsReadBack => "conflict_skips_read_back",
             Self::AbandonRunningJob => "abandon_running_job",
-            Self::OwnRowFences => "own_row_fences",
             Self::GroupCommitOff => "group_commit_off",
             Self::QueueDeadlineFixed => "queue_deadline_fixed",
             Self::QueueRunsDropped => "queue_runs_dropped",
@@ -124,6 +123,7 @@ impl AppendMutation {
             Self::RangesTextOrder => "ranges_text_order",
             Self::CheckpointPlainInsert => "checkpoint_plain_insert",
             Self::ExtendsPastNext => "extends_past_next",
+            Self::RetryRebuildsAppend => "retry_rebuilds_append",
         }
     }
 
@@ -141,7 +141,6 @@ impl AppendMutation {
             Self::RetrySkipsReadBack => Rule::RetrySkipsReadBack,
             Self::ConflictSkipsReadBack => Rule::ConflictSkipsReadBack,
             Self::AbandonRunningJob => Rule::AbandonRunningJob,
-            Self::OwnRowFences => Rule::OwnRowFences,
             Self::GroupCommitOff => Rule::GroupCommitOff,
             Self::QueueDeadlineFixed => Rule::QueueDeadlineFixed,
             Self::QueueRunsDropped => Rule::QueueRunsDropped,
@@ -152,6 +151,7 @@ impl AppendMutation {
             Self::RangesTextOrder => Rule::RangesTextOrder,
             Self::CheckpointPlainInsert => Rule::CheckpointPlainInsert,
             Self::ExtendsPastNext => Rule::ExtendsPastNext,
+            Self::RetryRebuildsAppend => Rule::RetryRebuildsAppend,
         }
     }
 }
@@ -1015,7 +1015,14 @@ impl World {
             let loads = self.watch_reads();
             let settles = log.stats().await.settles;
             let (answer, changed) = self.retried(rng, &log, &key, lost).await?;
-            self.stats.settles += log.stats().await.settles - settles;
+            let stats = log.stats().await;
+            self.stats.settles += stats.settles - settles;
+            if stats.unsettled > 1 {
+                return Err(format!(
+                    "{key} held {} unsettled appends at once after {lost} lost answers: each retry built a new append and kept another copy of the writer's fold instead of resending the one it had",
+                    stats.unsettled
+                ));
+            }
             self.settle_reads(&key, expected, loads)?;
             self.faults(&VecDeque::new());
             self.stats.commits += 1;

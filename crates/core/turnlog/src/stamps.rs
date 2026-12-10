@@ -3,7 +3,7 @@ use nanocode_durability_core::StoreError;
 use crate::{
     codec::{self, PART, STAMPED},
     formats::{self, Encoder, Format, Formats, Stamp},
-    sim::{self, Mutation},
+    sim,
 };
 
 const WRITER_BYTES: usize = (u64::BITS / u8::BITS) as usize;
@@ -99,13 +99,6 @@ impl Stamps {
     ) -> Result<Landed, StoreError> {
         if found.is_empty() {
             return Ok(Landed::Absent);
-        }
-        if sim::mutated(Mutation::OwnRowFences) {
-            return Ok(if codec::same_rows(found, sent) {
-                Landed::Sent
-            } else {
-                Landed::Other
-            });
         }
         let mut own = None;
         for (seq, body) in found {

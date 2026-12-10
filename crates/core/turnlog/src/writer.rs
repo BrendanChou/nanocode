@@ -83,6 +83,7 @@ pub struct Stats {
     pub snapshot_bytes: u64,
     pub snapshots: u64,
     pub settles: u64,
+    pub unsettled: u64,
 }
 
 impl Stats {
@@ -2174,8 +2175,25 @@ struct Attempt {
     op: u64,
     seq: u64,
     sent: Unsettled,
+    compacted: Option<Compacted>,
     carried: usize,
     unlanded: Box<Unlanded>,
+}
+
+struct Compacted {
+    archived: Vec<(u64, String)>,
+    dropped: Range<u64>,
+    superseded: Vec<Range<u64>>,
+}
+
+impl Compacted {
+    fn compaction(&self) -> Compaction<'_> {
+        Compaction {
+            archived: &self.archived,
+            dropped: self.dropped.clone(),
+            superseded: &self.superseded,
+        }
+    }
 }
 
 struct Unlanded {
@@ -6225,22 +6243,62 @@ impl Writing {
             true,
         )
         .await?;
-        match settled {
-            Settled::Absent => Ok(None),
-            Settled::Attempt(index) => {
-                let seq = self.settle(index).await?;
-                assert!(
-                    self.writer.attempts.is_empty(),
-                    "a settled writer holds no earlier append"
-                );
-                Ok(self.writer.buffer.is_empty().then_some((seq, false)))
-            }
+        let index = match settled {
+            Settled::Absent => match self.resent().await {
+                Some(resent) => resent?,
+                None => return Ok(None),
+            },
+            Settled::Attempt(index) => index,
             Settled::Other => {
                 self.writer.fenced.store(true, Ordering::Release);
-                Err(StoreError::Fenced)
+                return Err(StoreError::Fenced);
             }
-            Settled::Unknown => Err(unsettled(&self.scope, self.writer.next)),
+            Settled::Unknown => return Err(unsettled(&self.scope, self.writer.next)),
+        };
+        let seq = self.settle(index).await?;
+        assert!(
+            self.writer.attempts.is_empty(),
+            "a settled writer holds no earlier append"
+        );
+        Ok(self.writer.buffer.is_empty().then_some((seq, false)))
+    }
+
+    async fn resent(&mut self) -> Option<Result<usize, StoreError>> {
+        if crate::sim::mutated(crate::sim::Mutation::RetryRebuildsAppend) {
+            return None;
         }
+        let host = Arc::clone(&self.host);
+        let scope = Arc::clone(&self.scope);
+        let attempt = self.writer.attempts.last()?;
+        let done = match (&attempt.sent, &attempt.compacted) {
+            (
+                Unsettled::Extended {
+                    cut,
+                    row,
+                    seq,
+                    tail,
+                    ..
+                },
+                _,
+            ) => {
+                let extension = Extension {
+                    cut: *cut,
+                    row: *row,
+                    seq: *seq,
+                    tail,
+                };
+                host.extend(&scope, extension)?.await
+            }
+            (Unsettled::Appended(rows), Some(compacted)) => {
+                host.append_compacting(&scope, rows, compacted.compaction())
+                    .await
+            }
+            (Unsettled::Appended(rows), None) => host.append(&scope, rows).await,
+        };
+        Some(match done {
+            Ok(()) => Ok(self.writer.attempts.len() - 1),
+            Err(error) => self.landed(error).await,
+        })
     }
 
     async fn attempted(
@@ -6661,7 +6719,7 @@ impl Writing {
         };
         let compaction = Compaction {
             archived: kept,
-            dropped,
+            dropped: dropped.clone(),
             superseded: &superseded,
         };
         let landing = Landing {
@@ -6778,15 +6836,23 @@ impl Writing {
             }
             Err(unsettled) => unsettled,
         };
+        let compacted = (archived.is_some() || !superseded.is_empty()).then(|| Compacted {
+            archived: archived.map(|(rows, _, _)| rows).unwrap_or_default(),
+            dropped,
+            superseded,
+        });
         let fold = self.writer.fold.clone();
         self.writer.attempts.push(Attempt {
             op,
             seq,
             sent,
+            compacted,
             carried: buffered,
             unlanded: Box::new(Unlanded { fold, landing }),
         });
         let current = self.writer.attempts.len() - 1;
+        let held = self.writer.attempts.len() as u64;
+        self.writer.stats.unsettled = self.writer.stats.unsettled.max(held);
         let landed = self.landed(error).await;
         answer(rodes, matches!(landed, Ok(index) if index == current));
         let index = landed?;

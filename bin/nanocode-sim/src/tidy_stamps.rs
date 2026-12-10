@@ -13,8 +13,7 @@ const SAME_ROWS: &str = "same_rows(";
 const DEFINED: &str = "fn same_rows(";
 const STAMPS: &str = "crates/core/turnlog/src/stamps.rs";
 const FALLBACK: &str = "fn unstamped(";
-const OWN_ROW_FENCES: &str = "Mutation::OwnRowFences";
-const SAME_ROWS_ALLOWED: usize = 2;
+const SAME_ROWS_ALLOWED: usize = 1;
 
 fn sources(root: &Path, directories: &[&str]) -> std::io::Result<Vec<(String, String)>> {
     let mut found = Vec::new();
@@ -86,9 +85,8 @@ fn compared(root: &Path) -> std::io::Result<Vec<String>> {
             if lines[at].contains(DEFINED) {
                 continue;
             }
-            let fallback = path == STAMPS
-                && guard(&lines, at)
-                    .is_some_and(|line| line.contains(FALLBACK) || line.contains(OWN_ROW_FENCES));
+            let fallback =
+                path == STAMPS && guard(&lines, at).is_some_and(|line| line.contains(FALLBACK));
             if fallback {
                 allowed += 1;
             } else {
@@ -101,7 +99,7 @@ fn compared(root: &Path) -> std::io::Result<Vec<String>> {
     }
     if allowed != SAME_ROWS_ALLOWED {
         problems.push(format!(
-            "{STAMPS}: {allowed} body comparisons where the format 1 fallback and the own_row_fences mutation make {SAME_ROWS_ALLOWED}"
+            "{STAMPS}: {allowed} body comparisons where the format 1 fallback makes {SAME_ROWS_ALLOWED}"
         ));
     }
     Ok(problems)

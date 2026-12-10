@@ -33,7 +33,6 @@ pub enum Mutation {
     SnapshotResetsRecovery,
     AbandonRunningJob,
     WritesUnreleasedFormat,
-    OwnRowFences,
     GroupCommitOff,
     QueueDeadlineFixed,
     QueueRunsDropped,
@@ -108,6 +107,7 @@ pub enum Mutation {
     LargeSealUnreported,
     MigratedRefsKept,
     MigratedIndexKept,
+    RetryRebuildsAppend,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
