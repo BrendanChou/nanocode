@@ -29,6 +29,14 @@ nc
 
 In the terminal UI, `/default` saves the selected settings for future launches. `/default show` displays the saved settings.
 
+### Stop a run
+
+On Unix, a single `nanocode exec` run stops its managed commands on SIGTERM,
+SIGINT, or SIGHUP. Deliberately detached commands can outlive the run.
+
+SIGKILL cannot run cleanup. On Linux, supervisors can run nanocode in a dedicated
+cgroup and stop that cgroup to stop the entire local process tree.
+
 ### Pair a hand
 
 Start with two terminals on one machine. In the nanocode session, enter `/hands listen 127.0.0.1:0` to open a listener on an available port.
