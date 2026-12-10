@@ -742,16 +742,32 @@ mod math {
         pymath::math::integer::lcm(&refs)
     }
 
+    fn reserve_comb_bytes(n_bits: f64, terms: u64, vm: &VirtualMachine) -> PyResult<()> {
+        vm.step()?;
+        if terms <= 1 || n_bits <= 0.0 {
+            return Ok(());
+        }
+        let est = (terms as f64) * n_bits / 8.0;
+        let bytes = if est.is_finite() && est >= 0.0 && est < (usize::MAX as f64) {
+            est as usize
+        } else {
+            usize::MAX
+        };
+        vm.reserve(bytes)
+    }
+
     #[pyfunction]
     fn factorial(n: ArgIndex, vm: &VirtualMachine) -> PyResult<BigInt> {
         let n = n.into_int_ref();
-        // Check for negative before overflow - negative values are always invalid
         if n.as_bigint().is_negative() {
             return Err(vm.new_value_error("factorial() not defined for negative values"));
         }
         let n: i64 = n.try_to_primitive(vm).map_err(|_| {
             vm.new_overflow_error("factorial() argument should not exceed 9223372036854775807")
         })?;
+        if n > 1 {
+            reserve_comb_bytes((n as f64).log2(), n as u64, vm)?;
+        }
         pymath::math::integer::factorial(n)
             .map(|r| r.into())
             .map_err(|_| vm.new_value_error("factorial() not defined for negative values"))
@@ -792,7 +808,7 @@ mod math {
             }
         };
 
-        // Fast path: n fits in i64
+        reserve_comb_bytes(n_big.bits() as f64, ki, vm)?;
         if let Some(ni) = n_big.to_i64()
             && ni >= 0
             && ki > 1
@@ -802,7 +818,6 @@ mod math {
             return Ok(result.into());
         }
 
-        // BigInt path: use perm_bigint
         let result = pymath::math::perm_bigint(n_big, ki);
         Ok(result.into())
     }

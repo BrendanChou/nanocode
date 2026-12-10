@@ -500,6 +500,8 @@ impl Py<PyInt> {
         self.general_op(
             other,
             |a, b| {
+                vm.step()?;
+                reserve_result_bits(modulus.bits().checked_mul(2), vm)?;
                 let i = if b.is_negative() {
                     // modular multiplicative inverse
                     // based on rust-num/num-integer#10, should hopefully be published soon
@@ -830,7 +832,21 @@ impl PyInt {
     pub(super) const AS_NUMBER: PyNumberMethods = PyNumberMethods {
         add: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a + b, vm)),
         subtract: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a - b, vm)),
-        multiply: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a * b, vm)),
+        multiply: Some(|a, b, vm| {
+            Self::number_op(
+                a,
+                b,
+                |a, b, vm| -> PyResult {
+                    let bits = a.bits().checked_add(b.bits());
+                    if bits.is_none_or(|n| n >= 1 << 16) {
+                        vm.step()?;
+                        reserve_result_bits(bits, vm)?;
+                    }
+                    Ok(vm.ctx.new_int(a * b).into())
+                },
+                vm,
+            )
+        }),
         remainder: Some(|a, b, vm| Self::number_op(a, b, inner_mod, vm)),
         divmod: Some(|a, b, vm| Self::number_op(a, b, inner_divmod, vm)),
         power: Some(|a, b, c, vm| {

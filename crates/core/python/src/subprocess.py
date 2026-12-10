@@ -734,7 +734,11 @@ class Popen:
         merged = self._stderr == STDOUT
         try:
             ran = _inline(self._raw_argv, self._env, self._cwd, data, merged, self._timeout)
-            status, out, err = ran or _host.spawn(self._argv, self._env, self._cwd, data, merged)
+            if ran is None:
+                status, out, err = _host.spawn(self._argv, self._env, self._cwd, data, merged)
+                sys.modules['posix']._bump_fs()
+            else:
+                status, out, err = ran
         except OSError as error:
             self.returncode = 127
             self._streams = {1: self._stream(b''), 2: self._stream(b'')}

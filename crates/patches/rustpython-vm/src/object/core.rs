@@ -120,25 +120,25 @@ mod trashcan {
         obj: *mut super::PyObject,
         dealloc: unsafe fn(*mut super::PyObject),
     ) -> bool {
-        TRASHCAN.with(|t| {
-            let depth = t.depth.get();
-            if depth >= TRASHCAN_LIMIT {
-                // Depth exceeded: defer this deallocation
-                let mut queue = t.queue.take();
-                queue.push((obj, dealloc));
-                t.queue.set(queue);
-                false
-            } else {
-                t.depth.set(depth + 1);
-                true
-            }
-        })
+        TRASHCAN
+            .try_with(|t| {
+                let depth = t.depth.get();
+                if depth >= TRASHCAN_LIMIT {
+                    let mut queue = t.queue.take();
+                    queue.push((obj, dealloc));
+                    t.queue.set(queue);
+                    false
+                } else {
+                    t.depth.set(depth + 1);
+                    true
+                }
+            })
+            .unwrap_or(true)
     }
 
-    /// End deallocation and process any deferred objects if at outermost level.
     #[inline]
     pub(super) unsafe fn end() {
-        TRASHCAN.with(|t| {
+        let _ = TRASHCAN.try_with(|t| {
             let depth = t.depth.get();
             debug_assert!(depth > 0, "trashcan::end called without matching begin");
             let depth = depth - 1;
@@ -146,8 +146,6 @@ mod trashcan {
             if depth != 0 {
                 return;
             }
-            // Process deferred deallocations iteratively. The queue is set back
-            // before each `dealloc` call so a reentrant `begin` can push freely.
             loop {
                 let next = {
                     let mut queue = t.queue.take();
@@ -161,7 +159,7 @@ mod trashcan {
                     break;
                 }
             }
-        })
+        });
     }
 }
 

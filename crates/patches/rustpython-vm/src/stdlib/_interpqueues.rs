@@ -113,11 +113,9 @@ pub(crate) mod _interpqueues {
 
     #[allow(dead_code)]
     fn remove_external_types(interpid: i64) {
-        {
-            EXTERNAL_TYPES.with(|types| {
-                types.borrow_mut().remove(&interpid);
-            });
-        }
+        let _ = EXTERNAL_TYPES.try_with(|types| {
+            types.borrow_mut().remove(&interpid);
+        });
     }
 
     fn ensure_highlevel_module_loaded(vm: &VirtualMachine) -> PyResult<()> {

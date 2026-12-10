@@ -360,7 +360,10 @@ pub extern "C" fn PyErr_NewException(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_CheckSignals() -> c_int {
-    status(|vm| vm.check_signals())
+    status(|vm| {
+        vm.check_signals()?;
+        vm.step()
+    })
 }
 
 #[unsafe(no_mangle)]

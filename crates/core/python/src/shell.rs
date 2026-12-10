@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     future::Future,
     io,
     pin::Pin,
@@ -31,39 +31,60 @@ pub struct Command {
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
-    static IDLE_PYTHON: RefCell<Vec<Python>> = const { RefCell::new(Vec::new()) };
+    static HAS_IDLE_PYTHON: Cell<bool> = const { Cell::new(false) };
+    static IDLE_PYTHON: RefCell<Option<Python>> = const { RefCell::new(None) };
 }
 
 fn take_idle_python() -> io::Result<Option<Python>> {
     #[cfg(not(target_family = "wasm"))]
-    if nanocode_platform::lend().is_none() {
-        return Ok(IDLE_PYTHON.with(|pool| pool.borrow_mut().pop()));
+    if nanocode_platform::lend().is_none() && HAS_IDLE_PYTHON.get() {
+        HAS_IDLE_PYTHON.set(false);
+        return Ok(IDLE_PYTHON.with(|slot| slot.borrow_mut().take()));
     }
     Ok(None)
 }
 
+enum Engine {
+    Empty,
+    Local(Python),
+    #[cfg(not(target_family = "wasm"))]
+    Native,
+}
+
 struct Kept {
     budget: Budget,
-    python: OnceCell<Python>,
+    engine: RefCell<Engine>,
+    reusable: Cell<bool>,
     running: Cell<bool>,
-    #[cfg(not(target_family = "wasm"))]
-    native: Cell<bool>,
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
         #[cfg(not(target_family = "wasm"))]
         if !self.running.get()
+            && self.reusable.get()
             && nanocode_platform::lend().is_none()
-            && let Some(python) = self.python.take()
+            && let Engine::Local(python) = std::mem::replace(self.engine.get_mut(), Engine::Empty)
         {
-            let _ = IDLE_PYTHON.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < 2 {
-                    pool.push(python);
+            let _ = IDLE_PYTHON.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some(python);
+                    HAS_IDLE_PYTHON.set(true);
                 }
             });
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct ExtensionsGuard(bool);
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for ExtensionsGuard {
+    fn drop(&mut self) {
+        crate::capi::set_extensions_allowed(self.0);
     }
 }
 
@@ -86,10 +107,9 @@ impl Command {
     pub fn new(budget: Budget, rest: Rc<dyn Commands>) -> Self {
         let kept = Kept {
             budget,
-            python: OnceCell::new(),
+            engine: RefCell::new(Engine::Empty),
+            reusable: Cell::new(true),
             running: Cell::new(false),
-            #[cfg(not(target_family = "wasm"))]
-            native: Cell::new(false),
         };
         Self {
             kept: Rc::new(kept),
@@ -149,11 +169,14 @@ impl Kept {
             .map(|argument| String::from_utf8(argument.clone()))
             .collect();
         let argv = argv.map_err(|_| io::Error::other("an argument is not UTF-8"))?;
+        let shell = call.shell.limits();
         let mut stdin = Vec::new();
+        let stdin_cap = usize::try_from(shell.file).unwrap_or(usize::MAX);
         if call.stdin.read_to_end(&mut stdin).await.is_err() {
             stdin.clear();
+        } else if stdin.len() > stdin_cap {
+            stdin.truncate(stdin_cap);
         }
-        let shell = call.shell.limits();
         let fuel = call.shell.fuel();
         let run = || Run {
             argv: argv.clone(),
@@ -223,29 +246,84 @@ impl Kept {
     }
 
     fn interpret(&self, run: Run, files: Rc<dyn Files>) -> io::Result<Ran> {
+        struct Running<'a>(&'a Cell<bool>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                self.0.set(false);
+            }
+        }
         self.running.set(true);
-        let ran = self.interpret_where(run, files);
-        self.running.set(false);
-        ran
+        let _running = Running(&self.running);
+        let ran = self.interpret_where(run, files)?;
+        if matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
+            self.reusable.set(false);
+            if matches!(*self.engine.borrow(), Engine::Local(_)) {
+                *self.engine.borrow_mut() = Engine::Empty;
+            }
+        }
+        Ok(ran)
     }
 
     fn interpret_where(&self, run: Run, files: Rc<dyn Files>) -> io::Result<Ran> {
         #[cfg(not(target_family = "wasm"))]
-        if self.native.get() || crate::native::wanted(&run, &*files) {
-            self.native.set(true);
-            return crate::native::run(run, &*files);
-        }
-        let python = match self.python.get() {
-            Some(python) => python,
-            None => {
-                let python = match take_idle_python()? {
-                    Some(python) => python,
-                    None => Python::new()?,
-                };
-                self.python.get_or_init(|| python)
+        {
+            if matches!(*self.engine.borrow(), Engine::Native)
+                || crate::native::wanted(&run, &*files)
+            {
+                *self.engine.borrow_mut() = Engine::Native;
+                return crate::native::run(run, &*files);
             }
-        };
-        Ok(python.run(run, files))
+            let backup = Run {
+                argv: run.argv.clone(),
+                stdio: match &run.stdio {
+                    crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
+                    crate::Stdio::Process => crate::Stdio::Process,
+                },
+                cwd: run.cwd.clone(),
+                env: run.env.clone(),
+                limits: run.limits,
+                stop: run.stop.clone(),
+            };
+            let before = crate::host::held();
+            let ran = {
+                let mut engine = self.engine.borrow_mut();
+                if matches!(*engine, Engine::Empty) {
+                    let python = match take_idle_python()? {
+                        Some(python) => python,
+                        None => Python::new()?,
+                    };
+                    *engine = Engine::Local(python);
+                }
+                let Engine::Local(python) = &*engine else {
+                    unreachable!()
+                };
+                let _ = crate::capi::take_extension_blocked();
+                let _guard = ExtensionsGuard(crate::capi::set_extensions_allowed(false));
+                python.run(run, files.clone())
+            };
+            if crate::capi::take_extension_blocked() {
+                *self.engine.borrow_mut() = Engine::Native;
+                return crate::native::run(backup, &*files);
+            }
+            if let (Some(limit), Some(before), Some(after)) =
+                (self.budget.memory, before, crate::host::held())
+                && after.saturating_sub(before).max(0).cast_unsigned() > limit / 2
+            {
+                self.reusable.set(false);
+            }
+            return Ok(ran);
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut engine = self.engine.borrow_mut();
+            if matches!(*engine, Engine::Empty) {
+                *engine = Engine::Local(Python::new()?);
+            }
+            let Engine::Local(python) = &*engine else {
+                unreachable!()
+            };
+            Ok(python.run(run, files))
+        }
     }
 
     async fn report(&self, call: &Call, ran: Ran) -> io::Result<i32> {
