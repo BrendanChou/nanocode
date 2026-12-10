@@ -91,6 +91,14 @@ pub struct Resumable {
     pub live: LiveContext,
     pub templates: Vec<(Hash, Vec<u8>)>,
     pub chunks: Vec<(ChunkKey, Vec<u8>)>,
+    pub(crate) held: Option<crate::kept::Kept>,
+    pub(crate) held_verified: bool,
+    pub(crate) held_entries: (usize, usize),
+    pub(crate) turns: Option<crate::turns::SnapshotTurns>,
+    pub(crate) snapshot_chunks: nanocode_gatelog::sections::Chunks,
+    pub(crate) checkpoint_seq: u64,
+    pub(crate) snapshot_absent_at: Option<u64>,
+    pub(crate) last_check: Option<(u64, Option<u64>)>,
 }
 
 const RECENT_CHUNK_BYTES: usize = 4 * 1024 * 1024;
@@ -365,6 +373,31 @@ impl GateSession {
             prefetched,
             prefetched_chunks,
         ))
+    }
+
+    pub(crate) async fn open_resumable(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        resumable: Resumable,
+    ) -> Result<Self, GatesError> {
+        let mut opened = Self::over(
+            store,
+            session,
+            policy,
+            resumable.live,
+            resumable.templates,
+            resumable.chunks,
+        );
+        opened.held = resumable.held;
+        opened.held_verified = resumable.held_verified;
+        opened.held_entries = resumable.held_entries;
+        opened.turns = resumable.turns;
+        opened.chunks = resumable.snapshot_chunks;
+        opened.checkpoint_seq = resumable.checkpoint_seq;
+        opened.snapshot_absent_at = resumable.snapshot_absent_at;
+        opened.last_check = resumable.last_check;
+        Ok(opened)
     }
 
     fn over(
@@ -707,11 +740,40 @@ impl GateSession {
 
     #[must_use]
     pub fn into_resumable(self) -> Resumable {
-        let (live, templates, chunks) = self.into_resumed();
+        let Self {
+            lane,
+            prefetched,
+            prefetched_chunks,
+            held,
+            held_verified,
+            held_entries,
+            turns,
+            chunks: snapshot_chunks,
+            checkpoint_seq,
+            snapshot_absent_at,
+            last_check,
+            ..
+        } = self;
+        let live = match lane {
+            Lane::Reading(writer) | Lane::Writing(writer) => {
+                let (session, live) = writer.into_parts();
+                drop(session);
+                live
+            }
+            Lane::Fenced(_) => LiveContext::default(),
+        };
         Resumable {
             live,
-            templates,
-            chunks,
+            templates: prefetched,
+            chunks: prefetched_chunks,
+            held,
+            held_verified,
+            held_entries,
+            turns,
+            snapshot_chunks,
+            checkpoint_seq,
+            snapshot_absent_at,
+            last_check,
         }
     }
 

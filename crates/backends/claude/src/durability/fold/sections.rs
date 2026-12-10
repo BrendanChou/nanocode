@@ -442,3 +442,201 @@ pub(super) fn restore(
     }
     Ok(kept)
 }
+
+pub(super) fn render_spliced_direct(
+    section: &nanocode_sync::SectionBytes,
+    count: usize,
+    wire: Option<&nanocode_sync::SectionBytes>,
+    thinking_kept: bool,
+    out: &mut Vec<u8>,
+) -> Option<bool> {
+    if count == 0
+        || section.len() < HEAD
+        || crate::sim::mutated(crate::sim::Mutation::SnapshotFrameUnchecked)
+        || crate::sim::mutated(crate::sim::Mutation::SnapshotSlotsUnchecked)
+        || crate::sim::mutated(crate::sim::Mutation::SnapshotIndexUnchecked)
+        || crate::sim::mutated(crate::sim::Mutation::SnapshotColumnsUnchecked)
+    {
+        return None;
+    }
+    let head = section.read(0..HEAD)?;
+    let [version, flags] = word::<2>(&head, 0);
+    let reserved = u16::from_le_bytes(word(&head, 2));
+    if version == 0 || version > VERSION || flags != 0 || reserved != 0 {
+        return None;
+    }
+    let block_count = u32::from_le_bytes(word(&head, 4)) as usize;
+    let message_count = u32::from_le_bytes(word(&head, 8)) as usize;
+    let records_len = u32::from_le_bytes(word(&head, 12)) as usize;
+    let index_len = u32::from_le_bytes(word(&head, 16)) as usize;
+    let frames_len = usize::try_from(u64::from_le_bytes(word(&head, 20))).ok()?;
+    if message_count != count || records_len == 0 {
+        return None;
+    }
+    let dictionary: &'static [u8] = match u32::from_le_bytes(word(&head, DICTIONARY_AT)) {
+        0 => &[],
+        id => nanocode_gatelog::shipped(u64::from(id))?.bytes(),
+    };
+    let records_at = block_count.checked_mul(BLOCK)?.checked_add(HEAD)?;
+    let index_at = records_at.checked_add(records_len)?;
+    let frames_at = index_at.checked_add(index_len)?;
+    if frames_at.checked_add(frames_len) != Some(section.len()) {
+        return None;
+    }
+    let front = section.read(0..index_at)?;
+    let bytes: &[u8] = &front;
+    let known = if version >= WIRED { BASH | WIRE } else { BASH };
+    let mut table = Vec::with_capacity(block_count);
+    let mut next = 0_usize;
+    for block in 0..block_count {
+        let base = HEAD + block * BLOCK;
+        let frame_at = usize::try_from(u64::from_le_bytes(word(bytes, base))).ok()?;
+        let frame_len = u32::from_le_bytes(word(bytes, base + 8)) as usize;
+        let plain_len = u32::from_le_bytes(word(bytes, base + 12));
+        let slots = u16::from_le_bytes(word(bytes, base + 16));
+        let block_flags = u16::from_le_bytes(word(bytes, base + 18));
+        let block_reserved = u32::from_le_bytes(word(bytes, base + 20));
+        if block_flags & !known != 0
+            || block_reserved != 0
+            || slots == 0
+            || frame_at != next
+            || frame_at.checked_add(frame_len).is_none_or(|end| end > frames_len)
+        {
+            return None;
+        }
+        next = frame_at + frame_len;
+        table.push(Entry {
+            frame_at,
+            frame_len,
+            plain_len,
+            slots,
+            bash: block_flags & BASH != 0,
+            wire: block_flags & WIRE != 0,
+        });
+    }
+    if next != frames_len {
+        return None;
+    }
+    let records = inflate(
+        &bytes[records_at..records_at + records_len],
+        dictionary,
+        count.checked_mul(RECORD)?,
+    )?;
+    let n = count;
+    let column = |at: usize, width: usize, record: usize| -> &[u8] {
+        let start = at * n + record * width;
+        &records[start..start + width]
+    };
+    let wire_limit = match wire {
+        Some(wb) => {
+            let wb_head = wb.read(0..32.min(wb.len()))?;
+            if wb_head.len() >= 32 && wb_head[0] == 1 {
+                (u32::from_le_bytes(word(&wb_head, 8)) as usize).min(count)
+            } else {
+                0
+            }
+        }
+        None => 0,
+    };
+    for record in 0..n {
+        let kind = column(0, 1, record)[0];
+        let rec_flags = column(1, 1, record)[0];
+        let slot = u16::from_le_bytes(word(column(2, 2, record), 0));
+        let block = u32::from_le_bytes(word(column(4, 4, record), 0)) as usize;
+        let len = u32::from_le_bytes(word(column(8, 4, record), 0));
+        if kind != COLD_SLOT
+            || rec_flags & !(KNOWN | CLEARABLE) != 0
+            || (rec_flags & KNOWN == 0 && len != 0)
+        {
+            return None;
+        }
+        let entry = table.get(block)?;
+        if slot >= entry.slots || (entry.wire && record >= wire_limit) {
+            return None;
+        }
+    }
+    let mut prev_system = false;
+    let mut has_system = false;
+    let mut cached_block: Option<(usize, Vec<u8>, Vec<u32>)> = None;
+    let mut record = 0usize;
+    while record < n {
+        let block = u32::from_le_bytes(word(column(4, 4, record), 0)) as usize;
+        if table[block].wire {
+            let run_start = record;
+            while record < n {
+                let b = u32::from_le_bytes(word(column(4, 4, record), 0)) as usize;
+                if !table[b].wire {
+                    break;
+                }
+                record += 1;
+            }
+            let wb = wire?;
+            super::ClaudeFold::append_wire_body_range(
+                wb,
+                run_start,
+                record,
+                thinking_kept,
+                &mut prev_system,
+                &mut has_system,
+                out,
+            )?;
+            continue;
+        }
+        let slot = u16::from_le_bytes(word(column(2, 2, record), 0)) as usize;
+        let needs_decode = cached_block.as_ref().is_none_or(|(b, _, _)| *b != block);
+        if needs_decode {
+            let entry = table.get(block)?;
+            let start = frames_at + entry.frame_at;
+            let frame_bytes = section.read(start..start + entry.frame_len)?;
+            let raw: &[u8] = &frame_bytes;
+            if raw.len() < 16 {
+                return None;
+            }
+            let entries = u32::from_le_bytes(word(raw, 0)) as usize;
+            let plain_len = u32::from_le_bytes(word(raw, 4));
+            let comp_len = usize::try_from(u64::from_le_bytes(word(raw, 8))).ok()?;
+            if entries != usize::from(entry.slots) || plain_len != entry.plain_len {
+                return None;
+            }
+            let comp_end = 16usize.checked_add(comp_len)?;
+            let ends_end = comp_end.checked_add(entries.checked_mul(4)?)?;
+            if ends_end > raw.len() {
+                return None;
+            }
+            let plain = inflate(&raw[16..comp_end], dictionary, plain_len as usize)?;
+            let mut ends = Vec::with_capacity(entries);
+            let mut last_end = 0u32;
+            for i in 0..entries {
+                let end = u32::from_le_bytes(word(raw, comp_end + i * 4));
+                if end < last_end || end > plain_len {
+                    return None;
+                }
+                ends.push(end);
+                last_end = end;
+            }
+            if last_end != plain_len {
+                return None;
+            }
+            cached_block = Some((block, plain, ends));
+        }
+        let (_, plain, ends) = cached_block.as_ref()?;
+        let start = slot.checked_sub(1).map_or(0, |prev| ends[prev] as usize);
+        let end = *ends.get(slot)? as usize;
+        let msg = plain.get(start..end)?;
+        if !thinking_kept
+            && (memchr::memmem::find(msg, br#""type":"thinking""#).is_some()
+                || memchr::memmem::find(msg, br#""type":"redacted_thinking""#).is_some())
+        {
+            return None;
+        }
+        if !super::check_wire_message_role(msg, &mut prev_system, &mut has_system) {
+            return None;
+        }
+        if !out.is_empty() {
+            out.push(b',');
+        }
+        out.extend_from_slice(msg);
+        record += 1;
+    }
+    (!out.is_empty() && !prev_system).then_some(has_system)
+}

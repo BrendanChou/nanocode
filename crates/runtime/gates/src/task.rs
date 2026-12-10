@@ -12,7 +12,7 @@ use crate::effects::{Tools, Workspace};
 use crate::extract::Extract;
 use crate::facts::Frontier;
 use crate::open::{Recovery, Unresolved};
-use crate::writer::{Batch, GateSession, GatesError, Policy};
+use crate::writer::{Batch, GateSession, GatesError, Policy, Resumable};
 
 macro_rules! owned {
     ($task:expr, |$session:ident| $body:expr) => {
@@ -65,6 +65,20 @@ impl GateTask {
             GateSession::open_resumed(store, session, policy, live, prefetched, prefetched_chunks)
                 .await?
                 .with_workspace(workspace);
+        let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
+        Ok(Self { actor })
+    }
+
+    pub(crate) async fn open_resumable(
+        store: Arc<dyn GateStore>,
+        session: Session,
+        policy: Policy,
+        workspace: Option<Arc<dyn Workspace>>,
+        resumable: Resumable,
+    ) -> Result<Self, GatesError> {
+        let opened = GateSession::open_resumable(store, session, policy, resumable)
+            .await?
+            .with_workspace(workspace);
         let actor = Actor::spawn(opened).map_err(|_| GatesError::Stopped)?;
         Ok(Self { actor })
     }

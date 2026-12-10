@@ -1929,12 +1929,21 @@ impl GateFactLog {
         if crate::sim::mutated(crate::sim::Mutation::ResumableReread) {
             return self.task().await;
         }
-        let crate::Resumable {
-            live,
-            templates,
-            chunks,
-        } = resumable;
-        self.task_resumed(live, templates, chunks).await
+        self.absent_at_replay.store(false, Ordering::Release);
+        self.task
+            .get_or_try_init(|| async {
+                let task = GateTask::open_resumable(
+                    Arc::clone(&self.config.store) as Arc<dyn GateStore>,
+                    self.session.clone(),
+                    self.config.policy,
+                    self.config.workspace.clone(),
+                    resumable,
+                )
+                .await?;
+                task.tool_uses(self.extract()).await?;
+                Ok(task)
+            })
+            .await
     }
 
     pub async fn claim(&self) -> Result<(), GatesError> {

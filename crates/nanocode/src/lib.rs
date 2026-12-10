@@ -428,15 +428,11 @@ pub use nanocode_subagents as subagents;
 #[cfg(not(nanocode_claude_only))]
 #[doc(inline)]
 pub use nanocode_backend_codex::client as oai;
-#[cfg(nanocode_claude_only)]
-#[doc(inline)]
-pub use nanocode_backend_codex_client as oai;
 
 #[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::client as codex;
-#[cfg(nanocode_claude_only)]
-pub use nanocode_backend_codex_client as codex;
 
+#[cfg(not(nanocode_claude_only))]
 #[doc(inline)]
 pub use nanocode_backend_codex_client::transport::layer as http;
 

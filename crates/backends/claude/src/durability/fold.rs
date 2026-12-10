@@ -3404,6 +3404,77 @@ impl ClaudeFold {
         Ok(seeded)
     }
 
+    pub(crate) fn render_spliced_snapshot(
+        snapshot: &nanocode_durability_core::Snapshot,
+        thinking_kept: bool,
+        out: &mut Vec<u8>,
+    ) -> Option<bool> {
+        #[derive(Deserialize)]
+        struct SplicedSkeleton<'a> {
+            #[serde(default)]
+            indexed: bool,
+            #[serde(default)]
+            continuing: bool,
+            #[serde(default, borrow)]
+            open: Option<&'a RawValue>,
+            #[serde(default, borrow)]
+            inputs: Vec<&'a RawValue>,
+            #[serde(default, borrow)]
+            pending: BTreeMap<&'a str, &'a RawValue>,
+            #[serde(default, borrow)]
+            settled: Vec<&'a RawValue>,
+            #[serde(borrow)]
+            messages: &'a RawValue,
+            #[serde(borrow)]
+            phase: &'a RawValue,
+        }
+        let nanocode_durability_core::Packed::Deferred(source) = snapshot.packed.as_ref()? else {
+            return None;
+        };
+        let mut pack_reader = source.reader().ok()?;
+        let mut reader = Unpacking {
+            seq: snapshot.seq,
+            reader: &mut *pack_reader,
+            buffer: Vec::with_capacity(4096),
+            at: 0,
+        };
+        let skeleton = reader.text("skeleton").ok()?;
+        let parsed: SplicedSkeleton<'_> = serde_json::from_str(&skeleton).ok()?;
+        if parsed.indexed
+            || parsed.continuing
+            || parsed.open.is_some()
+            || !parsed.inputs.is_empty()
+            || !parsed.pending.is_empty()
+            || !parsed.settled.is_empty()
+            || parsed.messages.get() != "[]"
+            || parsed.phase.get() != r#""ready""#
+        {
+            return None;
+        }
+        drop(skeleton);
+        let wire_body = reader.reader.section(crate::durability::v7::WIRE_BODY_KIND);
+        let count = reader.length("message count").ok()?;
+        if count == 0
+            || !reader.buffered(1, "message tag").ok()?
+            || reader.buffer[reader.at] != PACKED_SECTIONED
+        {
+            return None;
+        }
+        let cold_section = reader.reader.section(sections::KIND)?;
+        out.clear();
+        let res = sections::render_spliced_direct(
+            &cold_section,
+            count,
+            wire_body.as_ref(),
+            thinking_kept,
+            out,
+        );
+        if res.is_none() {
+            out.clear();
+        }
+        res
+    }
+
     pub(crate) fn render_spliced(&self, thinking_kept: bool, out: &mut Vec<u8>) -> Option<bool> {
         if self.indexed
             || self.continuing
@@ -3565,6 +3636,183 @@ impl ClaudeFold {
         let (prev_system, has_system) =
             Self::append_wire_body_bytes_inner(section, expected_messages, true, thinking_kept, out)?;
         (!prev_system).then_some(has_system)
+    }
+
+    pub(super) fn append_wire_body_range(
+        section: &nanocode_sync::SectionBytes,
+        range_start: usize,
+        range_end: usize,
+        thinking_kept: bool,
+        prev_system: &mut bool,
+        has_system: &mut bool,
+        out: &mut Vec<u8>,
+    ) -> Option<()> {
+        if range_start >= range_end {
+            return None;
+        }
+        let head = section.read(0..32.min(section.len()))?;
+        if head.len() < 32 || head[0] != 1 {
+            return None;
+        }
+        let chunk_count = u32::from_le_bytes(head[4..8].try_into().unwrap()) as usize;
+        let message_count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
+        let ends_len = u32::from_le_bytes(head[12..16].try_into().unwrap()) as usize;
+        let seed_len = u32::from_le_bytes(head[16..20].try_into().unwrap()) as usize;
+        let frames_len =
+            usize::try_from(u64::from_le_bytes(head[20..28].try_into().unwrap())).ok()?;
+        if chunk_count == 0 || range_end > message_count {
+            return None;
+        }
+        let ends_at = 32usize.checked_add(chunk_count.checked_mul(24).unwrap_or(usize::MAX))?;
+        let seed_at = ends_at.checked_add(ends_len)?;
+        let frames_at = seed_at.checked_add(seed_len)?;
+        if frames_at.checked_add(frames_len) != Some(section.len()) {
+            return None;
+        }
+        let front = section.read(0..frames_at)?;
+        let bytes: &[u8] = &front;
+        let mut total_plain = 0usize;
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            if first >= range_end {
+                break;
+            }
+            if first + messages <= range_start {
+                continue;
+            }
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            total_plain = total_plain.saturating_add(plain_len + 1);
+        }
+        out.reserve(total_plain);
+        let mut decoder = nanocode_zstd::StreamingDecoder::default();
+        let mut plain = Vec::new();
+        let mut lengths: Option<Vec<u8>> = None;
+        let mut placed = range_start;
+        for chunk_idx in 0..chunk_count {
+            let base = 32 + chunk_idx * 24;
+            let first =
+                u32::from_le_bytes(bytes[base + 16..base + 20].try_into().unwrap()) as usize;
+            let messages =
+                u32::from_le_bytes(bytes[base + 20..base + 24].try_into().unwrap()) as usize;
+            if first >= range_end {
+                break;
+            }
+            let chunk_end = first.checked_add(messages)?;
+            if chunk_end <= range_start {
+                continue;
+            }
+            let slice_start = placed.max(first);
+            let slice_end = range_end.min(chunk_end);
+            if slice_start != placed || slice_start >= slice_end {
+                return None;
+            }
+            let skip_in_chunk = slice_start - first;
+            let take_in_chunk = slice_end - slice_start;
+            let frame_at =
+                usize::try_from(u64::from_le_bytes(bytes[base..base + 8].try_into().unwrap()))
+                    .ok()?;
+            let frame_len =
+                u32::from_le_bytes(bytes[base + 8..base + 12].try_into().unwrap()) as usize;
+            let plain_len =
+                u32::from_le_bytes(bytes[base + 12..base + 16].try_into().unwrap()) as usize;
+            let frame = frame_at
+                .checked_add(frame_len)
+                .and_then(|end| section.read(frames_at + frame_at..frames_at + end))?;
+            let options = nanocode_zstd::DecoderOptions {
+                max_output_size: Some(plain_len),
+                single_frame: true,
+                ..nanocode_zstd::DecoderOptions::default()
+            };
+            decoder
+                .decompress_into(&frame, options, None, &mut plain)
+                .ok()?;
+            if plain.len() != plain_len {
+                return None;
+            }
+            let partial = skip_in_chunk > 0 || take_in_chunk < messages;
+            let need_lengths = partial
+                || *prev_system
+                || memchr::memmem::find(&plain, br#""role":"system""#).is_some();
+            let table = if need_lengths {
+                match &lengths {
+                    Some(table) => Some(table.as_slice()),
+                    None => {
+                        let expected_len = message_count.checked_mul(4)?;
+                        let mut buf = Vec::new();
+                        let opts = nanocode_zstd::DecoderOptions {
+                            max_output_size: Some(expected_len),
+                            single_frame: true,
+                            ..nanocode_zstd::DecoderOptions::default()
+                        };
+                        decoder
+                            .decompress_into(&bytes[ends_at..seed_at], opts, None, &mut buf)
+                            .ok()?;
+                        if buf.len() != expected_len {
+                            return None;
+                        }
+                        Some(lengths.insert(buf).as_slice())
+                    }
+                }
+            } else {
+                None
+            };
+            let slice = if partial {
+                let tbl = table?;
+                let mut byte_start = 0usize;
+                if skip_in_chunk > 0 {
+                    for msg in first..first + skip_in_chunk {
+                        let at = msg * 4;
+                        let len =
+                            u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
+                        byte_start = byte_start.checked_add(len)?.checked_add(1)?;
+                    }
+                }
+                let mut byte_len = 0usize;
+                for msg in slice_start..slice_end {
+                    let at = msg * 4;
+                    let len =
+                        u32::from_le_bytes(tbl.get(at..at + 4)?.try_into().unwrap()) as usize;
+                    if msg > slice_start {
+                        byte_len = byte_len.checked_add(1)?;
+                    }
+                    byte_len = byte_len.checked_add(len)?;
+                }
+                plain.get(byte_start..byte_start.checked_add(byte_len)?)?
+            } else {
+                plain.as_slice()
+            };
+            if !thinking_kept
+                && (memchr::memmem::find(slice, br#""type":"thinking""#).is_some()
+                    || memchr::memmem::find(slice, br#""type":"redacted_thinking""#).is_some())
+            {
+                return None;
+            }
+            if *prev_system || memchr::memmem::find(slice, br#""role":"system""#).is_some() {
+                if !check_wire_chunk_roles(
+                    slice,
+                    table?,
+                    slice_start,
+                    take_in_chunk,
+                    prev_system,
+                    has_system,
+                ) {
+                    return None;
+                }
+            } else {
+                *prev_system = false;
+            }
+            if !out.is_empty() {
+                out.push(b',');
+            }
+            out.extend_from_slice(slice);
+            placed += take_in_chunk;
+        }
+        (placed == range_end).then_some(())
     }
 
     fn append_wire_body_bytes_inner(

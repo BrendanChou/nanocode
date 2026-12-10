@@ -993,8 +993,16 @@ async fn spliced_inner(
             <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FORMAT,
             digest,
         )
-        && let Ok((folded, _)) =
-            nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+    {
+        let mut rendered = Vec::new();
+        let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
+            &snapshot,
+            template.thinking_kept,
+            &mut rendered,
+        );
+        let fast_has_system = match direct {
+            Some(has_system) => Some(has_system),
+            None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
                 Some(snapshot),
                 Vec::new(),
                 |_| {
@@ -1004,12 +1012,15 @@ async fn spliced_inner(
                     })
                 },
             )
-    {
-        let mut rendered = Vec::new();
-        if let Some(has_system) = folded
-            .state()
-            .render_spliced(template.thinking_kept, &mut rendered)
-        {
+            .ok()
+            .and_then(|(folded, _)| {
+                rendered.clear();
+                folded
+                    .state()
+                    .render_spliced(template.thinking_kept, &mut rendered)
+            }),
+        };
+        if let Some(has_system) = fast_has_system {
             let route = route_bytes
                 .as_deref()
                 .and_then(|bytes| std::str::from_utf8(bytes).ok());
