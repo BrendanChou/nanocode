@@ -150,6 +150,24 @@ where
     Option::<Borrowed<'a>>::deserialize(deserializer).map(|value| value.map(|value| value.0))
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    if crate::sim::mutated(crate::sim::Mutation::RunTerminalRejectsNullUsage) {
+        return T::deserialize(deserializer);
+    }
+    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
+}
+
+fn present_u64<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    u64::deserialize(deserializer).map(Some)
+}
+
 #[derive(Clone, Debug)]
 #[non_exhaustive]
 pub enum RunEvent {
@@ -159,6 +177,8 @@ pub enum RunEvent {
 
     Error(RunError),
 
+    Notice(RunNotice),
+
     Completed(Box<RunTerminal>),
 
     Failed(Box<RunTerminal>),
@@ -166,6 +186,7 @@ pub enum RunEvent {
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunStarted {
+    #[serde(default)]
     pub mode: String,
 
     pub model: String,
@@ -178,10 +199,12 @@ pub struct RunStarted {
 
     pub orchestration: String,
 
+    #[serde(default)]
     pub websocket_url: String,
 
     pub workspace: Option<String>,
 
+    #[serde(default)]
     pub instruction_bytes: usize,
 }
 
@@ -198,6 +221,16 @@ pub struct RunSteered {
 #[derive(Clone, Debug, Deserialize)]
 pub struct RunError {
     pub message: String,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
+pub struct RunNotice {
+    #[serde(alias = "error")]
+    pub message: String,
+
+    #[serde(default)]
+    pub source: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq)]
@@ -227,6 +260,7 @@ pub struct EventUsage {
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
+#[serde(default)]
 pub struct RunMetrics {
     pub model_calls: u32,
 
@@ -258,12 +292,36 @@ pub struct RunMetrics {
 
     pub tool_wall_duration_ns: u64,
 
+    #[serde(deserialize_with = "null_as_default")]
     pub usage: EventUsage,
 
+    #[serde(deserialize_with = "null_as_default")]
     pub warmup_usage: EventUsage,
 }
 
+#[derive(Deserialize)]
+struct RawRunTerminal {
+    status: RunStatus,
+    model: String,
+    #[serde(default)]
+    reasoning_mode: String,
+    #[serde(default)]
+    effort: String,
+    transport: String,
+    orchestration: String,
+    #[serde(default, deserialize_with = "present_u64")]
+    duration_ms: Option<u64>,
+    duration_ns: u64,
+    #[serde(flatten)]
+    metrics: RunMetrics,
+    estimated_cost: Option<EstimatedUsdCost>,
+    cost_usd: Option<f64>,
+    #[serde(default)]
+    cost_status: CostStatus,
+}
+
 #[derive(Clone, Debug, Deserialize)]
+#[serde(from = "RawRunTerminal")]
 pub struct RunTerminal {
     pub status: RunStatus,
 
@@ -281,15 +339,37 @@ pub struct RunTerminal {
 
     pub duration_ns: u64,
 
-    #[serde(flatten)]
     pub metrics: RunMetrics,
 
     pub estimated_cost: Option<EstimatedUsdCost>,
 
     pub cost_usd: Option<f64>,
 
-    #[serde(default)]
     pub cost_status: CostStatus,
+}
+
+impl From<RawRunTerminal> for RunTerminal {
+    fn from(raw: RawRunTerminal) -> Self {
+        let duration_ms = match raw.duration_ms {
+            Some(ms) => ms,
+            None if crate::sim::mutated(crate::sim::Mutation::RunTerminalDropsDurationMs) => 0,
+            None => raw.duration_ns / 1_000_000,
+        };
+        Self {
+            status: raw.status,
+            model: raw.model,
+            reasoning_mode: raw.reasoning_mode,
+            effort: raw.effort,
+            transport: raw.transport,
+            orchestration: raw.orchestration,
+            duration_ms,
+            duration_ns: raw.duration_ns,
+            metrics: raw.metrics,
+            estimated_cost: raw.estimated_cost,
+            cost_usd: raw.cost_usd,
+            cost_status: raw.cost_status,
+        }
+    }
 }
 
 #[derive(Clone, Debug)]

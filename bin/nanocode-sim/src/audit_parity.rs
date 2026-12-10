@@ -1,9 +1,5 @@
 use std::{ops::Range, path::Path, process::ExitCode, sync::Arc};
 
-use nanocode::pi::{
-    PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
-    openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
-};
 use nanocode::antigravity::{
     Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
     Route as AgyRoute,
@@ -11,7 +7,14 @@ use nanocode::antigravity::{
 use nanocode::claude_tools::web::{
     ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
 };
-use nanocode_agent_core::{ClaudeModel, Thinking};
+use nanocode::pi::{
+    PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
+    openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
+};
+use nanocode_agent_core::{
+    ClaudeModel, Thinking,
+    events::{AgentEvent, AgentEventData, AgentEventKind, EventPayload, RunEvent, RunStatus},
+};
 use nanocode_backend_claude_client::{
     ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, StopReason,
     StreamEvent,
@@ -61,6 +64,9 @@ pub enum AuditParityMutation {
     AgySignatureOnlyChunk,
     ClaudeNonObjectToolJsonAndCtxTrunc,
     ClaudeFable55AndWebTrunc,
+    RunTerminalRejectsNullUsage,
+    RunTerminalDropsDurationMs,
+    RunNoticeAsError,
 }
 
 impl AuditParityMutation {
@@ -81,6 +87,9 @@ impl AuditParityMutation {
         Self::AgySignatureOnlyChunk,
         Self::ClaudeNonObjectToolJsonAndCtxTrunc,
         Self::ClaudeFable55AndWebTrunc,
+        Self::RunTerminalRejectsNullUsage,
+        Self::RunTerminalDropsDurationMs,
+        Self::RunNoticeAsError,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -100,8 +109,13 @@ impl AuditParityMutation {
             "agy_plan_multimodal_and_schema" => Some(Self::AgyPlanMultimodalAndSchema),
             "agy_session_id_affinity" => Some(Self::AgySessionIdAffinity),
             "agy_signature_only_chunk" => Some(Self::AgySignatureOnlyChunk),
-            "claude_non_object_tool_json_and_ctx_trunc" => Some(Self::ClaudeNonObjectToolJsonAndCtxTrunc),
+            "claude_non_object_tool_json_and_ctx_trunc" => {
+                Some(Self::ClaudeNonObjectToolJsonAndCtxTrunc)
+            }
             "claude_fable55_and_web_trunc" => Some(Self::ClaudeFable55AndWebTrunc),
+            "run_terminal_rejects_null_usage" => Some(Self::RunTerminalRejectsNullUsage),
+            "run_terminal_drops_duration_ms" => Some(Self::RunTerminalDropsDurationMs),
+            "run_notice_as_error" => Some(Self::RunNoticeAsError),
             _ => None,
         }
     }
@@ -125,6 +139,9 @@ impl AuditParityMutation {
             Self::AgySignatureOnlyChunk => "agy_signature_only_chunk",
             Self::ClaudeNonObjectToolJsonAndCtxTrunc => "claude_non_object_tool_json_and_ctx_trunc",
             Self::ClaudeFable55AndWebTrunc => "claude_fable55_and_web_trunc",
+            Self::RunTerminalRejectsNullUsage => "run_terminal_rejects_null_usage",
+            Self::RunTerminalDropsDurationMs => "run_terminal_drops_duration_ms",
+            Self::RunNoticeAsError => "run_notice_as_error",
         }
     }
 
@@ -332,9 +349,254 @@ fn reversed_object(entries: &[(&str, Value)]) -> Value {
     Value::Object(map)
 }
 
+fn decode_run_event(kind: AgentEventKind, payload: Value) -> Result<RunEvent, String> {
+    let event = AgentEvent {
+        protocol_version: 1,
+        request_id: Arc::from("t1"),
+        seq: 1,
+        kind,
+        payload: EventPayload::encode(&payload).map_err(|error| error.to_string())?,
+    };
+    match event
+        .data()
+        .map_err(|error| format!("decode {kind:?}: {error}"))?
+    {
+        AgentEventData::Run(run) => Ok(run),
+        other => Err(format!("expected RunEvent for {kind:?}, got {other:?}")),
+    }
+}
+
+fn check_run_event_decoding(stats: &mut AuditParityStats, digest: &mut u64) -> Result<(), String> {
+    let agy_ok = decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gemini-4-neon", "reasoning_mode": "standard",
+            "effort": "low", "transport": "gemini_sse", "orchestration": "antigravity",
+            "duration_ms": 5, "duration_ns": 5_000_000,
+            "usage": {
+                "input_tokens": 120, "cached_input_tokens": 10, "cache_write_input_tokens": 0,
+                "output_tokens": 30, "reasoning_output_tokens": 5, "total_tokens": 150,
+                "estimated_cost": null, "cost_status": "other", "hedge_input_tokens": 0
+            },
+            "estimated_cost": null, "cost_usd": null, "cost_status": "other"
+        }),
+    )?;
+    let RunEvent::Completed(agy_ok) = agy_ok else {
+        return Err("antigravity RunCompleted decoded to wrong variant".to_owned());
+    };
+    if agy_ok.metrics.usage.input_tokens != 120 || agy_ok.metrics.usage.total_tokens != 150 {
+        return Err(format!(
+            "antigravity usage lost: {:?}",
+            agy_ok.metrics.usage
+        ));
+    }
+    let agy_fail = decode_run_event(
+        AgentEventKind::RunFailed,
+        json!({
+            "status": "cancelled", "model": "gemini-4-neon", "reasoning_mode": "standard",
+            "effort": "low", "transport": "gemini_sse", "orchestration": "antigravity",
+            "duration_ms": 1, "duration_ns": 1_000_000, "usage": null,
+            "estimated_cost": null, "cost_usd": null, "cost_status": "other"
+        }),
+    )?;
+    let RunEvent::Failed(agy_fail) = agy_fail else {
+        return Err("antigravity RunFailed decoded to wrong variant".to_owned());
+    };
+    if agy_fail.status != RunStatus::Cancelled || agy_fail.metrics.usage.total_tokens != 0 {
+        return Err(format!("unexpected antigravity failure: {agy_fail:?}"));
+    }
+    check_claude_run_events()?;
+    check_run_error_and_notice()?;
+    check_pi_and_codex_run_events()?;
+    stats.wire_checks += 13;
+    *digest = fnv(*digest, b"run_event_decoding");
+    Ok(())
+}
+
+fn check_claude_run_events() -> Result<(), String> {
+    let claude_live = decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "claude-sonnet-5-5", "reasoning_mode": "adaptive",
+            "effort": "medium", "transport": "messages_sse", "orchestration": "claude",
+            "duration_ms": 7, "duration_ns": 7_000_000,
+            "estimated_cost": {
+                "usd": "0.01", "input_usd": "0.004", "cached_input_usd": "0",
+                "cache_write_input_usd": "0", "output_usd": "0.006"
+            },
+            "cost_usd": 0.01, "cost_status": "estimated_from_usage"
+        }),
+    )?;
+    let RunEvent::Completed(claude_live) = claude_live else {
+        return Err("claude live RunCompleted decoded to wrong variant".to_owned());
+    };
+    if claude_live.metrics.usage.total_tokens != 0
+        || claude_live.cost_usd != Some(0.01)
+        || claude_live
+            .estimated_cost
+            .as_ref()
+            .map(|cost| cost.amount().nano_usd())
+            != Some(10_000_000)
+    {
+        return Err(format!("unexpected claude live terminal: {claude_live:?}"));
+    }
+    let claude_fail = decode_run_event(
+        AgentEventKind::RunFailed,
+        json!({
+            "status": "failed", "model": "claude-sonnet-5-5", "effort": "medium",
+            "transport": "messages_sse", "orchestration": "claude",
+            "model_calls": 1, "tool_calls": 0, "duration_ms": 2, "duration_ns": 2_000_000,
+            "usage": null, "warmup_usage": null, "estimated_cost": null, "cost_usd": null,
+            "cost_status": "other"
+        }),
+    )?;
+    let RunEvent::Failed(claude_fail) = claude_fail else {
+        return Err("claude RunFailed decoded to wrong variant".to_owned());
+    };
+    if claude_fail.metrics.model_calls != 1
+        || !claude_fail.reasoning_mode.is_empty()
+        || claude_fail.metrics.warmup_usage.total_tokens != 0
+    {
+        return Err(format!("unexpected claude failure: {claude_fail:?}"));
+    }
+    if decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gemini-4-neon", "transport": "gemini_sse",
+            "orchestration": "antigravity", "duration_ns": 1_000_000,
+            "usage": {"total_tokens": 75}
+        }),
+    )
+    .is_ok()
+    {
+        return Err("partial EventUsage object unexpectedly decoded".to_owned());
+    }
+    Ok(())
+}
+
+fn check_run_error_and_notice() -> Result<(), String> {
+    let fatal = decode_run_event(AgentEventKind::RunError, json!({"message": "turn failed"}))?;
+    let RunEvent::Error(fatal) = fatal else {
+        return Err("fatal RunError decoded to wrong variant".to_owned());
+    };
+    if fatal.message != "turn failed" {
+        return Err(format!("fatal RunError lost message: {fatal:?}"));
+    }
+    let msg_notice = decode_run_event(
+        AgentEventKind::RunError,
+        json!({"observational": true, "message": "hook warning"}),
+    )?;
+    let RunEvent::Notice(msg_notice) = msg_notice else {
+        return Err("message-key observational RunError decoded to wrong variant".to_owned());
+    };
+    if msg_notice.message != "hook warning" || msg_notice.source.is_some() {
+        return Err(format!("unexpected message-key RunNotice: {msg_notice:?}"));
+    }
+    let notice = decode_run_event(
+        AgentEventKind::RunError,
+        json!({"error": "using project demo", "source": "antigravity", "observational": true}),
+    )?;
+    let RunEvent::Notice(notice) = notice else {
+        return Err("observational RunError decoded to wrong variant".to_owned());
+    };
+    if notice.message != "using project demo" || notice.source.as_deref() != Some("antigravity") {
+        return Err(format!("observational RunNotice lost fields: {notice:?}"));
+    }
+    if decode_run_event(AgentEventKind::RunError, json!({"error": "missing flag"})).is_ok() {
+        return Err("non-observational error key unexpectedly decoded as RunError".to_owned());
+    }
+    Ok(())
+}
+
+fn check_pi_and_codex_run_events() -> Result<(), String> {
+    let pi_start = decode_run_event(
+        AgentEventKind::RunStarted,
+        json!({
+            "model": "gpt-6.2-astra", "reasoning_mode": "standard", "effort": "low",
+            "transport": "openai_responses", "orchestration": "pi"
+        }),
+    )?;
+    let pi_done = decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gpt-6.2-astra", "transport": "openai_responses",
+            "orchestration": "pi", "duration_ns": 9_000_000
+        }),
+    )?;
+    let RunEvent::Completed(pi_done) = pi_done else {
+        return Err("pi RunCompleted decoded to wrong variant".to_owned());
+    };
+    if !matches!(pi_start, RunEvent::Started(_)) || pi_done.duration_ms != 9 {
+        return Err(format!("unexpected pi events: {pi_start:?} {pi_done:?}"));
+    }
+    if decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gpt-6.2-astra", "transport": "openai_responses",
+            "orchestration": "pi", "duration_ms": null, "duration_ns": 9_000_000
+        }),
+    )
+    .is_ok()
+    {
+        return Err("explicit null duration_ms unexpectedly decoded".to_owned());
+    }
+    let codex_done = decode_run_event(
+        AgentEventKind::RunCompleted,
+        json!({
+            "status": "completed", "model": "gpt-6.2-astra", "reasoning_mode": "standard",
+            "effort": "high", "transport": "websocket", "orchestration": "codex",
+            "duration_ms": 42, "duration_ns": 12_000_000, "model_calls": 2, "steers": 0,
+            "compactions": 0, "tool_calls": 1, "connection_attempts": 1,
+            "websocket_reconnects": 0, "response_attempts": 2, "response_retries": 0,
+            "connection_duration_ns": 1, "retry_backoff_duration_ns": 0,
+            "model_duration_ns": 10, "compaction_duration_ns": 0, "warmup_duration_ns": 0,
+            "tool_work_duration_ns": 1, "tool_wall_duration_ns": 1,
+            "usage": {
+                "input_tokens": 50, "cached_input_tokens": 10, "cache_write_input_tokens": 0,
+                "output_tokens": 20, "reasoning_output_tokens": 5, "total_tokens": 70
+            },
+            "warmup_usage": {
+                "input_tokens": 5, "cached_input_tokens": 0, "cache_write_input_tokens": 0,
+                "output_tokens": 0, "reasoning_output_tokens": 0, "total_tokens": 5
+            },
+            "estimated_cost": null, "cost_usd": null, "cost_status": "other"
+        }),
+    )?;
+    let RunEvent::Completed(codex_done) = codex_done else {
+        return Err("codex RunCompleted decoded to wrong variant".to_owned());
+    };
+    if codex_done.duration_ms != 42
+        || codex_done.metrics.model_calls != 2
+        || codex_done.metrics.usage.total_tokens != 70
+        || codex_done.metrics.warmup_usage.input_tokens != 5
+    {
+        return Err(format!("unexpected codex terminal: {codex_done:?}"));
+    }
+    Ok(())
+}
+
 fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditParityStats), String> {
     let clock = Clock::new();
-    host::entered(seed, &clock, || run_checks_inner(seed, &clock, mutation))
+    let types_mutation = match mutation {
+        AuditParityMutation::RunTerminalRejectsNullUsage => {
+            nanocode_types_core::sim::Mutation::RunTerminalRejectsNullUsage
+        }
+        AuditParityMutation::RunTerminalDropsDurationMs => {
+            nanocode_types_core::sim::Mutation::RunTerminalDropsDurationMs
+        }
+        AuditParityMutation::RunNoticeAsError => {
+            nanocode_types_core::sim::Mutation::RunNoticeAsError
+        }
+        _ => nanocode_types_core::sim::Mutation::None,
+    };
+    nanocode_types_core::sim::mutate(types_mutation);
+    let result = host::entered(seed, &clock, || {
+        let (mut digest, mut stats) = run_checks_inner(seed, &clock, mutation)?;
+        check_run_event_decoding(&mut stats, &mut digest)?;
+        Ok((digest, stats))
+    });
+    nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
+    result
 }
 
 fn run_checks_inner(

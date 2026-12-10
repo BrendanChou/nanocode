@@ -5,6 +5,9 @@ use std::sync::atomic::{AtomicU8, Ordering};
 pub enum Mutation {
     None,
     ModelRetriesKeepsStale,
+    RunTerminalRejectsNullUsage,
+    RunTerminalDropsDurationMs,
+    RunNoticeAsError,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
