@@ -1401,6 +1401,9 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             if let Some(ms) = args.runner_call_timeout_ms {
                 runner = runner.call_timeout(std::time::Duration::from_millis(ms));
             }
+            if let Some(ms) = args.runner_connect_timeout_ms {
+                runner = runner.connect_within(std::time::Duration::from_millis(ms));
+            }
             runners.push(runner);
         }
         (None, Some(address)) => {
