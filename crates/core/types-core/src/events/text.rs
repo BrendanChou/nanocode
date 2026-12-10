@@ -1,9 +1,9 @@
-use super::{AgentEventData, AgentEventKind, AssistantEvent, ModelEvent, TransportEvent};
+use super::{AgentEventData, AgentEventKind, AssistantEvent, ModelEvent, RunEvent, TransportEvent};
 use std::collections::{HashMap, HashSet, VecDeque};
 
 #[derive(Clone, Debug, Default)]
 pub struct AssistantText {
-    streaming: HashMap<String, String>,
+    streaming: HashMap<String, (u32, String)>,
     calls: HashMap<u32, Attempts>,
 }
 
@@ -35,7 +35,7 @@ impl AssistantText {
 
     #[must_use]
     pub fn text(&self, key: &str) -> Option<&str> {
-        self.streaming.get(key).map(String::as_str)
+        self.streaming.get(key).map(|(_, text)| text.as_str())
     }
 
     fn shown(&mut self, item_id: Option<&str>, model_call_index: u32) -> (String, bool) {
@@ -81,11 +81,19 @@ impl AssistantText {
         attempts.replaced = replaced;
     }
 
+    fn clear_call(&mut self, call_index: u32) {
+        self.calls.remove(&call_index);
+        self.streaming.retain(|_, (owner, _)| *owner != call_index);
+    }
+
     pub fn observe<'a>(&'a mut self, data: &'a AgentEventData) -> Option<AssistantTextUpdate<'a>> {
         match data {
             AgentEventData::Assistant(AssistantEvent::Delta(delta)) => {
                 let (key, restarted) = self.shown(delta.item_id.as_deref(), delta.model_call_index);
-                let text = self.streaming.entry(key.clone()).or_default();
+                let (_, text) = self
+                    .streaming
+                    .entry(key.clone())
+                    .or_insert_with(|| (delta.model_call_index, String::new()));
                 text.push_str(&delta.text);
                 Some(AssistantTextUpdate {
                     key,
@@ -110,12 +118,29 @@ impl AssistantText {
                 self.retrying(event);
                 None
             }
+            AgentEventData::Model(ModelEvent::CallStarted(call)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::AssistantTextKeepsStale) {
+                    self.clear_call(call.call_index);
+                }
+                None
+            }
             AgentEventData::Model(ModelEvent::CallCompleted(call)) => {
                 self.calls.remove(&call.call_index);
                 None
             }
             AgentEventData::Model(ModelEvent::CallFailed(call)) => {
-                self.calls.remove(&call.call_index);
+                if crate::sim::mutated(crate::sim::Mutation::AssistantTextKeepsStale) {
+                    self.calls.remove(&call.call_index);
+                } else {
+                    self.clear_call(call.call_index);
+                }
+                None
+            }
+            AgentEventData::Run(RunEvent::Started(_)) => {
+                if !crate::sim::mutated(crate::sim::Mutation::AssistantTextIgnoresRunStart) {
+                    self.calls.clear();
+                    self.streaming.clear();
+                }
                 None
             }
             _ => None,

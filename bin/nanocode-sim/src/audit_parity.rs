@@ -13,7 +13,11 @@ use nanocode::pi::{
 };
 use nanocode_agent_core::{
     ClaudeModel, Thinking,
-    events::{AgentEvent, AgentEventData, AgentEventKind, EventPayload, RunEvent, RunStatus},
+    events::{
+        AgentEvent, AgentEventData, AgentEventKind, AssistantDelta, AssistantEvent, AssistantMessage,
+        AssistantText, EventPayload, ModelCallCompleted, ModelCallFailed, ModelCallStarted,
+        ModelEvent, RunEvent, RunStarted, RunStatus, TransportEvent,
+    },
 };
 use nanocode_backend_claude_client::{
     ContentBlock, ContentDelta, MessageAccumulator, MessageChange, MessageResponse, StopReason,
@@ -67,6 +71,8 @@ pub enum AuditParityMutation {
     RunTerminalRejectsNullUsage,
     RunTerminalDropsDurationMs,
     RunNoticeAsError,
+    AssistantTextKeepsStale,
+    AssistantTextIgnoresRunStart,
 }
 
 impl AuditParityMutation {
@@ -90,6 +96,8 @@ impl AuditParityMutation {
         Self::RunTerminalRejectsNullUsage,
         Self::RunTerminalDropsDurationMs,
         Self::RunNoticeAsError,
+        Self::AssistantTextKeepsStale,
+        Self::AssistantTextIgnoresRunStart,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -116,6 +124,8 @@ impl AuditParityMutation {
             "run_terminal_rejects_null_usage" => Some(Self::RunTerminalRejectsNullUsage),
             "run_terminal_drops_duration_ms" => Some(Self::RunTerminalDropsDurationMs),
             "run_notice_as_error" => Some(Self::RunNoticeAsError),
+            "assistant_text_keeps_stale" => Some(Self::AssistantTextKeepsStale),
+            "assistant_text_ignores_run_start" => Some(Self::AssistantTextIgnoresRunStart),
             _ => None,
         }
     }
@@ -142,6 +152,8 @@ impl AuditParityMutation {
             Self::RunTerminalRejectsNullUsage => "run_terminal_rejects_null_usage",
             Self::RunTerminalDropsDurationMs => "run_terminal_drops_duration_ms",
             Self::RunNoticeAsError => "run_notice_as_error",
+            Self::AssistantTextKeepsStale => "assistant_text_keeps_stale",
+            Self::AssistantTextIgnoresRunStart => "assistant_text_ignores_run_start",
         }
     }
 
@@ -575,6 +587,199 @@ fn check_pi_and_codex_run_events() -> Result<(), String> {
     Ok(())
 }
 
+fn delta_event(call_index: u32, item_id: &str, text: &str) -> AgentEventData {
+    AgentEventData::Assistant(AssistantEvent::Delta(AssistantDelta {
+        model_call_index: call_index,
+        item_id: Some(item_id.to_owned()),
+        phase: None,
+        text: text.to_owned(),
+    }))
+}
+
+fn call_started_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallStarted(ModelCallStarted {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        reasoning_mode: "standard".to_owned(),
+        effort: "low".to_owned(),
+        previous_response_id: None,
+        prompt_cache_key: None,
+        cache_ttl: None,
+    }))
+}
+
+fn call_completed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallCompleted(ModelCallCompleted {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        attempt: 1,
+        connection_generation: 0,
+        status: "max_tokens".to_owned(),
+        duration_ns: 1,
+        time_to_first_event_ns: 1,
+        time_to_first_output_ns: None,
+        tool_calls: 0,
+        usage: None,
+    }))
+}
+
+fn call_failed_event(call_index: u32) -> AgentEventData {
+    AgentEventData::Model(ModelEvent::CallFailed(ModelCallFailed {
+        call_index,
+        model: "gemini-4-neon".to_owned(),
+        duration_ns: 1,
+        error: "stream failed".to_owned(),
+    }))
+}
+
+fn message_event(call_index: u32, item_id: &str, text: &str) -> AgentEventData {
+    AgentEventData::Assistant(AssistantEvent::Message(AssistantMessage {
+        model_call_index: call_index,
+        item_id: Some(item_id.to_owned()),
+        phase: None,
+        text: text.to_owned(),
+    }))
+}
+
+fn run_started_event() -> AgentEventData {
+    AgentEventData::Run(RunEvent::Started(RunStarted {
+        mode: "turn".to_owned(),
+        model: "gemini-4-neon".to_owned(),
+        reasoning_mode: "standard".to_owned(),
+        effort: "low".to_owned(),
+        transport: "gemini_sse".to_owned(),
+        orchestration: "antigravity".to_owned(),
+        websocket_url: String::new(),
+        workspace: None,
+        instruction_bytes: 0,
+    }))
+}
+
+fn check_assistant_text_reset(
+    stats: &mut AuditParityStats,
+    digest: &mut u64,
+) -> Result<(), String> {
+    let mut text = AssistantText::default();
+    let d1 = delta_event(1, "msg_1", "Hel");
+    let d2 = delta_event(2, "call-2", "Keep");
+    let retry_1 = AgentEventData::Transport(TransportEvent::new(
+        AgentEventKind::ModelAttemptRetrying,
+        EventPayload::encode(&json!({"model_call_index": 1})).map_err(|e| e.to_string())?,
+    ));
+    let _ = text.observe(&d1);
+    let _ = text.observe(&d2);
+    let _ = text.observe(&retry_1);
+    let _ = text.observe(&call_started_event(1));
+    let fresh = delta_event(1, "msg_2", "Hello");
+    let update = text
+        .observe(&fresh)
+        .ok_or("missing update after CallStarted(1)")?;
+    if update.key != "msg_2" || update.text != "Hello" || update.delta != Some("Hello") {
+        return Err(format!("stale retry alias leaked: {update:?}"));
+    }
+    let stale_same = delta_event(1, "call-1", "Stale");
+    let _ = text.observe(&stale_same);
+    let _ = text.observe(&call_started_event(1));
+    let fresh_same = delta_event(1, "call-1", "Fresh");
+    let update = text
+        .observe(&fresh_same)
+        .ok_or("missing update after mid-stream CallStarted(1)")?;
+    if update.text != "Fresh" || update.delta != Some("Fresh") {
+        return Err(format!("stale buffered text leaked: {update:?}"));
+    }
+    let bad = delta_event(3, "call-3", "Bad");
+    let _ = text.observe(&bad);
+    let _ = text.observe(&call_failed_event(3));
+    if text.text("call-3").is_some() {
+        return Err("CallFailed(3) left buffered text in AssistantText".to_owned());
+    }
+    let good = delta_event(3, "call-3", "Good");
+    let update = text
+        .observe(&good)
+        .ok_or("missing update after CallFailed(3)")?;
+    if update.text != "Good" {
+        return Err(format!("post-fail reuse leaked text: {update:?}"));
+    }
+    let d2_more = delta_event(2, "call-2", "!");
+    let sibling = text
+        .observe(&d2_more)
+        .ok_or("sibling call 2 lost after CallStarted(1)")?;
+    if sibling.text != "Keep!" || sibling.delta != Some("!") {
+        return Err(format!("sibling call 2 corrupted: {sibling:?}"));
+    }
+    check_assistant_text_completion_paths(&mut text)?;
+    stats.runtime_checks += 7;
+    *digest = fnv(*digest, b"assistant_text_reset");
+    Ok(())
+}
+
+fn check_assistant_text_completion_paths(text: &mut AssistantText) -> Result<(), String> {
+    let d4 = delta_event(4, "call-4", "Hi");
+    let _ = text.observe(&d4);
+    let _ = text.observe(&call_completed_event(4));
+    if text.text("call-4") != Some("Hi") {
+        return Err(format!(
+            "CallCompleted(4) dropped readable text before trailing message: {:?}",
+            text.text("call-4")
+        ));
+    }
+    let m4 = message_event(4, "call-4", "Hi");
+    let done = text
+        .observe(&m4)
+        .ok_or("missing AssistantMessage update for call 4")?;
+    if !done.complete {
+        return Err(format!(
+            "trailing message did not complete call 4: {done:?}"
+        ));
+    }
+    if text.text("call-4").is_some() {
+        return Err("trailing message left buffered text for call 4".to_owned());
+    }
+    let d5 = delta_event(5, "call-5", "cut");
+    let _ = text.observe(&d5);
+    let _ = text.observe(&call_completed_event(5));
+    let _ = text.observe(&call_started_event(5));
+    let fresh_5 = delta_event(5, "call-5", "fresh");
+    let update = text
+        .observe(&fresh_5)
+        .ok_or("missing update after CallCompleted(5) -> CallStarted(5)")?;
+    if update.text != "fresh" || update.delta != Some("fresh") {
+        return Err(format!(
+            "completed-without-message buffer leaked on reuse: {update:?}"
+        ));
+    }
+    let cut_turn = delta_event(1, "call-1", "cut-turn-1");
+    let cut_retry = delta_event(6, "msg_old", "cut-6");
+    let retry_6 = AgentEventData::Transport(TransportEvent::new(
+        AgentEventKind::ModelAttemptRetrying,
+        EventPayload::encode(&json!({"model_call_index": 6})).map_err(|e| e.to_string())?,
+    ));
+    let _ = text.observe(&cut_turn);
+    let _ = text.observe(&cut_retry);
+    let _ = text.observe(&retry_6);
+    let _ = text.observe(&run_started_event());
+    if text.text("call-1").is_some() {
+        return Err("RunStarted left buffered text from previous turn".to_owned());
+    }
+    let turn_two = delta_event(1, "call-1", "turn-2");
+    let update = text
+        .observe(&turn_two)
+        .ok_or("missing update after RunStarted")?;
+    if update.text != "turn-2" || update.delta != Some("turn-2") {
+        return Err(format!("stored-log turn replay leaked text: {update:?}"));
+    }
+    let fresh_6 = delta_event(6, "msg_new", "fresh-6");
+    let retried = text
+        .observe(&fresh_6)
+        .ok_or("missing call-6 update after RunStarted")?;
+    if retried.key != "msg_new" || retried.delta != Some("fresh-6") {
+        return Err(format!(
+            "RunStarted left stale call retry state: {retried:?}"
+        ));
+    }
+    Ok(())
+}
+
 fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditParityStats), String> {
     let clock = Clock::new();
     let types_mutation = match mutation {
@@ -587,12 +792,19 @@ fn run_checks(seed: u64, mutation: AuditParityMutation) -> Result<(u64, AuditPar
         AuditParityMutation::RunNoticeAsError => {
             nanocode_types_core::sim::Mutation::RunNoticeAsError
         }
+        AuditParityMutation::AssistantTextKeepsStale => {
+            nanocode_types_core::sim::Mutation::AssistantTextKeepsStale
+        }
+        AuditParityMutation::AssistantTextIgnoresRunStart => {
+            nanocode_types_core::sim::Mutation::AssistantTextIgnoresRunStart
+        }
         _ => nanocode_types_core::sim::Mutation::None,
     };
     nanocode_types_core::sim::mutate(types_mutation);
     let result = host::entered(seed, &clock, || {
         let (mut digest, mut stats) = run_checks_inner(seed, &clock, mutation)?;
         check_run_event_decoding(&mut stats, &mut digest)?;
+        check_assistant_text_reset(&mut stats, &mut digest)?;
         Ok((digest, stats))
     });
     nanocode_types_core::sim::mutate(nanocode_types_core::sim::Mutation::None);
