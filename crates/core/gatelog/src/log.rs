@@ -1465,13 +1465,13 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             let mut queries = Vec::with_capacity(3);
             if write.cleared {
                 queries.push(SqlQuery {
-                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2",
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea",
                     params: vec![SqlParam::Bytes(&start), SqlParam::Bytes(&end)],
                 });
             }
             if !dropped_refs.is_empty() {
                 queries.push(SqlQuery {
-                    sql: "DELETE FROM mws_log_template WHERE digest = ANY($1)",
+                    sql: "DELETE FROM mws_log_template WHERE digest = ANY($1::bytea[])",
                     params: vec![SqlParam::BytesArray(&dropped_refs)],
                 });
             }
@@ -1547,7 +1547,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         if write.cleared {
             if let Some(gen_bytes) = generation.as_ref() {
                 final_queries.push(SqlQuery {
-                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2 AND substring(digest from $3::int for 4) <> $4",
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea AND substring(digest from $3::int for 4) <> $4::bytea",
                     params: vec![
                         SqlParam::Bytes(&range_start),
                         SqlParam::Bytes(&range_end),
@@ -1557,14 +1557,14 @@ impl<H: Sql + ?Sized> SqlGates<H> {
                 });
             } else {
                 final_queries.push(SqlQuery {
-                    sql: "DELETE FROM mws_log_template WHERE digest >= $1 AND digest < $2",
+                    sql: "DELETE FROM mws_log_template WHERE digest >= $1::bytea AND digest < $2::bytea",
                     params: vec![SqlParam::Bytes(&range_start), SqlParam::Bytes(&range_end)],
                 });
             }
         }
         if !dropped_refs.is_empty() {
             final_queries.push(SqlQuery {
-                sql: "DELETE FROM mws_log_template WHERE digest = ANY($1)",
+                sql: "DELETE FROM mws_log_template WHERE digest = ANY($1::bytea[])",
                 params: vec![SqlParam::BytesArray(&dropped_refs)],
             });
         }

@@ -521,12 +521,12 @@ pub mod gates {
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_store_sqlite::home_gates;
     #[cfg(not(nanocode_claude_only))]
-    pub use nanocode_backend_antigravity::AntigravityExtract;
-    pub use nanocode_backend_claude::durability::ClaudeExtract;
+    pub use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
+    pub use nanocode_backend_claude::durability::{ClaudeExtract, ClaudeFold};
     #[cfg(not(nanocode_claude_only))]
-    pub use nanocode_backend_codex::durability::CodexExtract;
+    pub use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
     #[cfg(not(nanocode_claude_only))]
-    pub use nanocode_backend_pi::PiExtract;
+    pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
 }

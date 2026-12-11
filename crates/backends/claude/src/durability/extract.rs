@@ -39,10 +39,25 @@ struct StatusOnly {
     success: bool,
 }
 
-fn decided_tag(tag: &str) -> Decided {
+#[derive(Deserialize)]
+struct CompactingBody {
+    retained: u32,
+}
+
+#[derive(Deserialize)]
+struct CompactingDecision {
+    compacting: CompactingBody,
+}
+
+fn compacting_retains_none(raw: &str) -> bool {
+    serde_json::from_str::<CompactingDecision>(raw)
+        .is_ok_and(|decision| decision.compacting.retained == 0)
+}
+
+fn decided_tag(tag: &str, raw: &str) -> Decided {
     if SESSION.contains(&tag) {
         Decided::Template
-    } else if COMPACTION.contains(&tag) {
+    } else if tag == "compacted" || (tag == "compacting" && compacting_retains_none(raw)) {
         Decided::Compaction
     } else {
         Decided::Turn
@@ -196,7 +211,7 @@ impl Extract for ClaudeExtract {
             && !rest.as_bytes()[..end].contains(&b'\\')
             && rest[end + 1..].trim().is_empty()
         {
-            return decided_tag(&rest[..end]);
+            return decided_tag(&rest[..end], raw);
         }
         if let Some(rest) = raw.strip_prefix('{') {
             let rest = rest.trim_start();
@@ -214,7 +229,7 @@ impl Extract for ClaudeExtract {
                     } else {
                         return Decided::Template;
                     }
-                    return decided_tag(tag);
+                    return decided_tag(tag, raw);
                 }
             }
         }
@@ -225,11 +240,15 @@ impl Extract for ClaudeExtract {
             }
             Ok(Tagged::Variant(_)) | Err(_) => return Decided::Template,
         };
-        decided_tag(&tag)
+        decided_tag(&tag, raw)
     }
 
     fn settled_call(&self, decision: &RawValue) -> Option<String> {
         self.messages.settled_call(decision)
+    }
+
+    fn clears_round(&self, decision: &RawValue) -> bool {
+        self.messages.clears_round(decision)
     }
 
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
@@ -338,5 +357,317 @@ impl Extract for ClaudeExtract {
             }
         }
         items
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_extract_decided_preserves_compacting_with_retained_messages() {
+        let extract = ClaudeExtract::new(vec!["Bash".to_owned()]);
+        let keep_some =
+            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 3}})).unwrap();
+        let keep_none =
+            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 0}})).unwrap();
+        let compacted =
+            serde_json::value::to_raw_value(&json!({"compacted": {"messages": []}})).unwrap();
+        let splice = serde_json::value::to_raw_value(
+            &json!({"splice": {"from": 0, "to": 2, "messages": []}}),
+        )
+        .unwrap();
+
+        assert_eq!(extract.decided(&keep_some), Decided::Turn);
+        assert_eq!(extract.decided(&keep_none), Decided::Compaction);
+        assert_eq!(extract.decided(&compacted), Decided::Compaction);
+        assert!(extract.clears_round(&splice));
+        assert!(!extract.clears_round(&keep_some));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn claude_fold_replays_compacting_retained_and_settled_or_spliced_tool_rounds() {
+        use std::sync::Arc;
+
+        use nanocode_durability_core::{
+            Decision, EffectResult, Fact, FactLog, Input, InputKind, Marker, ModelOut, Outcome,
+            StoredFact, TurnStatus, Value as FactValue, fold_facts,
+        };
+        use nanocode_gatelog::{AtRisk, Codec, MemoryGates, ThinkingRetention};
+        use nanocode_gates::{GateConfig, GateFacts, Policy, Tools, Window};
+        use nanocode_tool_host::effects::EffectClass;
+
+        use crate::durability::ClaudeFold;
+
+        struct TestTools;
+        impl Tools for TestTools {
+            fn effect(&self, _tool: &str) -> EffectClass {
+                EffectClass::None
+            }
+        }
+
+        fn raw(value: serde_json::Value) -> Box<RawValue> {
+            serde_json::value::to_raw_value(&value).unwrap()
+        }
+
+        fn inline(value: serde_json::Value) -> FactValue {
+            FactValue::Inline(raw(value))
+        }
+
+        fn template_decision() -> StoredFact {
+            Fact::Decision(Decision::Backend(raw(json!({
+                "template": {
+                    "request": {
+                        "model": "claude-sonnet-4-6",
+                        "max_tokens": 1024,
+                        "messages": []
+                    },
+                    "tool_result_tokens": 4000
+                }
+            }))))
+        }
+
+        fn prompt_input(turn: &str, text: &str) -> StoredFact {
+            Fact::Input(Input {
+                turn: turn.to_owned(),
+                kind: InputKind::Prompt,
+                value: inline(json!({"instruction": text})),
+                metadata: inline(json!({})),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            })
+        }
+
+        fn harness_input(turn: &str, decision: serde_json::Value) -> StoredFact {
+            Fact::Input(Input {
+                turn: turn.to_owned(),
+                kind: InputKind::Harness,
+                value: inline(decision),
+                metadata: inline(json!({})),
+                hand: None,
+                first: None,
+                session_id: None,
+                item_id: None,
+            })
+        }
+
+        fn model_out(turn: &str, response: serde_json::Value) -> StoredFact {
+            Fact::ModelOut(ModelOut {
+                turn: turn.to_owned(),
+                response: inline(response),
+                content: None,
+                duration_ns: None,
+                attempt: None,
+                time_to_first_event_ns: None,
+                time_to_first_output_ns: None,
+                replayed: false,
+            })
+        }
+
+        fn finished(turn: &str) -> StoredFact {
+            Fact::Marker(Marker::Status {
+                turn: turn.to_owned(),
+                status: TurnStatus::Finished {
+                    outcome: Outcome::Completed,
+                    result: raw(json!({})),
+                    last: 0,
+                    cost_usd: None,
+                },
+            })
+        }
+
+        let rt = nanocode_executor::Builder::new_multi_thread()
+            .worker_threads(2)
+            .build()
+            .unwrap();
+
+        rt.block_on(async {
+            let store = Arc::new(MemoryGates::new());
+            let config = || GateConfig {
+                store: Arc::clone(&store) as nanocode_gates::SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: AtRisk::default(),
+                    seen: Window::Turns(100),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(ClaudeExtract::new(vec!["Read".to_owned()])),
+                tools: Arc::new(TestTools),
+                workspace: None,
+            };
+
+            // 1. Compacting with retained > 0 must preserve earlier messages across reopen.
+            let s1 = "claude-compacting-retained";
+            let facts1 = vec![
+                template_decision(),
+                prompt_input("t1", "hello"),
+                Fact::Decision(Decision::Backend(raw(json!({"admitted": {"input": 0}})))),
+                model_out(
+                    "t1",
+                    json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                        "content": [{"type": "text", "text": "world"}]
+                    }),
+                ),
+                finished("t1"),
+                prompt_input("t2", "compact now"),
+                Fact::Decision(Decision::Backend(raw(json!({"admitted": {"input": 0}})))),
+                Fact::Decision(Decision::Backend(raw(json!({"compacting": {"retained": 1}})))),
+                model_out(
+                    "t2",
+                    json!({
+                        "id": "msg_2",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "end_turn",
+                        "usage": {"input_tokens": 20, "output_tokens": 10},
+                        "content": [{"type": "text", "text": "summary"}]
+                    }),
+                ),
+                finished("t2"),
+            ];
+            let pool = GateFacts::new(config());
+            let log = pool.log(s1);
+            log.claim().await.unwrap();
+            log.append(
+                0,
+                Box::new(move |_, sink| {
+                    let mut last = 0;
+                    for fact in facts1 {
+                        last = sink.append(fact)?;
+                    }
+                    Ok(last)
+                }),
+            )
+            .await
+            .unwrap();
+
+            let reopened = GateFacts::new(config()).log(s1);
+            let folded = fold_facts::<ClaudeFold>(reopened.as_ref()).await;
+            if let Err(err) = folded {
+                panic!("Compacting {{ retained: 1 }} should fold after reopen: {err}");
+            }
+
+            // 2. Rendered via InputKind::Harness + stale EffectResult must not fail replay.
+            let s2 = "claude-harness-rendered";
+            let facts2 = vec![
+                template_decision(),
+                prompt_input("t1", "read file"),
+                Fact::Decision(Decision::Backend(raw(json!({"admitted": {"input": 0}})))),
+                model_out(
+                    "t1",
+                    json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                        "content": [{"type": "tool_use", "id": "call_1", "name": "Read", "input": {"file_path": "/a"}}]
+                    }),
+                ),
+                harness_input(
+                    "t1",
+                    json!({"rendered": {"type": "tool_result", "tool_use_id": "call_1", "content": "ok"}}),
+                ),
+                Fact::EffectResult(EffectResult {
+                    call_id: "call_1".to_owned(),
+                    output: inline(json!({"output": "stale", "success": true})),
+                    duration_ns: None,
+                    status: None,
+                    tool: None,
+                    structured_result: None,
+                }),
+                finished("t1"),
+            ];
+            let pool2 = GateFacts::new(config());
+            let log2 = pool2.log(s2);
+            log2.claim().await.unwrap();
+            log2.append(
+                0,
+                Box::new(move |_, sink| {
+                    let mut last = 0;
+                    for fact in facts2 {
+                        last = sink.append(fact)?;
+                    }
+                    Ok(last)
+                }),
+            )
+            .await
+            .unwrap();
+
+            let reopened2 = GateFacts::new(config()).log(s2);
+            let folded2 = fold_facts::<ClaudeFold>(reopened2.as_ref()).await;
+            if let Err(err) = folded2 {
+                panic!("Harness rendered + stale EffectResult should fold after reopen: {err}");
+            }
+
+            // 3. Splice closing a tool round + stale EffectResult must not fail replay.
+            let s3 = "claude-splice-clears-round";
+            let facts3 = vec![
+                template_decision(),
+                prompt_input("t1", "read file"),
+                Fact::Decision(Decision::Backend(raw(json!({"admitted": {"input": 0}})))),
+                model_out(
+                    "t1",
+                    json!({
+                        "id": "msg_1",
+                        "type": "message",
+                        "role": "assistant",
+                        "model": "claude-sonnet-4-6",
+                        "stop_reason": "tool_use",
+                        "usage": {"input_tokens": 10, "output_tokens": 5},
+                        "content": [{"type": "tool_use", "id": "call_2", "name": "Read", "input": {"file_path": "/b"}}]
+                    }),
+                ),
+                Fact::Decision(Decision::Backend(raw(json!({
+                    "splice": {
+                        "from": 0,
+                        "to": 2,
+                        "messages": [{"role": "user", "content": [{"type": "text", "text": "replaced"}]}]
+                    }
+                })))),
+                Fact::EffectResult(EffectResult {
+                    call_id: "call_2".to_owned(),
+                    output: inline(json!({"output": "stale", "success": true})),
+                    duration_ns: None,
+                    status: None,
+                    tool: None,
+                    structured_result: None,
+                }),
+                finished("t1"),
+            ];
+            let pool3 = GateFacts::new(config());
+            let log3 = pool3.log(s3);
+            log3.claim().await.unwrap();
+            log3.append(
+                0,
+                Box::new(move |_, sink| {
+                    let mut last = 0;
+                    for fact in facts3 {
+                        last = sink.append(fact)?;
+                    }
+                    Ok(last)
+                }),
+            )
+            .await
+            .unwrap();
+
+            let reopened3 = GateFacts::new(config()).log(s3);
+            let folded3 = fold_facts::<ClaudeFold>(reopened3.as_ref()).await;
+            if let Err(err) = folded3 {
+                panic!("Splice + stale EffectResult should fold after reopen: {err}");
+            }
+        });
     }
 }

@@ -219,7 +219,7 @@ fn turn_facts(turn: u64, shape: &Shape, every: u64) -> Vec<(Writer, OwnedFact<se
     if every > 0 && turn > 0 && turn.is_multiple_of(every) {
         facts.push((
             Writer::Backend,
-            Fact::Decision(Decision::Backend(json!({"compacting": {"retained": 1}}))),
+            Fact::Decision(Decision::Backend(json!({"compacting": {"retained": 0}}))),
         ));
         facts.push((
             Writer::Backend,
