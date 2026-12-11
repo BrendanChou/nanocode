@@ -12,7 +12,7 @@ use nanocode_io::{AsyncRead, AsyncWrite, ReadBuf};
 use nanocode_sys::{AtomicBox, AtomicWaker};
 
 use crate::{
-    reactor::{Direction, Ready, Registration, shared},
+    reactor::{Direction, Ready, Registration},
     sys::AsRaw,
 };
 
@@ -28,10 +28,9 @@ pub struct Source<T: AsRaw> {
 
 impl<T: AsRaw> Source<T> {
     pub fn new(inner: T) -> io::Result<Self> {
-        let registration = shared()?.register(inner.as_raw_source())?;
         Ok(Self {
             inner: Some(inner),
-            registration,
+            registration: Registration::new(),
         })
     }
 
@@ -65,7 +64,9 @@ impl<T: AsRaw> Source<T> {
     ) -> Poll<io::Result<R>> {
         let inner = self.get_ref();
         self.registration
-            .poll_io(context, direction, || operation(inner))
+            .poll_io(context, inner.as_raw_source(), direction, || {
+                operation(inner)
+            })
     }
 
     pub fn try_io<R>(
@@ -74,15 +75,17 @@ impl<T: AsRaw> Source<T> {
         operation: impl FnOnce(&T) -> io::Result<R>,
     ) -> io::Result<R> {
         let inner = self.get_ref();
-        self.registration.try_io(direction, || operation(inner))
+        self.registration
+            .try_io(inner.as_raw_source(), direction, || operation(inner))
     }
 
     pub fn poll_ready(&self, context: &mut Context<'_>, direction: Direction) -> Poll<Ready> {
-        self.registration.io().poll_ready(context, direction)
+        self.registration
+            .poll_ready(context, self.get_ref().as_raw_source(), direction)
     }
 
     pub async fn ready(&self, direction: Direction) -> Ready {
-        self.registration.ready(direction).await
+        poll_fn(|context| self.poll_ready(context, direction)).await
     }
 
     pub fn clear(&self, ready: Ready) {

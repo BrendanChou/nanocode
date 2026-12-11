@@ -266,6 +266,10 @@ default_table='
 1 canary_executor_strands_refused canary --scenario executor --mutation strands_refused
 1 canary_executor_refuses_served canary --scenario executor --mutation refuses_served
 1 canary_executor_unchained_search canary:40 --scenario executor --mutation unchained_search
+1 canary_executor_stray_wake canary:1 --scenario executor --mutation stray_wake
+1 canary_executor_foreign_drive canary:40 --scenario executor --mutation foreign_drive
+1 canary_executor_unroused canary:40 --scenario executor --mutation unroused
+1 canary_executor_strands_blocked canary:40 --scenario executor --mutation strands_blocked
 8 board pass --scenario board
 2 board_twice pass --scenario board --twice
 1 board_pinned_squatted_ids pass --scenario board --seed 1795147396000000556

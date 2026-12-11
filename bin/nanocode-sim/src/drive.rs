@@ -1,6 +1,7 @@
 use std::{
     future::{Future, poll_fn},
     io::Write,
+    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use nanocode_executor::{Builder, Runtime, UnixStream, sim, yield_now};
+use nanocode_executor::{Builder, Runtime, Sleep, UnixStream, block_on_io, sim, yield_now};
 use nanocode_sync::{AtomicWaker, Slot};
 
 use crate::rng::Rng;
@@ -41,6 +42,10 @@ const ROUNDS_MAX: u64 = 64;
 const SPREAD_WORKERS_MIN: u64 = 2;
 const SPREAD_WORKERS_MAX: u64 = 8;
 const SPREAD_SETTLE: Duration = Duration::from_millis(10);
+const SHARD_WORKERS_MIN: u64 = 2;
+const SHARD_WORKERS_MAX: u64 = 8;
+const SHARD_NAP: Duration = Duration::from_millis(1);
+const SHARD_LATE: Duration = Duration::from_millis(5);
 
 #[derive(Clone, Copy, Debug)]
 pub struct Busy {
@@ -67,6 +72,247 @@ pub struct Spread {
     pub workers: u64,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct Shards {
+    pub workers: u64,
+}
+
+pub fn shards_of(rng: &mut Rng) -> Shards {
+    Shards {
+        workers: rng.range(SHARD_WORKERS_MIN, SHARD_WORKERS_MAX),
+    }
+}
+
+impl Shards {
+    pub fn describe(self) -> String {
+        format!("shards={}", self.workers)
+    }
+}
+
+struct Crossing {
+    readers: Vec<UnixStream>,
+    late: UnixStream,
+    go: Slot<nanocode_sync::oneshot::Receiver<()>>,
+    naps: Vec<Slot<Pin<Box<Sleep>>>>,
+    arrived: AtomicU64,
+    bound: AtomicU64,
+    gave_up: AtomicBool,
+}
+
+impl Crossing {
+    fn gather(&self, count: &AtomicU64, workers: u64) -> bool {
+        count.fetch_add(1, Ordering::SeqCst);
+        let started = Instant::now();
+        while count.load(Ordering::SeqCst) < workers {
+            if self.gave_up.load(Ordering::SeqCst) || started.elapsed() >= STALL {
+                self.gave_up.store(true, Ordering::SeqCst);
+                return false;
+            }
+            std::thread::yield_now();
+        }
+        true
+    }
+}
+
+fn drain(reader: &UnixStream) {
+    let mut buffer = [0_u8; 8];
+    while reader.try_read(&mut buffer).is_ok_and(|read| read > 0) {}
+}
+
+async fn cross(crossing: Arc<Crossing>, index: usize, workers: u64) -> Result<(), String> {
+    let count = crossing.readers.len();
+    if !crossing.gather(&crossing.arrived, workers) {
+        return Err(format!(
+            "{workers} tasks spawned onto {workers} idle workers never ran at once: queued work did not wake an idle worker"
+        ));
+    }
+    drain(&crossing.readers[index]);
+    if index == 0 {
+        drain(&crossing.late);
+    }
+    let mut nap = Box::pin(nanocode_executor::sleep(SHARD_NAP));
+    if poll_fn(|context| Poll::Ready(nap.as_mut().poll(context).is_ready())).await {
+        return Err("a timer fired before its deadline".to_owned());
+    }
+    crossing.naps[index].put(nap);
+    if !crossing.gather(&crossing.bound, workers) {
+        return Err("a task never bound its socket and timer".to_owned());
+    }
+    if index == 0 {
+        let go = crossing
+            .go
+            .take()
+            .ok_or_else(|| "the go signal was taken twice".to_owned())?;
+        let (done, finished) = nanocode_sync::oneshot::channel::<()>();
+        let helper = nanocode_executor::spawn(async move {
+            if go.await.is_ok() {
+                done.send(()).ok();
+            }
+        });
+        match block_on_io(nanocode_executor::timeout(STALL, crossing.late.readable())) {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => {
+                return Err(format!(
+                    "a socket on the blocked worker's shard failed: {error}"
+                ));
+            }
+            Err(_) => {
+                return Err(format!(
+                    "a socket on a worker blocked in block_on_io was not delivered within {STALL:?}"
+                ));
+            }
+        }
+        if block_on_io(nanocode_executor::timeout(STALL, finished)).is_err() {
+            return Err(format!(
+                "a task queued on a worker blocked in block_on_io did not run within {STALL:?}"
+            ));
+        }
+        helper
+            .await
+            .map_err(|error| format!("the helper task failed: {error}"))?;
+    }
+    let other = (index + 1) % count;
+    let nap = crossing.naps[other]
+        .take()
+        .ok_or_else(|| "a timer was taken twice".to_owned())?;
+    nap.await;
+    crossing.readers[other]
+        .readable()
+        .await
+        .map_err(|error| format!("a socket on another worker's shard failed: {error}"))?;
+    drain(&crossing.readers[other]);
+    Ok(())
+}
+
+struct Rescuing {
+    done: Arc<AtomicBool>,
+    rescuer: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Rescuing {
+    fn start() -> Self {
+        let done = Arc::new(AtomicBool::new(false));
+        let rescuer = {
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                while !done.load(Ordering::SeqCst) {
+                    sim::rescue();
+                    std::thread::sleep(WATCH);
+                }
+            })
+        };
+        Self {
+            done,
+            rescuer: Some(rescuer),
+        }
+    }
+}
+
+impl Drop for Rescuing {
+    fn drop(&mut self) {
+        self.done.store(true, Ordering::SeqCst);
+        if let Some(rescuer) = self.rescuer.take() {
+            rescuer.join().ok();
+        }
+    }
+}
+
+pub fn shards(plan: Shards) -> Result<(), String> {
+    let workers = usize::try_from(plan.workers).expect("a worker count fits in usize");
+    let mut writers = Vec::with_capacity(workers + 1);
+    let mut readers = Vec::with_capacity(workers);
+    for _ in 0..=workers {
+        let (reader, writer) = std::os::unix::net::UnixStream::pair().expect("a socket pair opens");
+        writer
+            .set_nonblocking(true)
+            .expect("a socket becomes nonblocking");
+        readers.push(UnixStream::from_std(reader).expect("a socket registers"));
+        writers.push(writer);
+    }
+    let late = readers
+        .pop()
+        .expect("one socket waits for the blocked worker");
+    let (go, went) = nanocode_sync::oneshot::channel::<()>();
+    let crossing = Arc::new(Crossing {
+        readers,
+        late,
+        go: Slot::new(Some(went)),
+        naps: (0..workers).map(|_| Slot::new(None)).collect(),
+        arrived: AtomicU64::new(0),
+        bound: AtomicU64::new(0),
+        gave_up: AtomicBool::new(false),
+    });
+    let runtime = Builder::new_multi_thread()
+        .worker_threads(workers)
+        .build()
+        .expect("a multi-thread runtime builds");
+    std::thread::sleep(SPREAD_SETTLE);
+    let writer = {
+        let crossing = Arc::clone(&crossing);
+        let writers: Vec<_> = writers
+            .iter()
+            .map(|writer| writer.try_clone().expect("a socket clones"))
+            .collect();
+        std::thread::spawn(move || {
+            let started = Instant::now();
+            while crossing.bound.load(Ordering::SeqCst) < plan.workers
+                && !crossing.gave_up.load(Ordering::SeqCst)
+                && started.elapsed() < STALL
+            {
+                std::thread::yield_now();
+            }
+            std::thread::sleep(SHARD_LATE);
+            go.send(()).ok();
+            for writer in &writers {
+                nudge(writer);
+            }
+        })
+    };
+    let spawned = Arc::clone(&crossing);
+    let spawner = runtime.spawn(async move {
+        let tasks: Vec<_> = (0..workers)
+            .map(|index| nanocode_executor::spawn(cross(Arc::clone(&spawned), index, plan.workers)))
+            .collect();
+        let mut outcome = Ok(());
+        for task in tasks {
+            let ended = task
+                .await
+                .map_err(|error| format!("a crossing task failed: {error}"))
+                .and_then(|ended| ended);
+            outcome = outcome.and(ended);
+        }
+        outcome
+    });
+    let crossed = match runtime.block_on(nanocode_executor::timeout(STALL, spawner)) {
+        Ok(Ok(crossed)) => crossed,
+        Ok(Err(error)) => Err(format!("the crossing spawner failed: {error}")),
+        Err(_) => Err(format!(
+            "{} workers did not finish crossing wakes within {STALL:?}: a wake reached the wrong shard or a blocked worker's shard went undriven",
+            plan.workers
+        )),
+    };
+    {
+        let _rescuing = crossed.is_err().then(Rescuing::start);
+        crossing.gave_up.store(true, Ordering::SeqCst);
+        drop(runtime);
+    }
+    writer.join().ok();
+    crossed?;
+    nudge(&writers[0]);
+    match block_on_io(nanocode_executor::timeout(
+        STALL,
+        crossing.readers[0].readable(),
+    )) {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(error)) => Err(format!(
+            "a socket on a dropped runtime's shard failed: {error}"
+        )),
+        Err(_) => Err(format!(
+            "a socket on a dropped runtime's shard was not driven within {STALL:?}"
+        )),
+    }
+}
+
 pub fn spread_of(rng: &mut Rng) -> Spread {
     Spread {
         workers: rng.range(SPREAD_WORKERS_MIN, SPREAD_WORKERS_MAX),
@@ -88,21 +334,69 @@ pub fn spread(plan: Spread) -> Result<(), String> {
     std::thread::sleep(SPREAD_SETTLE);
     let arrived = Arc::new(AtomicU64::new(0));
     let met = Arc::new(AtomicU64::new(0));
+    let together = Arc::new(AtomicU64::new(0));
+    let parked = Arc::new(AtomicU64::new(0));
+    let homed = Arc::new(AtomicU64::new(0));
     let gave_up = Arc::new(AtomicBool::new(false));
-    let (spawned_arrived, spawned_met, spawned_gave_up) =
-        (Arc::clone(&arrived), Arc::clone(&met), Arc::clone(&gave_up));
+    let tasks_total = plan.workers * plan.workers;
+    let (
+        spawned_arrived,
+        spawned_met,
+        spawned_together,
+        spawned_parked,
+        spawned_homed,
+        spawned_gave_up,
+    ) = (
+        Arc::clone(&arrived),
+        Arc::clone(&met),
+        Arc::clone(&together),
+        Arc::clone(&parked),
+        Arc::clone(&homed),
+        Arc::clone(&gave_up),
+    );
     let spawner = runtime.spawn(async move {
-        let tasks: Vec<_> = (0..plan.workers)
+        let (all_parked, parked_all) = nanocode_sync::oneshot::channel::<()>();
+        let all_parked = Arc::new(Slot::new(Some(all_parked)));
+        let (all_homed, homed_all) = nanocode_sync::oneshot::channel::<()>();
+        let all_homed = Arc::new(Slot::new(Some(all_homed)));
+        let mut doors = Vec::with_capacity(workers * workers);
+        let tasks: Vec<_> = (0..tasks_total)
             .map(|_| {
-                let (arrived, met, gave_up) = (
+                let (door, knocked) = nanocode_sync::oneshot::channel::<()>();
+                doors.push(door);
+                let (gate, opened) = nanocode_sync::oneshot::channel::<u64>();
+                let home = Arc::new(Slot::new(None));
+                let (arrived, met, parked, homed, gave_up, all_parked, all_homed, at) = (
                     Arc::clone(&spawned_arrived),
                     Arc::clone(&spawned_met),
+                    Arc::clone(&spawned_parked),
+                    Arc::clone(&spawned_homed),
                     Arc::clone(&spawned_gave_up),
+                    Arc::clone(&all_parked),
+                    Arc::clone(&all_homed),
+                    Arc::clone(&home),
                 );
-                nanocode_executor::spawn(async move {
+                let task = nanocode_executor::spawn(async move {
+                    if parked.fetch_add(1, Ordering::SeqCst) + 1 == tasks_total
+                        && let Some(all_parked) = all_parked.take()
+                    {
+                        all_parked.send(()).ok();
+                    }
+                    if knocked.await.is_err() {
+                        return;
+                    }
+                    at.put(std::thread::current().id());
+                    if homed.fetch_add(1, Ordering::SeqCst) + 1 == tasks_total
+                        && let Some(all_homed) = all_homed.take()
+                    {
+                        all_homed.send(()).ok();
+                    }
+                    let Ok(together) = opened.await else {
+                        return;
+                    };
                     arrived.fetch_add(1, Ordering::SeqCst);
                     let started = Instant::now();
-                    while arrived.load(Ordering::SeqCst) < plan.workers {
+                    while arrived.load(Ordering::SeqCst) < together {
                         if gave_up.load(Ordering::SeqCst) || started.elapsed() >= STALL {
                             gave_up.store(true, Ordering::SeqCst);
                             return;
@@ -110,21 +404,52 @@ pub fn spread(plan: Spread) -> Result<(), String> {
                         std::thread::yield_now();
                     }
                     met.fetch_add(1, Ordering::SeqCst);
-                })
+                });
+                (gate, home, task)
             })
             .collect();
-        for task in tasks {
+        parked_all.await.ok();
+        std::thread::spawn(move || {
+            for door in doors {
+                door.send(()).ok();
+            }
+        });
+        homed_all.await.ok();
+        nanocode_executor::sleep(SPREAD_SETTLE).await;
+        let here = std::thread::current().id();
+        let (near, far): (Vec<_>, Vec<_>) = tasks
+            .into_iter()
+            .partition(|(_, home, _)| home.take() == Some(here));
+        let count = u64::try_from(near.len()).expect("a task count fits in 64 bits");
+        spawned_together.store(count, Ordering::SeqCst);
+        let mut woken = Vec::with_capacity(near.len());
+        for (gate, _, task) in near {
+            gate.send(count).ok();
+            woken.push(task);
+        }
+        for task in woken {
+            task.await.expect("a spread task ends");
+        }
+        for (gate, _, task) in far {
+            drop(gate);
             task.await.expect("a spread task ends");
         }
     });
-    runtime.block_on(spawner).expect("the spread spawner ends");
-    let met = met.load(Ordering::SeqCst);
-    if met == plan.workers {
+    let spawned = runtime.block_on(nanocode_executor::timeout(STALL * 2, spawner));
+    drop(runtime);
+    if spawned.is_err() {
+        return Err(format!(
+            "the spread spawner did not finish within {:?}: queued work did not wake an idle worker",
+            STALL * 2
+        ));
+    }
+    let (met, together) = (met.load(Ordering::SeqCst), together.load(Ordering::SeqCst));
+    if met == together {
         Ok(())
     } else {
         Err(format!(
-            "only {met} of {} tasks spawned onto {} idle workers ran at once within {STALL:?}: queued work did not wake an idle worker",
-            plan.workers, plan.workers
+            "only {met} of {together} tasks woken together on one of {} workers ran at once within {STALL:?}: a worker that took queued work did not wake the next idle worker",
+            plan.workers
         ))
     }
 }
@@ -368,11 +693,6 @@ pub fn threads(plan: Threads) -> Threaded {
     let progress = Arc::new(AtomicU64::new(0));
     let sender_thread = Arc::new(Slot::new(None));
     let mut stalled = None;
-    let (door, doorbell) = std::os::unix::net::UnixStream::pair().expect("a socket pair opens");
-    doorbell
-        .set_nonblocking(true)
-        .expect("a socket becomes nonblocking");
-    let door = UnixStream::from_std(door).expect("a socket registers");
     std::thread::scope(|scope| {
         let _halt = Halt {
             inbox: Arc::clone(&inbox),
@@ -445,7 +765,7 @@ pub fn threads(plan: Threads) -> Threaded {
                     stop.store(true, Ordering::SeqCst);
                     inbox.ring();
                 }
-                nudge(&doorbell);
+                sim::rescue();
                 since = Instant::now();
             }
         }
@@ -463,13 +783,12 @@ pub fn threads(plan: Threads) -> Threaded {
                         "the spinning runtime did not shut down within {STALL:?}: a wake was lost"
                     ));
                 }
-                nudge(&doorbell);
+                sim::rescue();
                 since = Instant::now();
             }
         }
         spinner.join().expect("the spinner ends");
     });
-    drop(door);
     sim::pause_before_drive(Duration::ZERO);
     Threaded {
         received: progress.load(Ordering::SeqCst),
@@ -527,20 +846,17 @@ pub struct Slept {
     pub stalled: Option<String>,
 }
 
-/// Enters the reactor from a fresh detached thread, which takes the driver if it lies idle and
-/// hands it on when it leaves. Never from the watching thread itself: under stale_waiters the
-/// kick's own park can lose its wakeup, and a watcher parked there would hang the run.
+/// Wakes every reactor shard and turns each idle one once, so a driver released to no waiting
+/// thread is handed on. It never parks, so a watcher can call it from its own thread.
 fn kick() {
-    std::thread::spawn(|| {
-        runtime(false).block_on(nanocode_executor::sleep(WATCH));
-    });
+    sim::rescue();
 }
 
 /// Watches one executor seed from its own thread. A seed that runs past GUARD_STALL has a
 /// runtime parked for the reactor's driver that nobody will wake (a mutation such as
 /// stale_waiters lost its wakeup outside a watched phase). Once a STALL from then on, the guard
-/// starts a detached thread that takes the idle driver and hands it on when it exits, until the
-/// seed finishes; the seed then fails instead of hanging its run.
+/// kicks every reactor shard until the seed finishes; the seed then fails instead of hanging its
+/// run.
 pub struct Guard {
     done: Arc<AtomicBool>,
     watcher: Option<std::thread::JoinHandle<Option<String>>>,
@@ -611,7 +927,6 @@ pub fn sleepers(plan: &Sleepers) -> Slept {
                 let arrived = Arc::clone(&arrived);
                 let gave_up = Arc::clone(&gave_up);
                 scope.spawn(move || {
-                    let runtime = runtime(false);
                     let count = u64::try_from(naps.len()).expect("a nap count fits in 64 bits");
                     for round in 0..rounds {
                         if gave_up.load(Ordering::SeqCst) {
@@ -621,7 +936,7 @@ pub fn sleepers(plan: &Sleepers) -> Slept {
                             usize::try_from(count * round / rounds).expect("a nap index fits");
                         let end = usize::try_from(count * (round + 1) / rounds)
                             .expect("a nap index fits");
-                        runtime.block_on(async {
+                        block_on_io(async {
                             for nap in &naps[start..end] {
                                 nanocode_executor::sleep(Duration::from_micros(*nap)).await;
                                 progress.fetch_add(1, Ordering::SeqCst);

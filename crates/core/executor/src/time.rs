@@ -6,7 +6,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::reactor::{Armed, shared};
+use crate::reactor::{Armed, home};
 
 const FAR_FUTURE: Duration = Duration::from_secs(86_400 * 365 * 30);
 
@@ -93,7 +93,7 @@ impl Future for Sleep {
                         sleep.arming = Arming::Fired;
                         return Poll::Ready(());
                     }
-                    let armed = match shared().and_then(|reactor| reactor.arm(sleep.deadline)) {
+                    let armed = match home().and_then(|reactor| reactor.arm(sleep.deadline)) {
                         Ok(armed) => armed,
                         Err(error) => panic!("a timer could not reach the reactor: {error}"),
                     };

@@ -1,4 +1,5 @@
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     io,
     sync::{
@@ -11,7 +12,7 @@ use std::{
 };
 
 use nanocode_sys::{
-    AtomicBox, AtomicWaker,
+    AtomicBox, AtomicStatic, AtomicWaker,
     queue::{Consumer, Pop, Queue},
 };
 
@@ -235,23 +236,131 @@ pub struct Reactor {
     drivers: AtomicUsize,
     fallback_driving: AtomicBool,
     fallback: OnceLock<Thread>,
-    caller_prefers: AtomicBool,
     next_token: AtomicU64,
     next_wake_ns: AtomicU64,
     origin: Instant,
+    next: AtomicStatic<Self>,
 }
 
-static REACTOR: OnceLock<Result<Reactor, String>> = OnceLock::new();
+struct Reactors {
+    shared: &'static Reactor,
+    all: AtomicStatic<Reactor>,
+    free: Queue<&'static Reactor>,
+    taker: AtomicBox<Consumer>,
+}
 
-pub fn shared() -> io::Result<&'static Reactor> {
-    REACTOR
-        .get_or_init(start)
+static REACTORS: OnceLock<Result<Reactors, String>> = OnceLock::new();
+
+thread_local! {
+    static HOME: Cell<Option<&'static Reactor>> = const { Cell::new(None) };
+}
+
+fn reactors() -> io::Result<&'static Reactors> {
+    REACTORS
+        .get_or_init(|| {
+            let reactors = Reactors {
+                shared: started()
+                    .map_err(|error| format!("the reactor's poller failed: {error}"))?,
+                all: AtomicStatic::empty(),
+                free: Queue::new(),
+                taker: AtomicBox::empty(),
+            };
+            reactors.enlist(reactors.shared);
+            Ok(reactors)
+        })
         .as_ref()
         .map_err(|message| io::Error::other(message.clone()))
 }
 
-fn start() -> Result<Reactor, String> {
-    let poller = Poller::new().map_err(|error| format!("the reactor's poller failed: {error}"))?;
+fn started() -> io::Result<&'static Reactor> {
+    start().map(|reactor| &*Box::leak(Box::new(reactor)))
+}
+
+impl Reactors {
+    fn enlist(&self, reactor: &'static Reactor) {
+        loop {
+            let head = self.all.load();
+            reactor.next.store(head);
+            if self.all.compare_exchange(head, Some(reactor)).is_ok() {
+                return;
+            }
+        }
+    }
+
+    fn reused(&self) -> Option<&'static Reactor> {
+        let mut consumer = self
+            .taker
+            .take()
+            .or_else(|| self.free.consumer().map(Box::new))?;
+        let reused = loop {
+            match self.free.pop(&mut consumer) {
+                Pop::Value(reactor) => break Some(reactor),
+                Pop::Pushing => std::hint::spin_loop(),
+                Pop::Empty => break None,
+            }
+        };
+        self.taker.store(Some(consumer));
+        reused
+    }
+
+    fn each(&self, mut visit: impl FnMut(&'static Reactor)) {
+        let mut next = self.all.load();
+        while let Some(reactor) = next {
+            visit(reactor);
+            next = reactor.next.load();
+        }
+    }
+}
+
+pub fn shared() -> io::Result<&'static Reactor> {
+    reactors().map(|reactors| reactors.shared)
+}
+
+pub fn home() -> io::Result<&'static Reactor> {
+    HOME.with(Cell::get).map_or_else(shared, Ok)
+}
+
+pub fn lease() -> io::Result<&'static Reactor> {
+    let reactors = reactors()?;
+    if let Some(reactor) = reactors.reused() {
+        return Ok(reactor);
+    }
+    let reactor = started()?;
+    reactors.enlist(reactor);
+    Ok(reactor)
+}
+
+pub fn give_back(reactor: &'static Reactor) {
+    if let Ok(reactors) = reactors() {
+        reactors.free.push(reactor);
+    }
+}
+
+pub fn rescue() {
+    if let Ok(reactors) = reactors() {
+        reactors.each(|reactor| {
+            reactor.wake();
+            reactor.try_turn(Some(Duration::ZERO), || false, || {});
+        });
+    }
+}
+
+pub struct Home(Option<&'static Reactor>);
+
+impl Home {
+    pub fn enter(reactor: &'static Reactor) -> Self {
+        Self(HOME.with(|home| home.replace(Some(reactor))))
+    }
+}
+
+impl Drop for Home {
+    fn drop(&mut self) {
+        HOME.with(|home| home.set(self.0));
+    }
+}
+
+fn start() -> io::Result<Reactor> {
+    let poller = Poller::new()?;
     let driver = Driver {
         consumer: None,
         sources: BTreeMap::new(),
@@ -269,10 +378,10 @@ fn start() -> Result<Reactor, String> {
         drivers: AtomicUsize::new(0),
         fallback_driving: AtomicBool::new(false),
         fallback: OnceLock::new(),
-        caller_prefers: AtomicBool::new(false),
         next_token: AtomicU64::new(0),
         next_wake_ns: AtomicU64::new(AWAKE),
         origin: Instant::now(),
+        next: AtomicStatic::empty(),
     })
 }
 
@@ -382,17 +491,6 @@ impl Reactor {
 
     pub fn wake(&self) {
         let _ = self.poller.wake();
-    }
-
-    pub fn set_caller_prefers(&self, prefer: bool) {
-        self.caller_prefers.store(prefer, Ordering::SeqCst);
-        if prefer {
-            self.wake();
-        }
-    }
-
-    pub fn caller_prefers(&self) -> bool {
-        self.caller_prefers.load(Ordering::SeqCst)
     }
 
     fn release(&self, driver: Box<Driver>) {
@@ -546,20 +644,18 @@ impl Reactor {
         driver.fire(Instant::now());
     }
 
-    pub fn register(&'static self, fd: Raw<'_>) -> io::Result<Registration> {
+    fn register(&'static self, fd: Raw<'_>, io: &Arc<Io>) -> io::Result<Bound> {
         let token = self.token();
-        let io = Arc::new(Io::new());
-        self.commands.push(Command::Add(token, io.clone()));
-        let registration = Registration {
+        self.commands.push(Command::Add(token, Arc::clone(io)));
+        let registered = self.driven().and_then(|()| self.poller.register(fd, token));
+        if let Err(error) = registered {
+            self.commands.push(Command::Remove(token));
+            return Err(error);
+        }
+        Ok(Bound {
             reactor: self,
             token,
-            io,
-            #[cfg(windows)]
-            retry: [AtomicBox::empty(), AtomicBox::empty()],
-        };
-        self.driven()?;
-        self.poller.register(fd, token)?;
-        Ok(registration)
+        })
     }
 
     pub fn arm(&'static self, deadline: Instant) -> io::Result<Armed> {
@@ -585,9 +681,13 @@ impl Reactor {
     }
 }
 
-pub struct Registration {
+struct Bound {
     reactor: &'static Reactor,
     token: u64,
+}
+
+pub struct Registration {
+    bound: OnceLock<Result<Bound, Arc<io::Error>>>,
     io: Arc<Io>,
     #[cfg(windows)]
     retry: [AtomicBox<Armed>; 2],
@@ -595,24 +695,63 @@ pub struct Registration {
 
 impl Registration {
     #[must_use]
-    pub fn io(&self) -> &Io {
-        &self.io
+    pub fn new() -> Self {
+        Self {
+            bound: OnceLock::new(),
+            io: Arc::new(Io::new()),
+            #[cfg(windows)]
+            retry: [AtomicBox::empty(), AtomicBox::empty()],
+        }
+    }
+
+    pub fn poll_ready(
+        &self,
+        context: &mut Context<'_>,
+        fd: Raw<'_>,
+        direction: Direction,
+    ) -> Poll<Ready> {
+        match self.bind(fd) {
+            Ok(_) => self.io.poll_ready(context, direction),
+            Err(_) => Poll::Ready(Ready {
+                word: ERROR,
+                direction,
+            }),
+        }
+    }
+
+    fn bind(&self, fd: Raw<'_>) -> io::Result<&Bound> {
+        self.bound
+            .get_or_init(|| {
+                home()
+                    .and_then(|reactor| reactor.register(fd, &self.io))
+                    .map_err(Arc::new)
+            })
+            .as_ref()
+            .map_err(|error| io::Error::new(error.kind(), Arc::clone(error)))
     }
 
     pub fn deregister(&self, fd: Raw<'_>) -> io::Result<()> {
-        self.reactor.poller.deregister(fd)
+        match self.bound.get() {
+            Some(Ok(bound)) => bound.reactor.poller.deregister(fd),
+            Some(Err(_)) | None => Ok(()),
+        }
     }
 
     #[cfg(windows)]
     pub fn poll_io<R>(
         &self,
         context: &mut Context<'_>,
+        fd: Raw<'_>,
         direction: Direction,
         mut operation: impl FnMut() -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
+        let bound = match self.bind(fd) {
+            Ok(bound) => bound,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
         match operation() {
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                let armed = match self.reactor.arm(Instant::now() + POLL_RETRY) {
+                let armed = match bound.reactor.arm(Instant::now() + POLL_RETRY) {
                     Ok(armed) => armed,
                     Err(error) => return Poll::Ready(Err(error)),
                 };
@@ -633,9 +772,11 @@ impl Registration {
     #[cfg(windows)]
     pub fn try_io<R>(
         &self,
+        fd: Raw<'_>,
         _direction: Direction,
         operation: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
+        self.bind(fd)?;
         operation()
     }
 
@@ -643,9 +784,13 @@ impl Registration {
     pub fn poll_io<R>(
         &self,
         context: &mut Context<'_>,
+        fd: Raw<'_>,
         direction: Direction,
         mut operation: impl FnMut() -> io::Result<R>,
     ) -> Poll<io::Result<R>> {
+        if let Err(error) = self.bind(fd) {
+            return Poll::Ready(Err(error));
+        }
         loop {
             let Poll::Ready(ready) = self.io.poll_ready(context, direction) else {
                 return Poll::Pending;
@@ -660,9 +805,11 @@ impl Registration {
     #[cfg(unix)]
     pub fn try_io<R>(
         &self,
+        fd: Raw<'_>,
         direction: Direction,
         operation: impl FnOnce() -> io::Result<R>,
     ) -> io::Result<R> {
+        self.bind(fd)?;
         let Some(ready) = self.io.ready(direction) else {
             return Err(io::ErrorKind::WouldBlock.into());
         };
@@ -675,18 +822,22 @@ impl Registration {
         result
     }
 
-    pub async fn ready(&self, direction: Direction) -> Ready {
-        std::future::poll_fn(|context| self.io.poll_ready(context, direction)).await
-    }
-
     pub fn clear(&self, ready: Ready) {
         self.io.clear(ready);
     }
 }
 
+impl Default for Registration {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Drop for Registration {
     fn drop(&mut self) {
-        self.reactor.commands.push(Command::Remove(self.token));
+        if let Some(Ok(bound)) = self.bound.get() {
+            bound.reactor.commands.push(Command::Remove(bound.token));
+        }
     }
 }
 
