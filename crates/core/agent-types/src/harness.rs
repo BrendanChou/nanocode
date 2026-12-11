@@ -288,7 +288,8 @@ impl ModelSelection {
                         model.default_thinking(),
                         matches!(
                             model,
-                            Model::Astra62
+                            Model::Astra63
+                                | Model::Astra62
                                 | Model::Sol62
                                 | Model::Astra
                                 | Model::Sol
@@ -299,7 +300,11 @@ impl ModelSelection {
                         matches!(transport, ModelTransport::Native)
                             && matches!(
                                 model,
-                                Model::Astra62 | Model::Sol62 | Model::Astra | Model::Sol
+                                Model::Astra63
+                                    | Model::Astra62
+                                    | Model::Sol62
+                                    | Model::Astra
+                                    | Model::Sol
                             ),
                         model.supports_reasoning_mode(ReasoningMode::Pro),
                     )
@@ -667,6 +672,7 @@ fn display_name(model: &ModelSelection) -> &'static str {
         (Some(Model::Sol), _, _) => "GPT-6.1 Sol",
         (Some(Model::Terra), _, _) => "GPT-6.1 Terra",
         (Some(Model::Luna), _, _) => "GPT-6 Luna",
+        (Some(Model::Astra63), _, _) => "GPT-6.3 Astra",
         (Some(Model::Astra62), _, _) => "GPT-6.2 Astra",
         (Some(Model::Astra), _, _) => "GPT-6 Astra",
         (Some(Model::Glm53), _, _) => "GLM-5.3",

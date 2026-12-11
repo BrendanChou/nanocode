@@ -12,6 +12,7 @@ mod prefix;
 mod retry;
 mod steers;
 mod streak;
+mod subscription;
 mod workspace;
 
 use std::{
@@ -122,10 +123,11 @@ pub enum AntigravityMutation {
     CancelAdmissionSkipsAttempt,
     RetryHintKept,
     ModelRetriesKeepsStale,
+    NeonAliasUnresolved,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 56] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -181,6 +183,7 @@ impl AntigravityMutation {
         Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
+        Self::NeonAliasUnresolved,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -246,6 +249,7 @@ impl AntigravityMutation {
             Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
+            Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
         }
     }
 
@@ -290,7 +294,8 @@ impl AntigravityMutation {
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::CodeModeReminded => Production::CodeModeReminded,
             Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
-            Self::RetryHintKept
+            Self::NeonAliasUnresolved
+            | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::Gemini4OffersNone
             | Self::Gemini4DefaultsHigh
@@ -321,6 +326,9 @@ impl AntigravityMutation {
         match self {
             Self::RetryHintKept => {
                 nanocode_backend_antigravity_client::sim::Mutation::RetryHintKept
+            }
+            Self::NeonAliasUnresolved => {
+                nanocode_backend_antigravity_client::sim::Mutation::NeonAliasUnresolved
             }
             _ => nanocode_backend_antigravity_client::sim::Mutation::None,
         }
@@ -391,7 +399,8 @@ impl AntigravityMutation {
             | Self::CodeModeReminded
             | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
-            | Self::ModelRetriesKeepsStale => Types::None,
+            | Self::ModelRetriesKeepsStale
+            | Self::NeonAliasUnresolved => Types::None,
         }
     }
 
@@ -1503,6 +1512,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     wrong.extend(check_pricing());
+    wrong.extend(subscription::simulate(seed));
     nanocode_backend_antigravity::sim::mutate(Production::None);
     nanocode_backend_antigravity_client::sim::mutate(
         nanocode_backend_antigravity_client::sim::Mutation::None,

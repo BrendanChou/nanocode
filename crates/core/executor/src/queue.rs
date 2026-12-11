@@ -66,6 +66,16 @@ impl<T> Shared<T> {
         }
     }
 
+    pub(crate) fn try_pop(&self) -> Option<T> {
+        if self.len() == 0 {
+            return None;
+        }
+        let mut consumer = self.hold()?;
+        let value = self.pop_held(&mut consumer);
+        self.give_back(consumer);
+        value
+    }
+
     pub(crate) fn try_drain(&self) -> Vec<T> {
         let mut drained = Vec::new();
         if let Some(mut consumer) = self.hold() {

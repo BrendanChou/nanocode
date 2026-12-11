@@ -397,8 +397,13 @@ fn failure(error: &NanocodeError) -> Option<super::backend::TurnEnding> {
         | NanocodeError::TurnStopped
         | NanocodeError::ExecutionPolicyOwnerStopped => None,
         error
-            if error.execution_policy_disposition()
-                == Some(crate::ExecutionPolicyDisposition::Retry) =>
+            if matches!(
+                error.execution_policy_disposition(),
+                Some(
+                    crate::ExecutionPolicyDisposition::Retry
+                        | crate::ExecutionPolicyDisposition::Reopen
+                )
+            ) =>
         {
             None
         }

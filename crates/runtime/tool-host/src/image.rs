@@ -43,6 +43,11 @@ impl ImageHistory {
         self.inlined
     }
 
+    #[must_use]
+    pub const fn has_blob_store(&self) -> bool {
+        self.blobs.is_some()
+    }
+
     pub async fn inline(&self, url: &str) -> Result<Option<String>, StoreError> {
         let Some(blob) = BlobUrl::parse(url) else {
             return Ok(None);

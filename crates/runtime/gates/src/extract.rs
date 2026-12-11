@@ -104,6 +104,10 @@ pub trait Extract: Send + Sync {
         None
     }
 
+    fn clears_round(&self, _decision: &RawValue) -> bool {
+        false
+    }
+
     /// Transcript items from a spliced harness decision (migration seed).
     fn spliced(&self, _decision: &RawValue) -> Vec<serde_json::Value> {
         Vec::new()
@@ -697,21 +701,31 @@ impl Extract for Messages {
     }
 
     fn decided(&self, decision: &RawValue) -> Decided {
-        let tag = match serde_json::from_str::<Value>(decision.get()) {
-            Ok(Value::String(tag)) => tag,
-            Ok(Value::Object(tagged)) if tagged.len() == 1 => tagged
-                .into_iter()
-                .next()
-                .map(|(tag, _)| tag)
-                .unwrap_or_default(),
-            _ => return Decided::Template,
-        };
-        if tag == COMPACTING {
-            Decided::Compaction
-        } else if TURN_DECISIONS.contains(&tag.as_str()) {
-            Decided::Turn
-        } else {
-            Decided::Template
+        match serde_json::from_str::<Value>(decision.get()) {
+            Ok(Value::String(tag)) => {
+                if TURN_DECISIONS.contains(&tag.as_str()) {
+                    Decided::Turn
+                } else {
+                    Decided::Template
+                }
+            }
+            Ok(Value::Object(tagged)) if tagged.len() == 1 => {
+                let Some((tag, body)) = tagged.into_iter().next() else {
+                    return Decided::Template;
+                };
+                if tag == COMPACTING {
+                    if body.get("retained").and_then(Value::as_u64) == Some(0) {
+                        Decided::Compaction
+                    } else {
+                        Decided::Turn
+                    }
+                } else if TURN_DECISIONS.contains(&tag.as_str()) {
+                    Decided::Turn
+                } else {
+                    Decided::Template
+                }
+            }
+            _ => Decided::Template,
         }
     }
 
@@ -725,6 +739,13 @@ impl Extract for Messages {
             .get("tool_use_id")
             .and_then(Value::as_str)
             .map(str::to_owned)
+    }
+
+    fn clears_round(&self, decision: &RawValue) -> bool {
+        let Ok(value) = serde_json::from_str::<Value>(decision.get()) else {
+            return false;
+        };
+        value.get("splice").is_some()
     }
 
     fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
@@ -825,5 +846,28 @@ mod tests {
         let legacy = extract.response(&legacy_blocks).unwrap();
         let legacy_parsed: Value = serde_json::from_str(legacy.get()).unwrap();
         assert_eq!(legacy_parsed["usage"]["input_tokens"], 12);
+    }
+
+    #[test]
+    fn messages_decided_only_compacts_when_retained_is_zero_and_splice_clears_round() {
+        let extract = Messages::new(vec![]);
+        let keep_some =
+            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 2}})).unwrap();
+        let keep_none =
+            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 0}})).unwrap();
+        let splice = serde_json::value::to_raw_value(
+            &json!({"splice": {"from": 0, "to": 1, "messages": []}}),
+        )
+        .unwrap();
+        let rendered = serde_json::value::to_raw_value(
+            &json!({"rendered": {"type": "tool_result", "tool_use_id": "call_1"}}),
+        )
+        .unwrap();
+
+        assert_eq!(extract.decided(&keep_some), Decided::Turn);
+        assert_eq!(extract.decided(&keep_none), Decided::Compaction);
+        assert!(extract.clears_round(&splice));
+        assert!(!extract.clears_round(&rendered));
+        assert_eq!(extract.settled_call(&rendered).as_deref(), Some("call_1"));
     }
 }

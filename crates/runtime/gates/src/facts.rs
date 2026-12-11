@@ -152,6 +152,17 @@ impl FactState {
             && self.compacted.is_none()
     }
 
+    pub(crate) fn clear_latest_round(&mut self) {
+        let Some(latest) = self.calls.checked_sub(1) else {
+            return;
+        };
+        for &(call, block) in self.uses.values() {
+            if call == latest {
+                self.resulted.insert((call, block));
+            }
+        }
+    }
+
     pub(crate) fn closed(&mut self) {
         self.turn.clear();
         self.calls = 0;
@@ -693,6 +704,17 @@ impl GateSession {
     ) -> Result<(), GatesError> {
         match fact {
             Fact::Input(input) => {
+                if matches!(input.kind, InputKind::Harness) {
+                    if let Some(id) = extract.settled_call(&input.value)
+                        && let Some(at) = self.facts.uses.get(&id).copied()
+                    {
+                        self.facts.resulted.insert(at);
+                        keys.remove_if(&id, |_| true);
+                    }
+                    if extract.clears_round(&input.value) {
+                        self.facts.clear_latest_round();
+                    }
+                }
                 let framed = framed(&input, self.facts.unkeyed);
                 if !framed.keyed {
                     self.facts.unkeyed += 1;
@@ -773,6 +795,15 @@ impl GateSession {
                         self.template(digest, body.get().as_bytes()).await?;
                     }
                     Decided::Turn => {
+                        if let Some(id) = extract.settled_call(&body)
+                            && let Some(at) = self.facts.uses.get(&id).copied()
+                        {
+                            self.facts.resulted.insert(at);
+                            keys.remove_if(&id, |_| true);
+                        }
+                        if extract.clears_round(&body) {
+                            self.facts.clear_latest_round();
+                        }
                         let digest = hash(body.get().as_bytes());
                         self.decision(digest, body.get().as_bytes()).await?;
                     }
@@ -1847,7 +1878,8 @@ impl GateFactLog {
 
     pub fn note_running(&self, turn: &str) {
         if !self.running.read(|running| running.contains(turn)) {
-            self.running.update(|running| running.insert(turn.to_owned()));
+            self.running
+                .update(|running| running.insert(turn.to_owned()));
         }
     }
 
@@ -2500,6 +2532,22 @@ impl GateFacts {
     pub const fn pin_model_boundaries(mut self) -> Self {
         self.pins = true;
         self
+    }
+
+    pub async fn reopen(&self, state: &str) -> Result<bool, GatesError> {
+        let Some(log) = self.logs.get(state) else {
+            return Ok(false);
+        };
+        let Some(task) = log.task.get() else {
+            return Ok(false);
+        };
+        match task.fenced().await {
+            Ok(None) => return Ok(false),
+            Ok(Some(_)) | Err(GatesError::Stopped) => {}
+            Err(error) => return Err(error),
+        }
+        self.logs.remove_if(state, |kept| Arc::ptr_eq(kept, &log));
+        Ok(true)
     }
 
     #[must_use]

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nanocode::antigravity::GoogleBuilder;
+use nanocode::antigravity::{AntigravityHarness, DEFAULT_MODEL, FAMILY, GoogleBuilder};
 use nanocode::pi::PiBuilder;
 use nanocode::{
     ClaudeHarness, ClaudeModel, CodexHarness, Model, ModelSelection, Nanocode, OpenAi, Runner,
@@ -98,7 +98,7 @@ pub fn follows_harness(
     family: &nanocode::HarnessFamily,
 ) -> bool {
     match route {
-        Route::Native if model.family().as_str() == nanocode::antigravity::FAMILY => false,
+        Route::Native if model.family().as_str() == FAMILY || family.as_str() == FAMILY => false,
         Route::Native if family.as_str() == nanocode::pi::FAMILY => true,
         Route::Native if *family == nanocode::HarnessFamily::Claude && model.is_openai_model() => {
             CrossProvider::openai().is_some()
@@ -120,7 +120,8 @@ pub fn follows_harness(
 }
 
 fn native_model(model: &ModelSelection) -> bool {
-    model.as_str().parse::<ClaudeModel>().is_ok()
+    model.family().as_str() == FAMILY
+        || model.as_str().parse::<ClaudeModel>().is_ok()
         || Model::known(model.as_str()).is_some_and(|known| Model::ALL.contains(&known))
 }
 
@@ -461,6 +462,9 @@ impl ModelClients {
     }
 
     pub fn parse_model(&self, value: &str) -> Result<ModelSelection> {
+        if value.trim().eq_ignore_ascii_case(DEFAULT_MODEL) {
+            return Ok(AntigravityHarness::selection(DEFAULT_MODEL));
+        }
         let listed = self.listed_model(value);
         let decided = self.codex_models().is_none_or(|served| served.is_ok())
             || (self.unlisted == Some(nanocode::HarnessFamily::Codex)
@@ -546,7 +550,7 @@ pub struct HostConfig {
     pub runners: Vec<Runner>,
     pub runner_servers: Vec<RunnerServerConfig>,
     pub gateway: Option<Gateway>,
-    pub google: nanocode::antigravity::GoogleConfig,
+    pub google: crate::cli::GoogleArgs,
     pub clients: ModelClients,
     pub headless: bool,
     pub cyber_access_program: Option<nanocode::codex::CyberAccessProgram>,
@@ -1062,7 +1066,16 @@ impl Host {
         if let Some(tokens) = config.context_window {
             pi = pi.context_window_tokens(tokens);
         }
-        let google = nanocode::antigravity::AntigravityHarness::from(config.google.clone())
+        let google_args = config.google.clone();
+        let google = AntigravityHarness::new()
+            .resolve_google(move || {
+                let args = google_args.clone();
+                Box::pin(async move {
+                    args.resolved_config()
+                        .await
+                        .map_err(nanocode::NanocodeError::InvalidRequest)
+                })
+            })
             .direct_subagents(config.subagents == Subagents::AllModels);
         let mut builder = Nanocode::builder()
             .openai(codex)
@@ -1330,11 +1343,9 @@ fn family_extract(
         family if *family == nanocode::HarnessFamily::Claude => Some(std::sync::Arc::new(
             nanocode::gates::ClaudeExtract::new(Vec::new()),
         )),
-        family if *family == nanocode::HarnessFamily::new(nanocode::antigravity::FAMILY) => {
-            Some(std::sync::Arc::new(
-                nanocode::gates::AntigravityExtract::new(Vec::new()),
-            ))
-        }
+        family if family.as_str() == FAMILY => Some(std::sync::Arc::new(
+            nanocode::gates::AntigravityExtract::new(Vec::new()),
+        )),
         _ => None,
     }
 }

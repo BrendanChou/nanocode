@@ -47,7 +47,9 @@ pub use peer::{
     PeerStatReply, PeerTransport, base64_decode, base64_encode, constant_time_eq, copy_between,
     hex_encode, parse_copy_request, random_token,
 };
-pub use wire::{WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire};
+pub use wire::{
+    WIRE_CHUNK_BYTES_MAX, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, negotiate_wire,
+};
 
 #[cfg(not(target_family = "wasm"))]
 pub use queue::{

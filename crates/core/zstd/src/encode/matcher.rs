@@ -558,7 +558,7 @@ impl Matcher {
     }
 
     fn lazy(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
-        const MAX_DEPTH: usize = 16;
+        const MAX_DEPTH: usize = 8;
         let data = &data[..end];
         let mut anchor = start;
         let mut position = start;
@@ -668,7 +668,7 @@ impl Matcher {
                 continue;
             }
             let mut match_pos = position;
-            while match_pos < limit && len < 64 {
+            while match_pos < limit && len < 16 {
                 let (len2, off2) = find_best(
                     match_pos + 1,
                     head,

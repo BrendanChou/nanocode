@@ -307,6 +307,7 @@ impl ResponsesGateway {
                 | Model::Sol
                 | Model::Terra
                 | Model::Luna
+                | Model::Astra63
                 | Model::Astra62
                 | Model::Astra
                 | Model::DaybreakBlue

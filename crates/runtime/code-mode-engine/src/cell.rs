@@ -22,8 +22,8 @@ use nanocode_tool_contracts::ToolOutputContent;
 use crate::journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
 use crate::setup::{
-    CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT,
-    SETTLE, SETTLED, STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
+    CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED,
+    STORE, SYNC_TOOL, TEXT, TOOL, VALUE, YIELD,
 };
 
 pub enum RuntimeEvent {
@@ -701,9 +701,10 @@ impl ExecutionState {
     pub(crate) fn host_call(&mut self, call: &HostCall<'_>) -> Result<Reply<'_>, Throw> {
         match call.fn_id() {
             TOOL => {
-                let name = call.arg(0).as_str().ok_or_else(|| {
-                    Throw::type_error("argument 0 must be a string".to_owned())
-                })?;
+                let name = call
+                    .arg(0)
+                    .as_str()
+                    .ok_or_else(|| Throw::type_error("argument 0 must be a string".to_owned()))?;
                 let host = call.arg(2).as_bool().unwrap_or(false);
                 let preencoded = call.arg(3).as_bool().unwrap_or(false);
                 let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
@@ -713,16 +714,16 @@ impl ExecutionState {
                     .map(Reply::Promise)
             }
             SYNC_TOOL => {
-                let name = call.arg(0).as_str().ok_or_else(|| {
-                    Throw::type_error("argument 0 must be a string".to_owned())
-                })?;
+                let name = call
+                    .arg(0)
+                    .as_str()
+                    .ok_or_else(|| Throw::type_error("argument 0 must be a string".to_owned()))?;
                 let host = call.arg(2).as_bool().unwrap_or(false);
                 let preencoded = call.arg(3).as_bool().unwrap_or(false);
                 let Some((input, weight_hint)) = decode_tool_arg(call.arg(1), preencoded)? else {
                     return Ok(Reply::Nothing);
                 };
-                self.tool(&name, input, weight_hint, host)
-                    .map(Reply::Block)
+                self.tool(&name, input, weight_hint, host).map(Reply::Block)
             }
             CONTENT => self.content(&text(call, 0)?).map(|()| Reply::Nothing),
             TEXT => {
@@ -1214,12 +1215,12 @@ fn divergence(position: usize, found: Option<&JournalEntry>, wanted: &JournalEnt
     }
 }
 
-
 struct ToolMeta {
     tool_name: String,
     is_function: bool,
     raw_index: usize,
     input_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
+    output_schema: OnceLock<Option<Box<crate::schema::CompiledSchema>>>,
 }
 
 impl ToolMeta {
@@ -1233,6 +1234,19 @@ impl ToolMeta {
                 tools
                     .get(self.raw_index)
                     .and_then(|tool| tool.get("input_schema"))
+                    .and_then(crate::schema::CompiledSchema::compile)
+                    .map(Box::new)
+            })
+            .as_deref()
+    }
+
+    #[inline]
+    fn output_schema(&self, tools: &[Arc<Value>]) -> Option<&crate::schema::CompiledSchema> {
+        self.output_schema
+            .get_or_init(|| {
+                tools
+                    .get(self.raw_index)
+                    .and_then(|tool| tool.get("output_schema"))
                     .and_then(crate::schema::CompiledSchema::compile)
                     .map(Box::new)
             })
@@ -1292,6 +1306,7 @@ impl CellTools {
                     is_function,
                     raw_index,
                     input_schema: OnceLock::new(),
+                    output_schema: OnceLock::new(),
                 },
             );
         }
@@ -1307,6 +1322,11 @@ impl CellTools {
         let meta = self.by_name.get(name)?;
         let schema = meta.schema(&self.tools)?;
         Some((schema, meta.is_function))
+    }
+
+    pub(crate) fn output_schema_for(&self, name: &str) -> Option<&crate::schema::CompiledSchema> {
+        let meta = self.by_name.get(name)?;
+        meta.output_schema(&self.tools)
     }
 
     fn definitions(&self) -> Result<&str, String> {
@@ -1405,7 +1425,9 @@ impl ValueSink {
 
     #[inline]
     fn decode_latin1(bytes: &[u8]) -> String {
-        if let Ok(s) = std::str::from_utf8(bytes) && bytes.is_ascii() {
+        if let Ok(s) = std::str::from_utf8(bytes)
+            && bytes.is_ascii()
+        {
             s.to_owned()
         } else {
             let mut s = String::with_capacity(bytes.len() * 2);
@@ -1473,7 +1495,8 @@ impl JsonSink for ValueSink {
     #[inline]
     fn start_array(&mut self, len_hint: usize) {
         self.weight += 2;
-        self.stack.push(SinkFrame::Array(Vec::with_capacity(len_hint)));
+        self.stack
+            .push(SinkFrame::Array(Vec::with_capacity(len_hint)));
     }
 
     #[inline]
@@ -1486,8 +1509,10 @@ impl JsonSink for ValueSink {
     #[inline]
     fn start_object(&mut self, len_hint: usize) {
         self.weight += 2;
-        self.stack
-            .push(SinkFrame::Object(serde_json::Map::with_capacity(len_hint), None));
+        self.stack.push(SinkFrame::Object(
+            serde_json::Map::with_capacity(len_hint),
+            None,
+        ));
     }
 
     #[inline]

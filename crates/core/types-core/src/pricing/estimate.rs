@@ -228,12 +228,14 @@ impl TokenRates {
             (Model::Luna, Priority | Fast | Ultrafast, false) => LUNA_PRIORITY,
             (Model::Luna, Standard, true) => LUNA_LONG_CONTEXT_STANDARD,
             (Model::Luna, Priority | Fast | Ultrafast, true) => LUNA_LONG_CONTEXT_PRIORITY,
-            (Model::Astra62, Standard, false) => ASTRA62_STANDARD,
-            (Model::Astra62, Priority | Fast, false) => ASTRA62_PRIORITY,
-            (Model::Astra62, Ultrafast, false) => ASTRA62_ULTRAFAST,
-            (Model::Astra62, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
-            (Model::Astra62, Priority | Fast, true) => ASTRA62_LONG_CONTEXT_PRIORITY,
-            (Model::Astra62, Ultrafast, true) => ASTRA62_LONG_CONTEXT_ULTRAFAST,
+            (Model::Astra63 | Model::Astra62, Standard, false) => ASTRA62_STANDARD,
+            (Model::Astra63 | Model::Astra62, Priority | Fast, false) => ASTRA62_PRIORITY,
+            (Model::Astra63 | Model::Astra62, Ultrafast, false) => ASTRA62_ULTRAFAST,
+            (Model::Astra63 | Model::Astra62, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
+            (Model::Astra63 | Model::Astra62, Priority | Fast, true) => {
+                ASTRA62_LONG_CONTEXT_PRIORITY
+            }
+            (Model::Astra63 | Model::Astra62, Ultrafast, true) => ASTRA62_LONG_CONTEXT_ULTRAFAST,
             (Model::Astra, Standard, false) => ASTRA_STANDARD,
             (Model::Astra, Priority | Fast, false) => ASTRA_PRIORITY,
             (Model::Astra, Ultrafast, false) => ASTRA_ULTRAFAST,

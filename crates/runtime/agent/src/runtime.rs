@@ -146,6 +146,24 @@ impl Gated {
             })
     }
 
+    async fn reopen(&self, session_id: &str) -> Result<()> {
+        if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::FencedLogReused) {
+            return Ok(());
+        }
+        let reopened = self
+            .facts
+            .reopen(session_id)
+            .await
+            .map_err(|error| NanocodeError::Backend {
+                backend: "gate log",
+                source: Arc::new(error),
+            })?;
+        if reopened {
+            self.turns.remove_if(session_id, |_| true);
+        }
+        Ok(())
+    }
+
     async fn turns(&self, session_id: &str) -> Result<crate::GateTurns> {
         if let Some(turns) = self.turns.get(session_id) {
             return Ok(turns);
@@ -1338,6 +1356,14 @@ struct RuntimeState {
 }
 
 impl AgentRuntime {
+    async fn claim_session(&self, session_id: &str) -> Result<Opened> {
+        let opened = self.inner.ownership.open_session(session_id).await;
+        if let (Opened::Vacant(_), Some(gated)) = (&opened, &self.inner.gated) {
+            gated.reopen(session_id).await?;
+        }
+        Ok(opened)
+    }
+
     pub fn spawn(&self) -> SpawnBuilder<'_> {
         SpawnBuilder {
             selection: PhantomData,
@@ -1412,11 +1438,7 @@ impl AgentRuntime {
     pub async fn resume(&self, checkpoint: SessionCheckpoint) -> AgentResult {
         checkpoint.validate()?;
         let _opening = match &self.inner.durability {
-            Some(_) => match self
-                .inner
-                .ownership
-                .open_session(checkpoint.session_id())
-                .await
+            Some(_) => match self.claim_session(checkpoint.session_id()).await?
             {
                 Opened::Live(agent) => return Ok(attached(agent)),
                 Opened::Vacant(opening) => Some(opening),
@@ -1457,7 +1479,7 @@ impl AgentRuntime {
         session_id: &str,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.inner.ownership.open_session(session_id).await {
+        let opening = match self.claim_session(session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1475,7 +1497,7 @@ impl AgentRuntime {
         session_id: &str,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.inner.ownership.open_session(session_id).await {
+        let opening = match self.claim_session(session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1496,7 +1518,7 @@ impl AgentRuntime {
             NanocodeError::InvalidRequest("runtime gates are not configured".into())
         })?;
         let configured = self.configured_store(store)?;
-        let opening = match self.inner.ownership.open_session(session_id).await {
+        let opening = match self.claim_session(session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1530,7 +1552,7 @@ impl AgentRuntime {
             NanocodeError::InvalidRequest("runtime gates are not configured".into())
         })?;
         let configured = self.configured_store(store)?;
-        let opening = match self.inner.ownership.open_session(session_id).await {
+        let opening = match self.claim_session(session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1610,11 +1632,7 @@ impl AgentRuntime {
         resumable: crate::durability::ResumableSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self
-            .inner
-            .ownership
-            .open_session(&resumable.record.session_id)
-            .await
+        let opening = match self.claim_session(&resumable.record.session_id).await?
         {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
@@ -1654,7 +1672,7 @@ impl AgentRuntime {
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
         let session_id = &stored.summary.record.session_id;
-        let opening = match self.inner.ownership.open_session(session_id).await {
+        let opening = match self.claim_session(session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1668,11 +1686,7 @@ impl AgentRuntime {
         mut stored: crate::durability::StoredSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self
-            .inner
-            .ownership
-            .open_session(&stored.summary.record.session_id)
-            .await
+        let opening = match self.claim_session(&stored.summary.record.session_id).await?
         {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,

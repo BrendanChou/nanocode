@@ -1,4 +1,5 @@
 use nanocode::{
+    antigravity::{AuthMethod, DEFAULT_MODEL},
     claude::{ClaudeHomeLogin, subscription::ClaudeSubscriptionStatus},
     codex::auth::{ChatGptLogin, chatgpt_account_file, chatgpt_auth_file},
 };
@@ -147,22 +148,10 @@ impl App {
                     (true, false) => "restart nanocode to use it in a new session".to_owned(),
                     (false, _) => format!("restart with nanocode -m {model} to use it"),
                 };
-                let mut config = self.host.config.google.clone();
-                config.method = method.or(config.method);
-                let config = crate::setup::login_config(config);
-                let subscription = config.method == Some(nanocode::antigravity::AuthMethod::Antigravity);
-                let next = if config.method == Some(nanocode::antigravity::AuthMethod::GoogleAiPlan) {
-                    format!("restart with nanocode -m {model} --google-auth google-ai-plan to use it")
-                } else if subscription {
-                    format!("restart with nanocode -m {model} to use it; --google-auth antigravity overrides configured Google API keys, gateways or Vertex settings")
-                } else if method == Some(nanocode::antigravity::AuthMethod::Vertex) {
-                    format!("restart with nanocode -m {model} --google-auth vertex to use it")
-                } else {
-                    next
-                };
                 nanocode_platform::spawn_task(google(
                     self.tx.clone(),
-                    config,
+                    self.host.config.google.clone(),
+                    method,
                     model,
                     next,
                     (codes, waiting),
@@ -373,7 +362,8 @@ async fn claude(
 
 async fn google(
     tx: UnboundedSender<AppEvent>,
-    config: nanocode::antigravity::GoogleConfig,
+    args: crate::cli::GoogleArgs,
+    method: Option<nanocode::antigravity::AuthMethod>,
     model: String,
     next: String,
     codes: (
@@ -386,16 +376,41 @@ async fn google(
         codes: Some(codes),
     };
     let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
+    let config = match method {
+        Some(method) => {
+            let mut config = args.config();
+            config.method = Some(method);
+            config
+        }
+        None => match args.resolved_config().await {
+            Ok(config) => crate::setup::login_config(config),
+            Err(error) => {
+                notice(NoticeLevel::Error, format!("login google: {error}"));
+                return;
+            }
+        },
+    };
     match crate::setup::google(&config, &model, &mut report).await {
         Ok(account) => {
-            let text = if config.method == Some(nanocode::antigravity::AuthMethod::GoogleAiPlan) {
-                format!("signed in to the Google AI plan; {next}")
-            } else if config.method == Some(nanocode::antigravity::AuthMethod::Antigravity) {
-                format!("signed in to Antigravity; {next}")
-            } else {
-                format!(
-                    "signed in to Google Cloud: Vertex AI project {account} serves {model}; {next}"
-                )
+            let text = match config.method {
+                Some(AuthMethod::GoogleAiPlan) => format!(
+                    "signed in to the Google AI plan; restart with nanocode -m {model} \
+                     --google-auth google-ai-plan to use it"
+                ),
+                Some(AuthMethod::Antigravity) => format!(
+                    "signed in to Antigravity; choose {DEFAULT_MODEL} in /model for a new session; \
+                     restart with --google-auth antigravity to override another Google route"
+                ),
+                _ => {
+                    let next = if method == Some(AuthMethod::Vertex) {
+                        format!("restart with nanocode -m {model} --google-auth vertex to use it")
+                    } else {
+                        next
+                    };
+                    format!(
+                        "signed in to Google Cloud: Vertex AI project {account} serves {model}; {next}"
+                    )
+                }
             };
             notice(NoticeLevel::Info, text);
         }

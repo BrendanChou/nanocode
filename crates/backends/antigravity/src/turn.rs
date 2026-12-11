@@ -1,6 +1,4 @@
-use crate::driver::{
-    Inner, Progress, State, Turn, emit, prompt_parts, response, response_with_parts,
-};
+use crate::driver::{Inner, Progress, State, Turn, emit, response, response_with_parts};
 use crate::fold::Wrap;
 use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
 use crate::prompts;
@@ -419,9 +417,12 @@ impl Inner {
             true => crate::clearing::clear_contents(&state.contents, config.tool_result_clearing),
             false => Arc::clone(&state.contents),
         };
+        let contents = crate::images::inline_contents(&config.images, contents).await?;
         let extra = match kind {
             RequestKind::Reply { .. } => None,
-            RequestKind::Extra(content) => Some(content),
+            RequestKind::Extra(content) => {
+                Some(crate::images::inline_content(&config.images, content).await?)
+            }
         };
         let carried_results = match kind {
             RequestKind::Reply { turn_id } => {
@@ -431,7 +432,7 @@ impl Inner {
         };
         let request = Request {
             contents: &contents,
-            extra,
+            extra: extra.as_ref(),
             prefix: &config.prefix,
             profile: &profile,
             ids: &config.ids,
@@ -903,7 +904,7 @@ impl Inner {
         }
     }
 
-    fn open(&self, state: &mut State, prompt: &Prompt, id: &str) {
+    async fn open(&self, state: &mut State, prompt: &Prompt, id: &str) -> Result<()> {
         if state.contents.is_empty() {
             for message in prompt.transcript() {
                 let model = message.role() == PromptMessageRole::Assistant;
@@ -913,7 +914,8 @@ impl Inner {
                 });
             }
         }
-        let (text, attachments) = prompt_parts(&prompt.instruction);
+        let (text, attachments) =
+            crate::images::store_prompt_parts(&self.config.images, &prompt.instruction).await?;
         if !state.contents.is_empty() {
             state.step += 1;
         }
@@ -933,6 +935,7 @@ impl Inner {
             ..Progress::default()
         };
         state.operation = self.config.durable.as_ref().map(|_| id.to_owned());
+        Ok(())
     }
 
     pub(crate) async fn turn(
@@ -946,7 +949,7 @@ impl Inner {
         self.notice(events);
         let mut recovering = state.operation.as_deref() == Some(id);
         if !recovering {
-            self.open(&mut state, prompt, id);
+            self.open(&mut state, prompt, id).await?;
             self.persist(&state).await?;
         } else if crate::sim::mutated(crate::sim::Mutation::RevisionForgotten) {
             state.progress.instruction_revision = None;
@@ -1131,13 +1134,13 @@ impl Inner {
         let (replayed, binds) = if started >= index {
             let replayed = self.begin_model(state, &step, index, advance).await?;
             let only_bound = !matches!(replayed, Replayed::None);
-            let binds = self.inject_steers(state, turn, index, only_bound);
+            let binds = self.inject_steers(state, turn, index, only_bound).await?;
             if !binds.is_empty() && !only_bound && !self.facts_only() {
                 self.persist(state).await?;
             }
             (replayed, binds)
         } else {
-            let binds = self.inject_steers(state, turn, index, false);
+            let binds = self.inject_steers(state, turn, index, false).await?;
             if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
                 turn.calls.fetch_max(index, Ordering::SeqCst);
             }
@@ -1291,7 +1294,7 @@ impl Inner {
             let unstarted =
                 recover && settled.is_none() && self.undispatched(&call_id, replayed).await?;
             let context = self.context(&call_id, turn, state.progress.instruction_revision);
-            let ran = match settled {
+            let mut ran = match settled {
                 Some(settled) if settled.raw && self.facts_only() => {
                     let (key, body, truncated) =
                         self.formatted(&call.name, settled.key, settled.body, Self::now());
@@ -1339,6 +1342,7 @@ impl Inner {
                     }
                 }
             };
+            crate::images::offload_parts(&self.config.images, &mut ran.parts).await?;
             self.fact_result(
                 &call_id,
                 (ran.key, &ran.body),

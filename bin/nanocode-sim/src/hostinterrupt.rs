@@ -36,6 +36,7 @@ use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
 mod delivered;
+mod fenced;
 mod identified;
 mod lost;
 mod moved;
@@ -90,10 +91,11 @@ pub enum HostInterruptMutation {
     RecoveredTurnsDropped,
     GateTurnsUnread,
     TakeoverUnclaimed,
+    FencedLogReused,
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 17] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -110,6 +112,7 @@ impl HostInterruptMutation {
         Self::RecoveredTurnsDropped,
         Self::GateTurnsUnread,
         Self::TakeoverUnclaimed,
+        Self::FencedLogReused,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -131,6 +134,7 @@ impl HostInterruptMutation {
             Self::RecoveredTurnsDropped => "recovered_turns_dropped",
             Self::GateTurnsUnread => "gate_turns_unread",
             Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
+            Self::FencedLogReused => "fenced_log_reused",
         }
     }
 
@@ -181,6 +185,7 @@ impl HostInterruptMutation {
         nanocode_agent::gate_log_sim::mutate(match self {
             Self::RecoveredTurnsDropped => nanocode_agent::gate_log_sim::Mutation::RecoveredTurnsDropped,
             Self::GateTurnsUnread => nanocode_agent::gate_log_sim::Mutation::TurnsUnread,
+            Self::FencedLogReused => nanocode_agent::gate_log_sim::Mutation::FencedLogReused,
             _ => nanocode_agent::gate_log_sim::Mutation::None,
         });
         nanocode_subagents::sim::mutate(match self {
@@ -1097,6 +1102,12 @@ fn simulate(seed: u64) -> Outcome {
                 ));
             }
         }
+    }
+    let (failed, calls) = fenced::simulate_case(seed);
+    stats.model_calls += calls;
+    digest = fnv(digest, format!("fenced {calls}").as_bytes());
+    if !failed.is_empty() {
+        wrong.push(format!("fenced owner: {}", failed.join("; ")));
     }
     for lost in lost::LOSSES {
         let (failed, calls) = lost::simulate_case(seed, lost);

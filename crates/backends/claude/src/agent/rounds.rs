@@ -742,7 +742,11 @@ pub(super) fn run_rounds<'a>(
                         conversation.messages = pending;
                         conversation.summary.clear();
                         conversation.advance_boundary();
-                        conversation.active_context_tokens = estimate_text_tokens(&json!({"system":cursor.template.system, "tools":cursor.template.tools, "messages":conversation.packed_messages()}).to_string());
+                        conversation.active_context_tokens = super::turn::packed_tokens(
+                            cursor.template.system.as_ref(),
+                            &cursor.template.tools,
+                            &conversation.packed_messages(),
+                        );
                     }
                     return Err(error);
                 }
@@ -1688,9 +1692,10 @@ fn finish_turn_round<'a>(
                 conversation.summary.clear();
                 conversation.previous_message_id = None;
                 *previous_message_id = None;
-                conversation.active_context_tokens = estimate_text_tokens(
-                    &json!({"system": cursor.template.system, "tools": state.available_tools(), "messages": pending})
-                        .to_string(),
+                conversation.active_context_tokens = super::turn::packed_tokens(
+                    cursor.template.system.as_ref(),
+                    &state.available_tools(),
+                    pending,
                 );
                 cursor.fresh_attempts = cursor.fresh_attempts.saturating_add(1);
                 cursor.finish_checked = false;
@@ -2162,13 +2167,10 @@ fn handle_model_failure<'a>(
             conversation.messages = pending;
             conversation.summary.clear();
             conversation.advance_boundary();
-            conversation.active_context_tokens = estimate_text_tokens(
-                &json!({
-                    "system": cursor.template.system,
-                    "tools": cursor.template.tools,
-                    "messages": conversation.packed_messages(),
-                })
-                .to_string(),
+            conversation.active_context_tokens = super::turn::packed_tokens(
+                cursor.template.system.as_ref(),
+                &cursor.template.tools,
+                &conversation.packed_messages(),
             );
         } else if matches!(failure.error, NanocodeError::TurnCancelled)
             && !cancel.stopped()

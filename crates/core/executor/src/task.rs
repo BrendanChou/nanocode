@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering},
     },
     task::{Context, Poll, Wake, Waker},
 };
@@ -22,6 +22,7 @@ const SCHEDULED: u8 = 1;
 const RUNNING: u8 = 2;
 const NOTIFIED: u8 = 3;
 const DONE: u8 = 4;
+const NO_HOME: usize = usize::MAX;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Id(u64);
@@ -204,6 +205,8 @@ pub(crate) trait Runnable: Send + Sync {
     fn run(self: Arc<Self>);
     fn cancel(&self);
     fn done(&self) -> bool;
+    fn home(&self) -> Option<usize>;
+    fn settle(&self, worker: usize);
 }
 
 pub(crate) trait Joinable<T>: Send + Sync {
@@ -227,6 +230,7 @@ pub(crate) struct Task<F: Future> {
     future: AtomicPinBox<F>,
     output: AtomicBox<Result<F::Output, JoinError>>,
     joiner: AtomicWaker,
+    home: AtomicUsize,
 }
 
 impl<F> Task<F>
@@ -244,6 +248,7 @@ where
             future: AtomicPinBox::new(future),
             output: AtomicBox::empty(),
             joiner: AtomicWaker::new(),
+            home: AtomicUsize::new(NO_HOME),
         })
     }
 
@@ -296,6 +301,15 @@ where
     F: Future + Send + 'static,
     F::Output: Send + 'static,
 {
+    fn home(&self) -> Option<usize> {
+        let home = self.home.load(Ordering::Relaxed);
+        (home != NO_HOME).then_some(home)
+    }
+
+    fn settle(&self, worker: usize) {
+        self.home.store(worker, Ordering::Relaxed);
+    }
+
     fn run(self: Arc<Self>) {
         self.state.store(RUNNING, Ordering::Release);
         let Some(mut future) = self.future.take() else {

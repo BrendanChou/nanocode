@@ -31,6 +31,13 @@ impl<'a> BitWriter<'a> {
     }
 
     #[inline]
+    pub(crate) const fn add_masked(&mut self, value: u64, bits: u32) {
+        let mask = (1_u64 << bits).wrapping_sub(1);
+        self.container |= (value & mask) << self.count;
+        self.count += bits;
+    }
+
+    #[inline]
     pub(crate) const fn add_clean(&mut self, value: u64, bits: u32) {
         self.container |= value << self.count;
         self.count += bits;

@@ -10,9 +10,9 @@ use nanocode_agent_core::{
         LifecycleBackend, ParkedCall, TurnBoundary,
     },
     events::{AgentEventKind, AgentEventPublisher, AgentEvents},
-    input::{Prompt, PromptInput, UserInput},
+    input::{Prompt, PromptInput},
 };
-use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, InlineData, Part};
+use nanocode_backend_antigravity_client::{Client, Content, FunctionCall, Part};
 use nanocode_durability::{DurableOwner, EncodedPayload, agent_error};
 use nanocode_sync::{Atom, Signal, watch};
 use serde::{Deserialize, Serialize};
@@ -47,6 +47,7 @@ pub struct Config {
     pub host_reinvokes_root: bool,
     pub steer_preempts_model: bool,
     pub tool_result_clearing: Option<(u32, u64)>,
+    pub images: nanocode_tool_host::image::ImageHistory,
 }
 
 #[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
@@ -161,66 +162,7 @@ pub(crate) fn emit(events: &AgentEventPublisher, kind: AgentEventKind, mut value
 }
 
 pub(crate) fn prompt_text(input: &PromptInput) -> String {
-    prompt_parts(input).0
-}
-
-pub(crate) fn prompt_parts(input: &PromptInput) -> (String, Vec<Part>) {
-    match input {
-        PromptInput::Text(text) => (text.clone(), Vec::new()),
-        PromptInput::Content(items) => {
-            let mut texts = Vec::new();
-            let mut attachments = Vec::new();
-            for item in items {
-                match item {
-                    UserInput::Text { text } => texts.push(text.clone()),
-                    UserInput::Image { image_url, .. } => {
-                        match InlineData::from_data_url(image_url) {
-                            Some(inline) => {
-                                attachments.push(Part::inline_data(inline.mime_type, inline.data));
-                            }
-                            None => texts.push(
-                                "[image omitted: Antigravity requires base64 data URLs for images]"
-                                    .to_owned(),
-                            ),
-                        }
-                    }
-                    UserInput::File {
-                        file_data,
-                        filename,
-                    } => match InlineData::from_data_url(file_data) {
-                        Some(inline) => {
-                            attachments.push(Part::inline_data(inline.mime_type, inline.data));
-                        }
-                        None => texts.push(match filename {
-                            Some(name) => format!(
-                                "[file omitted ({name}): Antigravity requires base64 data URLs for files]"
-                            ),
-                            None => {
-                                "[file omitted: Antigravity requires base64 data URLs for files]"
-                                    .to_owned()
-                            }
-                        }),
-                    },
-                    UserInput::ImageFile { .. } => texts.push(
-                        "[image omitted: Antigravity does not support image file references]"
-                            .to_owned(),
-                    ),
-                    UserInput::LocalImage { path, .. } => texts.push(format!(
-                        "[image omitted: local image path {} must be provided as inline data]",
-                        path.display()
-                    )),
-                    UserInput::Audio { .. } => texts.push(
-                        "[audio omitted: Antigravity does not support audio content]".to_owned(),
-                    ),
-                    UserInput::LocalAudio { path } => texts.push(format!(
-                        "[audio omitted: local audio path {} is not supported by Antigravity]",
-                        path.display()
-                    )),
-                }
-            }
-            (texts.join("\n"), attachments)
-        }
-    }
+    crate::images::prompt_text(input)
 }
 
 pub(crate) fn response(call: &FunctionCall, key: &str, body: String) -> Part {
@@ -636,29 +578,47 @@ impl LifecycleBackend for Driver {
             .map(|_| Persistence::durable(self.inner.config.session.clone()))
     }
 
-    fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+    fn submit(&self, mut prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.admit(prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt.prompt).await?;
+            for (_, carried) in &mut prompt.carried_steers {
+                crate::images::store_prompt_images(&inner.config.images, carried).await?;
+            }
+            inner.admit(prompt).await
+        })
     }
 
-    fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+    fn route(&self, mut prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.route(prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt.prompt).await?;
+            for (_, carried) in &mut prompt.carried_steers {
+                crate::images::store_prompt_images(&inner.config.images, carried).await?;
+            }
+            inner.route(prompt).await
+        })
     }
 
-    fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
+    fn steer(&self, key: BackendTurnKey, mut prompt: Prompt) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.steer(key.0, None, prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, None, prompt).await
+        })
     }
 
     fn steer_with_id(
         &self,
         key: BackendTurnKey,
         id: String,
-        prompt: Prompt,
+        mut prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
-        Box::pin(async move { inner.steer(key.0, Some(id), prompt).await })
+        Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
+            inner.steer(key.0, Some(id), prompt).await
+        })
     }
 
     fn withdraw_steer(&self, key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
@@ -669,10 +629,11 @@ impl LifecycleBackend for Driver {
     fn steer_receipt(
         &self,
         id: String,
-        prompt: Prompt,
+        mut prompt: Prompt,
     ) -> BackendFuture<Result<SteerReceiptStatus>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            crate::images::store_prompt_images(&inner.config.images, &mut prompt).await?;
             match (&inner.config.durable, &inner.config.facts) {
                 (Some(owner), Some(facts)) if facts.keeps_only_facts() => {
                     crate::steers::receipt(owner, facts, id, &prompt).await

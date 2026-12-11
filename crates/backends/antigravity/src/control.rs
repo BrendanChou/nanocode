@@ -1,6 +1,4 @@
-use crate::driver::{
-    CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_parts, prompt_text,
-};
+use crate::driver::{CLOSING, Inner, OPEN, STOPPED, State, Steer, Turn, emit, prompt_text};
 use crate::turn::{INTERRUPTED, effort};
 use nanocode_agent_core::{
     ExecutionPolicyDisposition, NanocodeError, Result, TurnResult, TurnUsage,
@@ -1041,13 +1039,13 @@ impl Inner {
         Ok(())
     }
 
-    pub(crate) fn inject_steers(
+    pub(crate) async fn inject_steers(
         &self,
         state: &mut State,
         turn: &Turn,
         call: u32,
         only_bound: bool,
-    ) -> Vec<Steer> {
+    ) -> Result<Vec<Steer>> {
         let ordered = !crate::sim::mutated(crate::sim::Mutation::SteerOrderBroken);
         let steers = turn.steers.update(|pending| {
             if ordered {
@@ -1088,19 +1086,67 @@ impl Inner {
             false => self.notices.update(std::mem::take),
         };
         if steers.is_empty() && notices.is_empty() {
-            return Vec::new();
+            return Ok(Vec::new());
         }
+        struct Restore<'a> {
+            turn: &'a Turn,
+            notices_queue: &'a nanocode_sync::Atom<Vec<String>>,
+            pending: Option<(Vec<Steer>, Vec<String>)>,
+        }
+        impl Drop for Restore<'_> {
+            fn drop(&mut self) {
+                let Some((steers, notices)) = self.pending.take() else {
+                    return;
+                };
+                if !steers.is_empty() {
+                    let mut restored = Some(steers);
+                    self.turn.steers.update(|queue| {
+                        if let Some(mut prefix) = restored.take() {
+                            prefix.append(queue);
+                            *queue = prefix;
+                        }
+                    });
+                }
+                if !notices.is_empty() {
+                    let mut restored = Some(notices);
+                    self.notices_queue.update(|queue| {
+                        if let Some(mut prefix) = restored.take() {
+                            prefix.append(queue);
+                            *queue = prefix;
+                        }
+                    });
+                }
+            }
+        }
+        let mut guard = Restore {
+            turn,
+            notices_queue: &self.notices,
+            pending: Some((steers, notices)),
+        };
+        let mut prepared =
+            Vec::with_capacity(guard.pending.as_ref().map_or(0, |(steers, _)| steers.len()));
+        if let Some((steers, _)) = guard.pending.as_ref() {
+            for steer in steers {
+                prepared.push(
+                    crate::images::store_prompt_parts(
+                        &self.config.images,
+                        &steer.prompt.instruction,
+                    )
+                    .await?,
+                );
+            }
+        }
+        let (steers, notices) = guard.pending.take().unwrap_or_default();
         if !steers.is_empty() {
             self.config.nano.settle_preempt();
         }
         let mut parts = notices.into_iter().map(Part::text).collect::<Vec<_>>();
-        for steer in &steers {
+        for (steer, (text, attachments)) in steers.iter().zip(prepared) {
             if let Some(revision) = steer.prompt.instruction_revision()
                 && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
             {
                 state.progress.instruction_revision = Some(revision);
             }
-            let (text, attachments) = prompt_parts(&steer.prompt.instruction);
             state.requests.push(text.clone());
             parts.push(Part::text(crate::prompts::user_request(
                 &text,
@@ -1140,7 +1186,7 @@ impl Inner {
             }
             _ => state.push(Content::user(parts)),
         }
-        steers
+        Ok(steers)
     }
 
     pub(crate) async fn bind_steers(&self, turn: &Turn, steers: &[Steer], call: u32) -> Result<()> {

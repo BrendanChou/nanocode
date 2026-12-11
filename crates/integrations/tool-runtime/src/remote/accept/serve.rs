@@ -13,8 +13,8 @@ use nanocode_websocket::{
 
 use super::registry::{Acceptor, Binding};
 use crate::remote::{
-    CATALOG_HEADER, MessageWriter, SocketMessage, WIRE_HEADER, WIRE_ZSTD_STREAM, WireDecoder,
-    negotiate_wire, read_held_catalog, websocket,
+    CATALOG_HEADER, MessageWriter, SocketMessage, WIRE_CHUNK_BYTES_MAX, WIRE_HEADER,
+    WIRE_ZSTD_STREAM, WireDecoder, negotiate_wire, read_held_catalog, websocket,
 };
 
 struct Replayed {
@@ -182,16 +182,21 @@ impl Acceptor {
         let mut stream = stream.map(|message| message.map(Frame));
         let mut decoder = zstd.then(|| WireDecoder::new(limit));
         let first = async {
-            match (decoder.as_mut(), stream.next().await) {
-                (Some(decoder), Some(Ok(Frame(Message::Binary(bytes))))) => {
-                    match decoder.decode(&bytes) {
-                        Ok(mut frames) if !frames.is_empty() => Some(Some(frames.remove(0))),
-                        _ => Some(None),
+            loop {
+                match (decoder.as_mut(), stream.next().await) {
+                    (Some(decoder), Some(Ok(Frame(Message::Binary(bytes))))) => {
+                        match decoder.decode(&bytes) {
+                            Ok(mut frames) if !frames.is_empty() => {
+                                return Some(Some(frames.remove(0)));
+                            }
+                            Ok(_) => {}
+                            Err(_) => return Some(None),
+                        }
                     }
+                    (None, Some(Ok(Frame(Message::Text(text))))) => return Some(Some(text.into())),
+                    (_, Some(Ok(_))) => return Some(None),
+                    (_, Some(Err(_)) | None) => return None,
                 }
-                (None, Some(Ok(Frame(Message::Text(text))))) => Some(Some(text.into())),
-                (_, Some(Ok(_))) => Some(None),
-                (_, Some(Err(_)) | None) => None,
             }
         };
         let (catalog, _lease) = read_held_catalog(
@@ -217,7 +222,8 @@ impl Acceptor {
             MessageWriter<Frame>,
             Pin<Box<dyn Future<Output = ()> + Send>>,
         ) = if zstd {
-            let (writer, writing) = MessageWriter::new(sink, binary);
+            let (writer, writing) =
+                MessageWriter::new_bounded(sink, binary, limit.min(WIRE_CHUNK_BYTES_MAX));
             (writer, Box::pin(writing))
         } else {
             let (writer, writing) = MessageWriter::new_text(sink);

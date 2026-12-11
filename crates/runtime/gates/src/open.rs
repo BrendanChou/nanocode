@@ -316,7 +316,10 @@ impl GateSession {
     }
 
     #[inline(never)]
-    pub fn bytes<'a>(&'a self, content: &'a Content) -> crate::GateFuture<'a, Result<Vec<u8>, GatesError>> {
+    pub fn bytes<'a>(
+        &'a self,
+        content: &'a Content,
+    ) -> crate::GateFuture<'a, Result<Vec<u8>, GatesError>> {
         Box::pin(self.bytes_inner(content))
     }
 
@@ -716,7 +719,10 @@ impl GateSession {
                 entry,
                 Entry::Seen(_)
                     | Entry::Value {
-                        what: ValueKind::Time | ValueKind::Id | ValueKind::Route | ValueKind::TurnCost,
+                        what: ValueKind::Time
+                            | ValueKind::Id
+                            | ValueKind::Route
+                            | ValueKind::TurnCost,
                         ..
                     }
                     | Entry::Close(_)
@@ -741,6 +747,18 @@ impl GateSession {
                     walk.ran = input.kind != InputKind::Prompt;
                 } else if walk.started.as_deref() == Some(input.turn.as_str()) {
                     walk.ran |= input.kind == InputKind::Harness;
+                }
+                if input.kind == InputKind::Harness {
+                    if let Some(id) = extract.settled_call(&input.value)
+                        && let Some(at) = walk.state.uses.get(&id).copied()
+                    {
+                        walk.ungated.remove(&at);
+                        walk.state.resulted.insert(at);
+                    }
+                    if extract.clears_round(&input.value) {
+                        walk.ungated.clear();
+                        walk.state.clear_latest_round();
+                    }
                 }
                 walk.push(out, Fact::Input(input));
             }
@@ -847,6 +865,10 @@ impl GateSession {
                 {
                     walk.ungated.remove(&at);
                     walk.state.resulted.insert(at);
+                }
+                if extract.clears_round(&decision) {
+                    walk.ungated.clear();
+                    walk.state.clear_latest_round();
                 }
                 walk.push(out, Fact::Decision(Decision::Backend(decision)));
             }
@@ -1014,7 +1036,9 @@ impl SteerRead {
                 ..
             } => self.open = true,
             Entry::Output { .. } if self.held => return Some(Some(true)),
-            Entry::Close(outcome) if self.held => return Some(Some(*outcome == Outcome::Completed)),
+            Entry::Close(outcome) if self.held => {
+                return Some(Some(*outcome == Outcome::Completed));
+            }
             Entry::Close(_) => self.open = false,
             _ => {}
         }

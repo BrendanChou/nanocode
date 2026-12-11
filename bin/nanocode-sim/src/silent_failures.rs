@@ -478,6 +478,327 @@ async fn check_antigravity_multimodal(kv: SimSql) -> Result<(), String> {
     Ok(())
 }
 
+async fn check_antigravity_blob_images(kv: SimSql) -> Result<(), String> {
+    use nanocode_durability::{BlobUrl, MemoryBlobStore};
+    use nanocode_gates::GateFacts;
+    use nanocode_tool_host::image::ImageHistory;
+
+    let blobs = Arc::new(MemoryBlobStore::new());
+    let prompt_data_url = "data:image/png;base64,iVBORw0KGgo=";
+    let prompt_blob = BlobUrl::store_data_url(blobs.as_ref(), prompt_data_url)
+        .await
+        .map_err(|error| format!("store prompt blob: {error}"))?
+        .ok_or("store prompt blob returned None")?
+        .to_string();
+    let inline_prompt_b64 = "AQIDBA==";
+
+    // 1. Durable store + BlobStore: offloads inline data URLs and hydrates both
+    // pre-stored blob URLs and offloaded tool images across cold resume.
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("saw blobs"),
+        stop_chunk("resumed with blobs"),
+    ]);
+    let tools = agy_tools()
+        .into_builder()
+        .tool(MultimodalTool)
+        .build()
+        .map_err(|error| format!("blob tools build: {error}"))?;
+    let store = nanocode::session_store(kv.store())
+        .map_err(|error| format!("blob session store: {error}"))?;
+    let runtime = Nanocode::builder()
+        .tools(tools)
+        .durability(store)
+        .images(ImageHistory::default().with_blob_store(Arc::clone(&blobs) as _))
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(agy_harness(Arc::clone(&sender) as Arc<dyn Sender>).model("gemini-4-neon"))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|error| format!("blob runtime build: {error}"))?;
+
+    let (agent, _events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("blob spawn: {error}"))?;
+    let mut prompt = Prompt::new("");
+    prompt.instruction = PromptInput::Content(vec![
+        UserInput::Text {
+            text: "inspect blob".to_owned(),
+        },
+        UserInput::Image {
+            image_url: prompt_blob.clone(),
+            detail: None,
+        },
+        UserInput::Image {
+            image_url: format!("DATA:IMAGE/PNG;BASE64,{inline_prompt_b64}"),
+            detail: None,
+        },
+    ]);
+    agent
+        .prompt(PromptRequest::new(prompt))
+        .await
+        .map_err(|error| format!("blob admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("blob turn: {error}"))?;
+
+    if blobs.len() < 2 {
+        return Err(format!(
+            "NC-M2: expected inline prompt image to be offloaded to blob store, blobs={}",
+            blobs.len()
+        ));
+    }
+    let checkpoint = agent
+        .checkpoint()
+        .await
+        .map_err(|error| format!("blob checkpoint: {error}"))?;
+    let checkpoint_json = serde_json::to_string(&checkpoint)
+        .map_err(|error| format!("serialize checkpoint: {error}"))?;
+    if !checkpoint_json.contains("nanocode-blob:") {
+        return Err("NC-M2: checkpoint did not persist nanocode-blob reference".to_owned());
+    }
+    if checkpoint_json.contains("iVBORw0KGgo=") || checkpoint_json.contains(inline_prompt_b64) {
+        return Err(
+            "NC-M2: checkpoint inlined base64 image data instead of offloading to blob store"
+                .to_owned(),
+        );
+    }
+
+    let (resumed, _resumed_events) = runtime
+        .resume(checkpoint)
+        .await
+        .map_err(|error| format!("blob resume: {error}"))?;
+    resumed
+        .prompt(PromptRequest::new("follow up"))
+        .await
+        .map_err(|error| format!("blob follow up admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("blob follow up turn: {error}"))?;
+
+    let bodies = sender.bodies.get();
+    if bodies.len() != 3 {
+        return Err(format!("NC-M2: expected 3 requests, got {}", bodies.len()));
+    }
+    for (idx, body) in bodies.iter().enumerate() {
+        let first_inline = &body["contents"][0]["parts"][1]["inlineData"];
+        let second_inline = &body["contents"][0]["parts"][2]["inlineData"];
+        if first_inline["mimeType"].as_str() != Some("image/png")
+            || first_inline["data"].as_str() != Some("iVBORw0KGgo=")
+            || second_inline["mimeType"].as_str() != Some("image/png")
+            || second_inline["data"].as_str() != Some(inline_prompt_b64)
+        {
+            return Err(format!(
+                "NC-M2: request {idx} did not hydrate prompt blob inlineData: {body}"
+            ));
+        }
+    }
+    for idx in [1usize, 2usize] {
+        let fr_inline =
+            &bodies[idx]["contents"][2]["parts"][0]["functionResponse"]["parts"][0]["inlineData"];
+        if fr_inline["mimeType"].as_str() != Some("image/png")
+            || fr_inline["data"].as_str() != Some("iVBORw0KGgo=")
+        {
+            return Err(format!(
+                "NC-M2: request {idx} did not hydrate tool functionResponse blob inlineData: {}",
+                bodies[idx]
+            ));
+        }
+    }
+
+    // 2. Facts-only session with a host BlobStore must keep images inline and never
+    // write new blobs outside its gate log.
+    let facts_blobs = Arc::new(MemoryBlobStore::new());
+    let facts_blob_url = BlobUrl::store_data_url(facts_blobs.as_ref(), prompt_data_url)
+        .await
+        .map_err(|error| format!("store facts blob: {error}"))?
+        .ok_or("store facts blob returned None")?
+        .to_string();
+    let stored_before = facts_blobs.len();
+    let gates = Arc::new(MemoryGates::new());
+    let facts = Arc::new(GateFacts::new(GateConfig {
+        store: Arc::clone(&gates) as SharedGates,
+        policy: Policy {
+            codec: Codec::Plain,
+            at_risk: Default::default(),
+            seen: Window::Turns(4),
+            thinking: ThinkingRetention::Session,
+        },
+        extract: Arc::new(AntigravityExtract::new(vec!["inspect_media".to_owned()])),
+        tools: Arc::new(NoGateTools),
+        workspace: None,
+    }));
+    let facts_sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "inspect_media", "args": {}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("facts inline ok"),
+    ]);
+    let facts_tools = agy_tools()
+        .into_builder()
+        .tool(MultimodalTool)
+        .build()
+        .map_err(|error| format!("facts tools build: {error}"))?;
+    let facts_rt = Nanocode::builder()
+        .tools(facts_tools)
+        .gates(facts)
+        .images(ImageHistory::default().with_blob_store(Arc::clone(&facts_blobs) as _))
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(agy_harness(Arc::clone(&facts_sender) as Arc<dyn Sender>).model("gemini-4-neon"))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|error| format!("facts runtime build: {error}"))?;
+    let (facts_agent, _events) = facts_rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("facts spawn: {error}"))?;
+    let mut facts_prompt = Prompt::new("");
+    facts_prompt.instruction = PromptInput::Content(vec![
+        UserInput::Text {
+            text: "facts inline".to_owned(),
+        },
+        UserInput::Image {
+            image_url: facts_blob_url,
+            detail: None,
+        },
+        UserInput::Image {
+            image_url: format!("data:image/png;base64,{inline_prompt_b64}"),
+            detail: None,
+        },
+    ]);
+    facts_agent
+        .prompt(PromptRequest::new(facts_prompt))
+        .await
+        .map_err(|error| format!("facts admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("facts turn: {error}"))?;
+    if facts_blobs.len() != stored_before {
+        return Err(format!(
+            "NC-M2: facts-only session wrote {} blobs outside its gate log",
+            facts_blobs.len() - stored_before
+        ));
+    }
+    let facts_checkpoint = facts_agent
+        .checkpoint()
+        .await
+        .map_err(|error| format!("facts checkpoint: {error}"))?;
+    let facts_checkpoint_json = serde_json::to_string(&facts_checkpoint)
+        .map_err(|error| format!("serialize facts checkpoint: {error}"))?;
+    if facts_checkpoint_json.contains("nanocode-blob:")
+        || !facts_checkpoint_json.contains("iVBORw0KGgo=")
+        || !facts_checkpoint_json.contains(inline_prompt_b64)
+    {
+        return Err(
+            "NC-M2: facts-only checkpoint referenced a host blob URL instead of holding inline base64"
+                .to_owned(),
+        );
+    }
+
+    // 3. Without a blob store, a nanocode-blob URL is omitted rather than sent as raw data.
+    let no_blob_sender = ScriptedSender::new(vec![stop_chunk("no blob store")]);
+    let no_blob_rt = build_agy_runtime(&kv, Arc::clone(&no_blob_sender) as Arc<dyn Sender>, false)?;
+    let (no_blob_agent, _events) = no_blob_rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("no blob spawn: {error}"))?;
+    let mut no_blob_prompt = Prompt::new("");
+    no_blob_prompt.instruction = PromptInput::Content(vec![
+        UserInput::Text {
+            text: "inspect missing store".to_owned(),
+        },
+        UserInput::Image {
+            image_url: prompt_blob,
+            detail: None,
+        },
+    ]);
+    no_blob_agent
+        .prompt(PromptRequest::new(no_blob_prompt))
+        .await
+        .map_err(|error| format!("no blob admit: {error}"))?
+        .result()
+        .await
+        .map_err(|error| format!("no blob turn: {error}"))?;
+    let no_blob_bodies = no_blob_sender.bodies.get();
+    let no_blob_parts = no_blob_bodies[0]["contents"][0]["parts"]
+        .as_array()
+        .ok_or("NC-M2: missing parts without blob store")?;
+    if no_blob_parts
+        .iter()
+        .any(|part| part.get("inlineData").is_some())
+    {
+        return Err(format!(
+            "NC-M2: sent inlineData when no blob store was configured: {no_blob_parts:?}"
+        ));
+    }
+    let combined_text = no_blob_parts
+        .iter()
+        .filter_map(|part| part["text"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n");
+    if !combined_text.contains("no blob store is configured") {
+        return Err(format!(
+            "NC-M2: missing omission notice without blob store: {combined_text}"
+        ));
+    }
+
+    // 4. With a configured blob store that does not contain the referenced blob,
+    // the request fails with a store error rather than sending a raw blob URL.
+    let empty_blobs = Arc::new(MemoryBlobStore::new());
+    let missing_sender = ScriptedSender::new(vec![stop_chunk("should not send")]);
+    let missing_store = nanocode::session_store(kv.store())
+        .map_err(|error| format!("missing blob session store: {error}"))?;
+    let missing_rt = Nanocode::builder()
+        .tools(agy_tools())
+        .durability(missing_store)
+        .images(ImageHistory::default().with_blob_store(empty_blobs))
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(agy_harness(Arc::clone(&missing_sender) as Arc<dyn Sender>).model("gemini-4-neon"))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|error| format!("missing blob runtime build: {error}"))?;
+    let (missing_agent, _events) = missing_rt
+        .spawn()
+        .build()
+        .await
+        .map_err(|error| format!("missing blob spawn: {error}"))?;
+    let mut missing_prompt = Prompt::new("");
+    missing_prompt.instruction = PromptInput::Content(vec![
+        UserInput::Text {
+            text: "missing blob".to_owned(),
+        },
+        UserInput::Image {
+            image_url: format!("nanocode-blob:image/png;b3:{}", "0".repeat(64)),
+            detail: None,
+        },
+    ]);
+    let missing_outcome = missing_agent
+        .prompt(PromptRequest::new(missing_prompt))
+        .await
+        .map_err(|error| format!("missing blob admit: {error}"))?
+        .result()
+        .await;
+    if missing_outcome.is_ok() || !missing_sender.bodies.get().is_empty() {
+        return Err(
+            "NC-M2: missing blob in configured store did not fail before sending".to_owned(),
+        );
+    }
+    Ok(())
+}
+
 async fn check_antigravity_fast_mode_and_routed_spawn(kv: SimSql) -> Result<(), String> {
     let low = Profile::for_model("claude-sonnet-4-6")
         .with_level(Some("LOW"))
@@ -1050,6 +1371,11 @@ pub fn verify(
         seed,
         "silent_failures multimodal",
         check_antigravity_multimodal,
+    )?;
+    run_async(
+        seed,
+        "silent_failures antigravity_blobs",
+        check_antigravity_blob_images,
     )?;
     run_async(
         seed,

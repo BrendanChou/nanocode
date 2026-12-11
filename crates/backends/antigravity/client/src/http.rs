@@ -1143,6 +1143,11 @@ impl Client {
         } else {
             format!("agent/{}", nanocode_platform::uuid_v4())
         };
+        let model = if is_neon_alias(model) {
+            neon_variant(request.get("generationConfig"))?
+        } else {
+            model
+        };
         let mut body = serde_json::json!({
             "model": model,
             "request": request,
@@ -1244,6 +1249,14 @@ impl Client {
             Route::GeminiApi | Route::Gateway | Route::Vertex { .. } | Route::VertexExpress => {
                 return body.into_request_body(stream).map_err(encode);
             }
+        };
+        let model = if is_neon_alias(model) {
+            let settings = body
+                .settings()
+                .map_err(|error| ClientError::InvalidRequest(error.to_string()))?;
+            neon_variant(settings.get("generationConfig"))?
+        } else {
+            model
         };
         let wrap = self.subscription_wrap(model, project, facts)?;
         body.wrapped(&wrap.prefix, &wrap.field, &wrap.suffix)
@@ -1609,6 +1622,32 @@ struct Wrap {
     prefix: String,
     field: String,
     suffix: String,
+}
+
+fn is_neon_alias(model: &str) -> bool {
+    model == "gemini-4-neon" && !crate::sim::mutated(crate::sim::Mutation::NeonAliasUnresolved)
+}
+
+fn neon_variant(config: Option<&Value>) -> Result<&'static str, ClientError> {
+    let level = config
+        .and_then(|config| config.get("thinkingConfig"))
+        .and_then(|thinking| thinking.get("thinkingLevel"));
+    match level {
+        None => Ok("gemini-4-neon-high"),
+        Some(Value::String(level)) if level.eq_ignore_ascii_case("HIGH") => {
+            Ok("gemini-4-neon-high")
+        }
+        Some(Value::String(level)) if level.eq_ignore_ascii_case("LOW") => Ok("gemini-4-neon-low"),
+        Some(Value::String(level)) if level.eq_ignore_ascii_case("MEDIUM") => {
+            Ok("gemini-4-neon-medium")
+        }
+        Some(Value::String(level)) if level.eq_ignore_ascii_case("XHIGH") => {
+            Ok("gemini-4-neon-xhigh")
+        }
+        Some(level) => Err(ClientError::InvalidRequest(format!(
+            "Antigravity subscription model gemini-4-neon does not support thinkingLevel {level}; choose LOW, MEDIUM, HIGH or XHIGH"
+        ))),
+    }
 }
 
 fn subscription_model(model: &str) -> Result<(), ClientError> {
