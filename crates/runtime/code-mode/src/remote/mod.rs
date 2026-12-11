@@ -87,6 +87,8 @@ pub struct RemoteContext {
     pub host_context: Option<String>,
     #[serde(default, skip_serializing_if = "ToolSettings::is_default")]
     pub tool_settings: ToolSettings,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deferred_output: bool,
 }
 
 fn serialize_output_budget<S: serde::Serializer>(
@@ -125,6 +127,7 @@ impl RemoteContext {
             instruction_revision: None,
             host_context: None,
             tool_settings: ToolSettings::DEFAULT,
+            deferred_output: false,
         }
     }
 
@@ -140,6 +143,7 @@ impl RemoteContext {
             instruction_revision: context.instruction_revision(),
             host_context: context.host_context().map(Into::into),
             tool_settings: context.tool_settings(),
+            deferred_output: context.deferred_output(),
         }
     }
 
@@ -163,6 +167,7 @@ impl RemoteContext {
         .with_instruction_revision(self.instruction_revision)
         .with_host_context(self.host_context.as_deref().map(Arc::from))
         .with_tool_settings(self.tool_settings)
+        .with_deferred_output(self.deferred_output)
     }
 }
 

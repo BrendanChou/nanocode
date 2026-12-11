@@ -53,6 +53,7 @@ impl RoutingCatalog<'_> {
 
     pub fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
         self.registry.policies.push(policy);
+        self.registry.catalog = OnceLock::new();
     }
 
     pub fn insert_provider_first(&mut self, provider: Arc<dyn DynamicToolProvider>) {
@@ -560,11 +561,14 @@ impl ToolRegistry {
 
     pub(super) fn catalog(&self) -> &Arc<Catalog> {
         self.catalog.get_or_init(|| {
-            Catalog::of(
-                &self.definitions,
-                &self.exposures,
-                &self.excluded_code_tools,
-            )
+            let definitions = self
+                .definitions
+                .iter()
+                .map(|definition| {
+                    crate::policy::code_mode_definition(&self.policies, definition.clone())
+                })
+                .collect::<Vec<_>>();
+            Catalog::of(&definitions, &self.exposures, &self.excluded_code_tools)
         })
     }
 
@@ -582,6 +586,11 @@ impl ToolRegistry {
             *tool = crate::escalation::Unescalated::wrap(Arc::clone(tool));
             *definition = tool.definition();
         }
+        self.catalog = OnceLock::new();
+    }
+
+    pub(super) fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
+        self.policies.push(policy);
         self.catalog = OnceLock::new();
     }
 
@@ -866,7 +875,10 @@ impl ToolRegistry {
                         !host_owned_name(definition.name())
                             && !self.excluded_code_tools.contains(definition.name())
                     })
-                    .map(nested_definition),
+                    .map(nested_definition)
+                    .map(|definition| {
+                        crate::policy::code_mode_definition(&self.policies, definition)
+                    }),
             ),
         )
     }

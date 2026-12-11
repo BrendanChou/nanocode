@@ -49,7 +49,7 @@
   "local_artifacts": [
     {
       "path": "src/builtin_tools/standard.rs",
-      "sha256": "ea22dfe6de8b8252502022298aff589766cf76864a8e078534b90778baaf9da8"
+      "sha256": "ee1176c8476f8a139f4d03442df294b2b361c0270e277aa2d9c7a8798a609977"
     },
     {
       "path": "src/builtin_tools/apply_patch/apply_patch.lark",

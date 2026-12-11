@@ -380,6 +380,7 @@ fn cell_context(session: &str, call_id: &str) -> OwnedToolContext {
         host_context: None,
         tool_settings: Default::default(),
         cell_gate: None,
+        deferred_output: false,
     }
 }
 
@@ -1484,6 +1485,7 @@ fn admission(seed: u64, mutation: CellCallsMutation) -> Result<(), String> {
         host_context: None,
         tool_settings: Default::default(),
         cell_gate: None,
+        deferred_output: false,
     };
     let mut cx = Context::from_waker(Waker::noop());
     let mut exec = std::pin::pin!(runtime.execute("store('x', 1)", Arc::new(NoTools), context));

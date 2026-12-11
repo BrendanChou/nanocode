@@ -12,6 +12,7 @@ use nanocode_tool_host::{
     CodeModeToolObservation, CodeModeToolPolicy, FileAccess, WorkspaceToolRouting,
     contract::ToolOutputContent,
 };
+use nanocode_tools::ToolDefinition;
 use serde_json::Value;
 
 use super::{StandardTool, jobs::JobTool};
@@ -126,6 +127,12 @@ impl CodeModeToolPolicy for StandardToolPolicy {
 
     fn hidden_host_tool(&self, name: &str) -> bool {
         ["Bash", "Read", "Edit", "Write", "TaskOutput", "TaskStop"].contains(&name)
+    }
+
+    fn code_mode_definition(&self, definition: &ToolDefinition) -> Option<ToolDefinition> {
+        [StandardTool::ExecCommand, StandardTool::WriteStdin]
+            .into_iter()
+            .find_map(|tool| tool.code_mode_definition(definition))
     }
 
     fn append_observation_content(

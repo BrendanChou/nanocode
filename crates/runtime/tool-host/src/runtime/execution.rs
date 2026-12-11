@@ -721,7 +721,7 @@ impl NativeToolRuntime {
                 .iter()
                 .any(|existing| Arc::ptr_eq(existing, &policy))
             {
-                registry.policies.push(policy);
+                registry.add_policy(policy);
             }
         }
         if self.exposure.is_none() {
@@ -992,6 +992,7 @@ impl NativeToolRuntime {
                 .cloned()
                 .collect(),
             &catalog.names,
+            &self.registry.policies,
         );
         if self.exposure.unwrap_or_default() == ToolExposure::DirectOnly {
             native.clear();
@@ -1254,12 +1255,13 @@ impl NativeToolRuntime {
 fn group_direct_code_mode_definitions(
     definitions: Vec<ToolDefinition>,
     code_mode_names: &HashSet<String>,
+    policies: &[Arc<dyn crate::CodeModeToolPolicy>],
 ) -> Vec<ToolDefinition> {
     let mut grouped = Vec::<ToolDefinition>::new();
     for definition in definitions {
         let canonical_name = definition.name().to_owned();
         let mut definition = if code_mode_names.contains(&canonical_name) {
-            crate::code_mode_description::augment_definition_for_code_mode(definition)
+            crate::policy::augment_direct_definition(policies, definition)
         } else {
             definition
         };

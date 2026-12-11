@@ -17,6 +17,7 @@ pub struct OwnedToolContext {
     pub host_context: Option<Arc<str>>,
     pub tool_settings: ToolSettings,
     pub cell_gate: Option<Arc<dyn CellGate>>,
+    pub deferred_output: bool,
 }
 
 pub(crate) fn shared_history(context: ToolContext<'_>) -> Arc<SharedHistory> {
@@ -47,6 +48,7 @@ impl OwnedToolContext {
             host_context: None,
             tool_settings: ToolSettings::DEFAULT,
             cell_gate: None,
+            deferred_output: false,
         }
     }
 
@@ -73,11 +75,12 @@ impl OwnedToolContext {
         .with_turn_id(context.turn_id().map(Arc::from))
         .with_tool_settings(context.tool_settings())
         .with_cell_gate(context.cell_gate().cloned())
+        .with_deferred_output(context.deferred_output())
     }
 
     #[must_use]
     pub fn as_context(&self) -> ToolContext<'_> {
-        ToolContext::new(
+        let context = ToolContext::new(
             &self.model,
             &self.session_id,
             &self.call_id,
@@ -90,7 +93,17 @@ impl OwnedToolContext {
         .with_host_context(self.host_context.as_deref())
         .with_turn_id(self.turn_id.as_deref())
         .with_tool_settings(self.tool_settings)
-        .with_cell_gate(self.cell_gate.as_ref())
+        .with_cell_gate(self.cell_gate.as_ref());
+        match self.deferred_output {
+            true => context.with_deferred_output(),
+            false => context,
+        }
+    }
+
+    #[must_use]
+    pub const fn with_deferred_output(mut self, deferred_output: bool) -> Self {
+        self.deferred_output = deferred_output;
+        self
     }
 
     #[must_use]

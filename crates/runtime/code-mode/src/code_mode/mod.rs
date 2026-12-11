@@ -796,6 +796,7 @@ impl CodeModeRuntime {
             host_context: context.host_context.clone(),
             tool_settings: context.tool_settings,
             cell_gate: None,
+            deferred_output: false,
         };
         let stored = journal.stored_values();
         let metadata = crate::toolset::shared_tool_metadata(journal.tools.iter().cloned());

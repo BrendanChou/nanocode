@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 pub use super::plan::UpdatePlanTool;
 
 const APPLY_PATCH_GRAMMAR: &str = include_str!("apply_patch/apply_patch.lark");
+const CODE_MODE_MAX_OUTPUT_TOKENS: &str =
+    "Output token budget. If omitted, return all captured output up to policy limits.";
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, Hash, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -39,6 +41,24 @@ impl StandardTool {
         DEFINITIONS[self as usize]
             .get_or_init(|| self.build_definition())
             .clone()
+    }
+
+    pub(crate) fn code_mode_definition(self, definition: &ToolDefinition) -> Option<ToolDefinition> {
+        if !matches!(self, Self::ExecCommand | Self::WriteStdin) || definition.name() != self.name()
+        {
+            return None;
+        }
+        let ToolDefinition::Function { parameters, .. } = definition else {
+            return None;
+        };
+        let mut schema = parameters.as_value().clone();
+        *schema.pointer_mut("/properties/max_output_tokens/description")? =
+            CODE_MODE_MAX_OUTPUT_TOKENS.into();
+        let mut definition = definition.clone();
+        if let ToolDefinition::Function { parameters, .. } = &mut definition {
+            *parameters = schema.into();
+        }
+        Some(definition)
     }
 
     fn build_definition(self) -> ToolDefinition {
