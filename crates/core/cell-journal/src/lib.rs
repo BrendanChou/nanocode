@@ -64,7 +64,7 @@ impl JournalEntry {
         }
     }
 
-    pub(crate) fn same_step(&self, other: &Self) -> bool {
+    pub fn same_step(&self, other: &Self) -> bool {
         match (self, other) {
             (
                 Self::Timeout {
@@ -153,7 +153,7 @@ impl SharedJournal {
         Some(entries)
     }
 
-    pub(crate) fn writer(&self) -> JournalWriter {
+    pub fn writer(&self) -> JournalWriter {
         JournalWriter {
             shared: self.clone(),
             state: Writing::Recording {
@@ -166,7 +166,7 @@ impl SharedJournal {
     }
 }
 
-pub(crate) struct JournalWriter {
+pub struct JournalWriter {
     shared: SharedJournal,
     state: Writing,
 }
@@ -184,7 +184,7 @@ enum Writing {
 }
 
 impl JournalWriter {
-    pub(crate) fn record(&mut self, entry: JournalEntry, weight: usize) {
+    pub fn record(&mut self, entry: JournalEntry, weight: usize) {
         let Writing::Recording {
             pending,
             len,
@@ -203,14 +203,14 @@ impl JournalWriter {
         *len += 1;
     }
 
-    pub(crate) fn unpublished(&self) -> bool {
+    pub fn unpublished(&self) -> bool {
         match &self.state {
             Writing::Recording { pending, .. } => !pending.is_empty(),
             Writing::Overflowed { published } => !published,
         }
     }
 
-    pub(crate) fn publish(&mut self) {
+    pub fn publish(&mut self) {
         match &mut self.state {
             Writing::Recording {
                 pending, head, len, ..

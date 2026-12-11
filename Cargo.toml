@@ -53,6 +53,7 @@ members = [
     "crates/core/http",
     "crates/core/google-auth",
     "crates/core/bytes",
+    "crates/core/cell-journal",
     "crates/core/zstd",
     "crates/core/digest",
     "crates/core/url",
@@ -179,6 +180,7 @@ nanocode-home = { version = "0.7.0", path = "crates/core/home" }
 nanocode-http = { version = "0.7.0", path = "crates/core/http" }
 nanocode-google-auth = { version = "0.7.0", path = "crates/core/google-auth" }
 nanocode-bytes = { version = "0.7.0", path = "crates/core/bytes" }
+nanocode-cell-journal = { version = "0.7.0", path = "crates/core/cell-journal" }
 nanocode-machine = { version = "0.7.0", path = "crates/core/machine" }
 nanocode-mcp = { version = "0.7.0", path = "crates/core/mcp" }
 nanocode-mcp-http = { version = "0.7.0", path = "crates/core/mcp-http" }

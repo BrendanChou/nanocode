@@ -1,6 +1,10 @@
-#[cfg(not(nanocode_claude_only))]
+#[cfg(all(feature = "codex", not(nanocode_claude_only)))]
 pub use nanocode_backend_codex::tools::*;
-#[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
+#[cfg(all(
+    feature = "code-mode",
+    not(nanocode_gates_only),
+    any(not(target_family = "wasm"), feature = "local-cells")
+))]
 pub use nanocode_code_mode::code_mode::{cell_memory, set_cell_memory, set_interrupt_checks};
 
 #[cfg(all(target_family = "wasm", not(nanocode_gates_only)))]
@@ -10,7 +14,11 @@ pub use nanocode_tool_runtime::{
     ForegroundOutput, ambient_sensitive_environment, mcp, remote, run_bash, shell,
 };
 
-#[cfg(all(not(target_family = "wasm"), not(nanocode_claude_only)))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    feature = "codex",
+    not(nanocode_claude_only)
+))]
 pub mod attachment {
     pub use nanocode_tool_runtime::attachment::*;
 

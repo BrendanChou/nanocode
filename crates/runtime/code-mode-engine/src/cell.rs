@@ -19,7 +19,7 @@ use serde_json::{Value, value::RawValue};
 
 use nanocode_tool_contracts::ToolOutputContent;
 
-use crate::journal::{CellJournaling, JournalEntry, JournalWriter};
+use nanocode_cell_journal::{CellJournaling, JournalEntry, JournalWriter};
 pub(crate) use crate::setup::{BOOTSTRAP_MODULE, NEXT, RUN_CELL};
 use crate::setup::{
     CATALOG, CLEAR_TIMEOUT, CONTENT, Definitions, EXIT, LOAD, NOTIFY, SET_TIMEOUT, SETTLE, SETTLED,

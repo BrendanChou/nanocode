@@ -20,6 +20,7 @@ rustdoc-args = ["-D", "warnings"]
 nanocode-digest.workspace = true
 nanocode-types-core.workspace = true
 nanocode-audio.workspace = true
+nanocode-cell-journal.workspace = true
 nanocode-image.workspace = true
 nanocode-platform.workspace = true
 nanocode-process-contracts.workspace = true

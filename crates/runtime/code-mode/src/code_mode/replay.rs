@@ -10,7 +10,7 @@ use nanocode_sync::watch;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, value::RawValue};
 
-use nanocode_code_mode_engine::{JournalEntry, SharedJournal};
+use nanocode_cell_journal::{JournalEntry, SharedJournal};
 use nanocode_sync::{Atom, Inbox, OnceCell, Set, mpsc, oneshot};
 
 use crate::embedded::HostFuture;

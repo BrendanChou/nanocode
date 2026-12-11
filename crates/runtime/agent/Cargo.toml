@@ -29,14 +29,12 @@ serde_json.workspace = true
 [features]
 default = ["full"]
 full = ["dep:nanocode-subagents"]
+local-cells = ["nanocode-code-mode/local-cells"]
 
 [target.'cfg(not(nanocode_gates_only))'.dependencies]
 nanocode-durability.workspace = true
 
-[target.'cfg(all(target_family = "wasm", not(nanocode_gates_only)))'.dependencies]
-nanocode-code-mode = { workspace = true, features = ["local-cells"] }
-
-[target.'cfg(all(target_family = "wasm", nanocode_gates_only))'.dependencies]
+[target.'cfg(target_family = "wasm")'.dependencies]
 nanocode-code-mode.workspace = true
 
 [lints]

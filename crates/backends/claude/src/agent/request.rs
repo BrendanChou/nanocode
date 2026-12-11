@@ -1213,6 +1213,10 @@ fn intact_tool_results(messages: &[HistoryMessage]) -> Vec<String> {
         if message.role() != Role::User || message.is_cleared() {
             continue;
         }
+        if let Some(intact) = message.intact_results() {
+            ids.extend(intact);
+            continue;
+        }
         let view = message.view();
         for block in &view.content {
             if let ContentBlock::ToolResult {

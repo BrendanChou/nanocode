@@ -7,7 +7,9 @@ use crate::durability_rt::EncodedPayload;
 use nanocode_sync::{SharedStr, SwapOption};
 use nanocode_sys::TipVec;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde_json::value::RawValue;
 use std::{
+    borrow::Cow,
     collections::HashSet,
     ops::{Deref, DerefMut},
     sync::{
@@ -1696,6 +1698,78 @@ impl Drop for MessageMut<'_> {
     }
 }
 
+#[derive(Deserialize)]
+struct ResultsOnly<'a> {
+    #[serde(borrow)]
+    content: Vec<ResultOnly<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ResultOnly<'a> {
+    #[serde(borrow)]
+    content: Option<&'a RawValue>,
+    #[serde(borrow)]
+    is_error: Option<&'a RawValue>,
+    #[serde(borrow, rename = "type")]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    tool_use_id: Option<&'a RawValue>,
+}
+
+#[derive(Deserialize)]
+struct TextOnly<'a> {
+    #[serde(borrow)]
+    text: Option<&'a RawValue>,
+}
+
+const ESCAPED_CHAR_MAX: usize = r"\u0000".len();
+
+fn intact_results(json: &str) -> Option<Vec<String>> {
+    let message: ResultsOnly<'_> = serde_json::from_str(json).ok()?;
+    let mut ids = Vec::new();
+    for block in message.content {
+        if block.kind != "tool_result" {
+            continue;
+        }
+        let id: String = serde_json::from_str(block.tool_use_id?.get()).ok()?;
+        let failed = match block.is_error {
+            Some(raw) => serde_json::from_str::<Option<bool>>(raw.get()).ok()? == Some(true),
+            None => false,
+        };
+        if !failed && !cleared_result(block.content?)? {
+            ids.push(id);
+        }
+    }
+    Some(ids)
+}
+
+fn cleared_result(content: &RawValue) -> Option<bool> {
+    let json = content.get();
+    if json.starts_with('"') {
+        return Some(cleared_text(json));
+    }
+    if !json.starts_with('[') {
+        return None;
+    }
+    let blocks: Vec<&RawValue> = serde_json::from_str(json).ok()?;
+    let [block] = blocks.as_slice() else {
+        return Some(false);
+    };
+    if !block.get().starts_with('{') {
+        return Some(false);
+    }
+    let block: TextOnly<'_> = serde_json::from_str(block.get()).ok()?;
+    Some(block.text.is_some_and(|text| cleared_text(text.get())))
+}
+
+fn cleared_text(json: &str) -> bool {
+    let cleared = super::clearing::CLEARED;
+    if !json.starts_with('"') || json.len() > cleared.len() * ESCAPED_CHAR_MAX + 2 {
+        return false;
+    }
+    serde_json::from_str::<Cow<'_, str>>(json).is_ok_and(|text| text == cleared)
+}
+
 #[derive(Serialize)]
 struct PagedOut<'a> {
     role: Role,
@@ -1783,6 +1857,13 @@ impl HistoryMessage {
 
     pub(super) fn view(&self) -> MessageView<'static> {
         MessageView::Shared(self.typed())
+    }
+
+    pub(super) fn intact_results(&self) -> Option<Vec<String>> {
+        if self.is_cleared() || self.0.has_typed() {
+            return None;
+        }
+        self.with_json(intact_results).ok().flatten()
     }
 
     pub(super) fn any_block(&self, check: impl FnMut(&ContentBlock) -> bool) -> bool {

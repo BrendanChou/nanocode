@@ -15,6 +15,7 @@ default = ["builtins"]
 builtins = []
 
 [dependencies]
+nanocode-cell-journal.workspace = true
 nanocode-compression.workspace = true
 nanocode-platform.workspace = true
 nanocode-sync.workspace = true
