@@ -33,6 +33,4 @@ void __wasm_longjmp(void *env, int value)
 	__builtin_wasm_throw(1, &jump->argument);
 }
 
-#if !defined(__clang_major__) || __clang_major__ < 19
-__asm__(".globl __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");
-#endif
+__asm__(".weak __c_longjmp\n.tagtype __c_longjmp i32\n__c_longjmp:\n");
