@@ -14,7 +14,7 @@ use nanocode_durability_core::{
     Settle, Sql, SqlAccess, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, StoreError,
     StoreFuture,
 };
-use nanocode_gatelog::SqlGates;
+use nanocode_gatelog::{GateStore, SqlGates};
 use nanocode_sync::{StreamExt, block_on, oneshot, unbounded};
 use rusqlite::{
     Connection,
@@ -24,7 +24,14 @@ use rusqlite::{
     types::{Value, ValueRef},
 };
 
+mod log_dump;
 pub mod sim;
+
+pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
+
+pub const GATES: &str = "gates.sqlite";
+
+const HOME_BUSY: Duration = Duration::from_secs(10);
 
 const PAGE_SIZE: &str = "PRAGMA page_size = 512";
 
@@ -111,6 +118,12 @@ fn wal_frames(_wal: &Wal, frames: c_int) -> rusqlite::Result<()> {
 
 pub async fn open(path: &Path, synchronous: Synchronous) -> Result<SqlGates<Sqlite>, StoreError> {
     SqlGates::sole(Arc::new(Sqlite::open(path, synchronous)?)).await
+}
+
+pub async fn home_gates(home: &Path) -> Result<Arc<dyn GateStore + Send + Sync>, StoreError> {
+    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
+    let host = Sqlite::waiting(&home.join(GATES), Synchronous::Full, HOME_BUSY)?;
+    Ok(Arc::new(SqlGates::sole(Arc::new(host)).await?))
 }
 
 const READ_BATCH_BYTES: usize = 64 * 1024;

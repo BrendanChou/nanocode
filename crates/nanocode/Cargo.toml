@@ -36,6 +36,7 @@ nanocode-code-mode = { path = "../runtime/code-mode", version = "0.7.0", optiona
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-process.workspace = true
+nanocode-store-sqlite.workspace = true
 nanocode-computer = { workspace = true, optional = true }
 
 [target.'cfg(not(target_family = "wasm"))'.dev-dependencies]

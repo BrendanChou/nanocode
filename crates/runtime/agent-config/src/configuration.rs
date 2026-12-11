@@ -1,4 +1,9 @@
-use std::{path::Path, sync::Arc};
+use std::{
+    future::Future,
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::Arc,
+};
 
 use nanocode_agent_core::{AgentHandle, BackendId, ModelSelection, Result, backend::BackendFuture};
 use nanocode_durability::{CheckpointFormat, SessionStore, SharedStore};
@@ -219,10 +224,24 @@ pub trait DefaultRuntimeBackend: RuntimeBackend + Clone {
     fn builtin_format() -> Arc<dyn CheckpointFormat>;
 }
 
+pub type HomeGates = Pin<
+    Box<
+        dyn Future<
+            Output = std::result::Result<
+                Arc<dyn nanocode_gatelog::GateStore + Send + Sync>,
+                nanocode_durability::StoreError,
+            >,
+        >,
+    >,
+>;
+
 pub trait BuiltinFormats {
     fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>>;
     fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
         Vec::new()
+    }
+    fn home_gates(_home: PathBuf) -> Option<HomeGates> {
+        None
     }
 }
 

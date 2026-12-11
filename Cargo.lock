@@ -198,6 +198,7 @@ dependencies = [
  "nanocode-psh-embedded",
  "nanocode-scope",
  "nanocode-store-sql",
+ "nanocode-store-sqlite",
  "nanocode-subagents",
  "nanocode-sync",
  "nanocode-sys",
@@ -241,6 +242,7 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability",
+ "nanocode-gatelog",
  "nanocode-gates",
  "nanocode-process-contracts",
  "nanocode-sync",
@@ -279,7 +281,6 @@ dependencies = [
  "nanocode-platform",
  "nanocode-process",
  "nanocode-process-contracts",
- "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
@@ -636,6 +637,7 @@ dependencies = [
  "nanocode-process",
  "nanocode-psh",
  "nanocode-psh-embedded",
+ "nanocode-store-sqlite",
  "nanocode-sync",
  "nanocode-sys",
  "nanocode-tempo",
@@ -1482,6 +1484,7 @@ dependencies = [
  "nanocode-gatelog",
  "nanocode-sync",
  "rusqlite",
+ "serde_json",
 ]
 
 [[package]]

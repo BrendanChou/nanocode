@@ -856,13 +856,13 @@ async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
             let _ = dump.jsonl;
             dump.home = dump.home.or(fallback_home);
             let home = host::home_dir(dump.home.as_deref())?;
-            let options = nanocode_agent_host::resolve_db_and_session(
+            let options = nanocode_store_sqlite::resolve_db_and_session(
                 &home,
                 dump.target.as_deref(),
                 dump.session,
             );
             let mut out = std::io::BufWriter::new(std::io::stdout());
-            nanocode_agent_host::dump_jsonl(&options, &mut out).await?;
+            nanocode_store_sqlite::dump_jsonl(&options, &mut out).await?;
             Ok(())
         }
     }

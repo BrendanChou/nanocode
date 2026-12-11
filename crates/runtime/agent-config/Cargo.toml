@@ -15,6 +15,7 @@ nanocode-sync.workspace = true
 nanocode-agent-core.workspace = true
 nanocode-durability.workspace = true
 nanocode-gates.workspace = true
+nanocode-gatelog.workspace = true
 nanocode-tool-host.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-process-contracts.workspace = true

@@ -248,7 +248,7 @@ async fn open_gates(
     let extract: std::sync::Arc<dyn nanocode_gates::Extract> = std::sync::Arc::new(
         nanocode_backend_codex::durability::CodexExtract::new(false, Vec::new()),
     );
-    let gates = nanocode_agent_host::home_gates(home).await?;
+    let gates = nanocode_store_sqlite::home_gates(home).await?;
     let (store, gates) = nanocode_agent_host::gate_sessions(gates, extract);
     Ok((nanocode_agent::session_store::<Defaults, _>(store)?, gates))
 }

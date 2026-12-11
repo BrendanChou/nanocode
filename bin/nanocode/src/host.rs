@@ -1278,7 +1278,7 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
-    Ok(nanocode_agent_host::home_gates(home).await?)
+    Ok(nanocode_store_sqlite::home_gates(home).await?)
 }
 
 pub async fn open_gate_listing(
