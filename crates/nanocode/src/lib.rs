@@ -251,7 +251,7 @@ pub mod turnlog {
     pub use nanocode_turnlog::*;
 }
 
-#[cfg(feature = "subagents")]
+#[cfg(feature = "subagents-lite")]
 pub use nanocode_subagents::{
     AgentContext, AgentDescriptor, AgentId, AgentMessageUpdate, AgentStatus, AgentUpdate,
     RunningSubagents, ScopedAgentUpdate, SubagentCompletion, SubagentControl, SubagentRuntimeId,
@@ -502,9 +502,9 @@ impl<F: nanocode_agent_config::configuration::DefaultRuntimeBackend>
 }
 pub type NanocodeBuilder<B = nanocode_agent::Unselected> =
     nanocode_agent::RuntimeBuilder<B, Defaults>;
-#[cfg(feature = "subagents")]
+#[cfg(feature = "subagents-lite")]
 pub use nanocode_agent::SubagentUpdates;
-#[cfg(feature = "subagents")]
+#[cfg(feature = "subagents-lite")]
 pub use nanocode_agent::{ChildHost, ChildSpec, ChildToolCall, ChildTurn, RemoteChildren};
 pub use nanocode_agent::{
     DurableOutcome, EventSink, PromptRejection, SessionEvent, SessionEvents, SpawnBuilder,
@@ -520,7 +520,7 @@ pub use nanocode_scope as scope;
 
 pub mod gates {
     pub use nanocode_agent::GateLog;
-    #[cfg(feature = "subagents")]
+    #[cfg(feature = "subagents-lite")]
     pub use nanocode_agent::gate_children;
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_agent_host::{GateLogs, gate_sessions};
@@ -545,7 +545,6 @@ pub mod gates {
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
-    #[cfg(not(nanocode_gates_only))]
     pub use nanocode_agent::{
         Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
         LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
@@ -581,7 +580,7 @@ pub use nanocode_backend_claude as claude;
 #[doc(inline)]
 pub use nanocode_agent::durability;
 
-#[cfg(feature = "subagents")]
+#[cfg(feature = "subagents-lite")]
 #[doc(inline)]
 pub use nanocode_subagents as subagents;
 
@@ -616,11 +615,11 @@ pub mod prelude {
 
     pub use crate::DurableAgentExt;
     pub use crate::Nanocode;
-    #[cfg(feature = "subagents")]
+    #[cfg(feature = "subagents-lite")]
     pub use crate::SubagentUpdates;
     #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
     pub use crate::Tool;
-    #[cfg(feature = "subagents")]
+    #[cfg(feature = "subagents-lite")]
     pub use crate::{AgentStatus, AgentUpdate, ScopedAgentUpdate, SubagentControl};
     #[cfg(not(target_family = "wasm"))]
     pub use crate::{Runner, RunnerPool, RunnerServerConfig};

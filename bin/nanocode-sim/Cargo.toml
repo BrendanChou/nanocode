@@ -54,7 +54,7 @@ nanocode-platform.workspace = true
 nanocode-process.workspace = true
 nanocode-process-contracts.workspace = true
 nanocode-sandbox = { path = "../../crates/integrations/sandbox" }
-nanocode-subagents.workspace = true
+nanocode-subagents = { workspace = true, features = ["board"] }
 rustls.workspace = true
 nanocode-sync.workspace = true
 nanocode-repo-cache.workspace = true

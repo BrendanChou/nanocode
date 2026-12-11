@@ -55,7 +55,7 @@ nanocode-agent-host.workspace = true
 nanocode-durability = { workspace = true }
 nanocode-mcp-events.workspace = true
 nanocode-scope.workspace = true
-nanocode-subagents = { workspace = true, optional = true, default-features = false }
+nanocode-subagents = { workspace = true, optional = true }
 nanocode-tool-runtime.workspace = true
 nanocode-turnlog.workspace = true
 nanocode-log-query-runtime = { workspace = true, optional = true }
