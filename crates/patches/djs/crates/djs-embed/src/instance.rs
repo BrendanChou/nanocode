@@ -480,6 +480,49 @@ impl Instance {
         }
     }
 
+    pub fn check_async_body_syntax(&mut self, body: &str) -> Result<(), String> {
+        const PREFIX: &str = "async function anonymous(\n) {\n\"use strict\";";
+        const SUFFIX: &str = "\n}";
+        const PARAMS_CLOSE: u32 = 26;
+        let total = PREFIX.len() + body.len() + SUFFIX.len();
+        let mut stack_buf = [0u8; 512];
+        let mut heap_buf;
+        let src: &[u8] = if total <= stack_buf.len() {
+            let p = PREFIX.len();
+            let b = body.len();
+            stack_buf[..p].copy_from_slice(PREFIX.as_bytes());
+            stack_buf[p..p + b].copy_from_slice(body.as_bytes());
+            stack_buf[p + b..total].copy_from_slice(SUFFIX.as_bytes());
+            &stack_buf[..total]
+        } else {
+            heap_buf = Vec::with_capacity(total);
+            heap_buf.extend_from_slice(PREFIX.as_bytes());
+            heap_buf.extend_from_slice(body.as_bytes());
+            heap_buf.extend_from_slice(SUFFIX.as_bytes());
+            &heap_buf
+        };
+        let mut opts = djs_core::compiler::CompileOptions::script("<input>");
+        opts.typescript = true;
+        let mut syntax_err: Option<String> = None;
+        let _ = self.guard(|vm| -> Result<(), Error> {
+            if let Err(e) = djs_core::compiler::compile_dynamic_function(
+                vm.heap_mut(),
+                src,
+                &opts,
+                djs_core::compiler::DynamicKind::Async,
+                PARAMS_CLOSE,
+            ) && matches!(e.kind, djs_core::compiler::CompileErrorKind::Syntax)
+            {
+                syntax_err = Some(format!("SyntaxError: {}", e.message));
+            }
+            Ok(())
+        });
+        match syntax_err {
+            Some(msg) => Err(msg),
+            None => Ok(()),
+        }
+    }
+
     fn start_with(
         &mut self,
         what: impl Fn() -> String,
@@ -656,7 +699,9 @@ impl Instance {
     pub fn resolve_with_builder(
         &mut self,
         id: CallId,
-        build: impl FnOnce(&mut djs_core::json::HeapBuilder<'_>) -> Result<(), djs_core::heap::HeapError>,
+        build: impl FnOnce(
+            &mut djs_core::json::HeapBuilder<'_>,
+        ) -> Result<(), djs_core::heap::HeapError>,
     ) -> Result<(), Error> {
         self.settle_with(id, |vm| {
             let opts = djs_core::json::ParseOptions {
@@ -893,8 +938,11 @@ fn settle(vm: &mut Vm, c: &mut Call, idle: bool) -> Result<Step, Error> {
         .map(|reason| match exception(vm, reason) {
             Error::Exception(e) => {
                 if let Some(stack) = e.stack.filter(|s| !s.is_empty()) {
-                    format!("Unhandled promise rejection: {}
-{stack}", e.message)
+                    format!(
+                        "Unhandled promise rejection: {}
+{stack}",
+                        e.message
+                    )
                 } else {
                     format!("Unhandled promise rejection: {}", e.message)
                 }
@@ -969,10 +1017,11 @@ impl HostCall<'_> {
         handled: bool,
     ) -> Result<(), Error> {
         let v = self.args.get(i).copied().unwrap_or(Raw::UNDEFINED);
-        self.instance.settle_with(target, |vm| match (fulfilled, handled) {
-            (true, _) => vm.resolve_host_call(target.0, Ok(v)),
-            (false, true) => vm.reject_host_call_handled(target.0, v),
-            (false, false) => vm.resolve_host_call(target.0, Err(v)),
-        })
+        self.instance
+            .settle_with(target, |vm| match (fulfilled, handled) {
+                (true, _) => vm.resolve_host_call(target.0, Ok(v)),
+                (false, true) => vm.reject_host_call_handled(target.0, v),
+                (false, false) => vm.resolve_host_call(target.0, Err(v)),
+            })
     }
 }

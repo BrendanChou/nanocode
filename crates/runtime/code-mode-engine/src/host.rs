@@ -643,8 +643,16 @@ impl EmbeddedHost {
             return Ok(());
         }
         if self.typecheck
-            && let Err(message) = crate::typecheck::typecheck_source(source, &tools)
+            && let Err(type_error) = crate::typecheck::typecheck_source(source, &tools)
         {
+            let message = match prepared(&tools, prelude.as_ref())
+                .ok()
+                .and_then(|prepared| prepared.instance().ok())
+                .and_then(|mut instance| instance.check_async_body_syntax(source).err())
+            {
+                Some(syntax_error) => syntax_error,
+                None => type_error,
+            };
             self.state.begin(execution_id, stored, tools, journaling);
             self.state.send(RuntimeEvent::Error {
                 cell_id: execution_id,
@@ -1241,6 +1249,25 @@ text(JSON.stringify(proc));
             let (_, texts, error) = run_cell(source, None);
             assert_eq!(error, None, "source={source}");
             assert_eq!(texts, vec![expected], "source={source}");
+        }
+    }
+
+    #[test]
+    fn syntax_error_beats_typecheck_error_on_broken_template_literal() {
+        let mut host = EmbeddedHost::spawn().unwrap().with_typecheck(true);
+        let tools = Arc::new(CellTools::encode(&[]).unwrap());
+        let src = "const s = String.raw`hello `world`.The`;";
+        host.start_cell(1, src, HashMap::new(), tools, None, None, Interrupt::new())
+            .unwrap();
+        let event = nanocode_sync::block_on(host.read_event()).unwrap();
+        match event {
+            RuntimeEvent::Error { message, .. } => {
+                assert!(
+                    message.starts_with("SyntaxError:"),
+                    "expected SyntaxError, got: {message}"
+                );
+            }
+            _ => panic!("expected Error event"),
         }
     }
 }
