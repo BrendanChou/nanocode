@@ -46,10 +46,67 @@ fn write_failed() -> CodeModeHostError {
     CodeModeHostError::new("socket write failed")
 }
 
-impl<M: Send + 'static> MessageWriter<M> {
-    pub fn new<Si>(
-        mut sink: Si,
+async fn feed_batch<Si, M>(
+    sink: &mut Si,
+    codec: &mut FrameCodec<M>,
+    batch: &mut Vec<String>,
+) -> bool
+where
+    Si: Sink<M> + Unpin,
+{
+    let ok = match codec {
+        FrameCodec::Text(to_text) => {
+            let mut ok = true;
+            for frame in batch.drain(..) {
+                if sink.feed(to_text(frame)).await.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        }
+        FrameCodec::Zstd { encoder, to_binary } => {
+            let bytes = encoder.encode_batch(batch);
+            sink.feed(to_binary(bytes)).await.is_ok()
+        }
+    };
+    batch.clear();
+    ok
+}
+
+enum FrameCodec<M> {
+    Text(fn(String) -> M),
+    Zstd {
+        encoder: WireEncoder,
         to_binary: fn(Vec<u8>) -> M,
+    },
+}
+
+impl<M: Send + 'static> MessageWriter<M> {
+    pub fn new<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M) -> (Self, impl Future<Output = ()> + Send)
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+    {
+        Self::with_codec(
+            sink,
+            FrameCodec::Zstd {
+                encoder: WireEncoder::new(),
+                to_binary,
+            },
+        )
+    }
+
+    pub fn new_text<Si>(sink: Si) -> (Self, impl Future<Output = ()> + Send)
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+        M: From<String>,
+    {
+        Self::with_codec(sink, FrameCodec::Text(M::from))
+    }
+
+    fn with_codec<Si>(
+        mut sink: Si,
+        mut codec: FrameCodec<M>,
     ) -> (Self, impl Future<Output = ()> + Send)
     where
         Si: Sink<M> + Unpin + Send + 'static,
@@ -59,7 +116,6 @@ impl<M: Send + 'static> MessageWriter<M> {
         let failed = Arc::new(AtomicBool::new(false));
         let failed_writer = Arc::clone(&failed);
         let writer = async move {
-            let mut encoder = WireEncoder::new();
             let mut waiting = Vec::new();
             let mut batch = Vec::new();
             while let Some(write) = written.recv().await {
@@ -71,12 +127,10 @@ impl<M: Send + 'static> MessageWriter<M> {
                         Queued::Raw(messages) => {
                             if !batch.is_empty() {
                                 if wrote {
-                                    let bytes = encoder.encode_batch(&batch);
-                                    if sink.feed(to_binary(bytes)).await.is_err() {
-                                        wrote = false;
-                                    }
+                                    wrote = feed_batch(&mut sink, &mut codec, &mut batch).await;
+                                } else {
+                                    batch.clear();
                                 }
-                                batch.clear();
                             }
                             for message in messages {
                                 if wrote && sink.feed(message).await.is_err() {
@@ -90,12 +144,10 @@ impl<M: Send + 'static> MessageWriter<M> {
                 }
                 if !batch.is_empty() {
                     if wrote {
-                        let bytes = encoder.encode_batch(&batch);
-                        if sink.feed(to_binary(bytes)).await.is_err() {
-                            wrote = false;
-                        }
+                        wrote = feed_batch(&mut sink, &mut codec, &mut batch).await;
+                    } else {
+                        batch.clear();
                     }
-                    batch.clear();
                 }
                 wrote = wrote && sink.flush().await.is_ok();
                 for done in waiting.drain(..) {
@@ -117,6 +169,17 @@ impl<M: Send + 'static> MessageWriter<M> {
         Si: Sink<M> + Unpin + Send + 'static,
     {
         let (writer, writing) = Self::new(sink, to_binary);
+        nanocode_platform::spawn_task(writing);
+        writer
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn spawn_text<Si>(sink: Si) -> Self
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+        M: From<String>,
+    {
+        let (writer, writing) = Self::new_text(sink);
         nanocode_platform::spawn_task(writing);
         writer
     }
@@ -394,7 +457,7 @@ pub fn websocket<St, M, E>(
     writer: MessageWriter<M>,
     max_frame_bytes: Option<usize>,
     resumes: Option<String>,
-    mut decoder: WireDecoder,
+    decoder: impl Into<Option<WireDecoder>>,
     classify: fn(M) -> SocketMessage<M>,
     ping: fn() -> M,
     (interval, timeout): (std::time::Duration, std::time::Duration),
@@ -411,6 +474,7 @@ where
         atomic::{AtomicU64, Ordering},
     };
 
+    let mut decoder = decoder.into();
     let start = nanocode_platform::now();
     let answered = Arc::new(AtomicU64::new(0));
     let (replies, pong) = (writer.clone(), Arc::clone(&answered));
@@ -420,20 +484,33 @@ where
         while let Some(item) = stream.next().await {
             let message = item.map(classify).map_err(drop);
             match message {
-                Ok(SocketMessage::Text(_)) => {
-                    let _ = tx.send(Err("hand wire requires zstd-stream binary frames".into()));
-                    return;
-                }
-                Ok(SocketMessage::Binary(bytes)) => match decoder.decode(&bytes) {
-                    Ok(frames) => {
-                        for frame in frames {
-                            if tx.send(Ok(frame)).is_err() {
-                                return;
-                            }
+                Ok(SocketMessage::Text(text)) => match decoder.as_ref() {
+                    Some(_) => {
+                        let _ = tx.send(Err("hand wire requires zstd-stream binary frames".into()));
+                        return;
+                    }
+                    None => {
+                        if tx.send(Ok(text)).is_err() {
+                            return;
                         }
                     }
-                    Err(err) => {
-                        let _ = tx.send(Err(err.to_string()));
+                },
+                Ok(SocketMessage::Binary(bytes)) => match decoder.as_mut() {
+                    Some(decoder) => match decoder.decode(&bytes) {
+                        Ok(frames) => {
+                            for frame in frames {
+                                if tx.send(Ok(frame)).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            let _ = tx.send(Err(err.to_string()));
+                            return;
+                        }
+                    },
+                    None => {
+                        let _ = tx.send(Err("text required".into()));
                         return;
                     }
                 },

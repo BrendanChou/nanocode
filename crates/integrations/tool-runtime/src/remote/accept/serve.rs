@@ -126,25 +126,13 @@ impl Acceptor {
     async fn upgrade(self: &Arc<Self>, io: Replayed) -> Result<(), String> {
         let mut bound: Option<Binding> = None;
         let mut offered = None;
+        let mut zstd = false;
         let callback = |request: &server::Request, mut response: server::Response| match (self
             .authorize)(
             request.uri().path(),
             request.headers(),
         ) {
             Ok(binding) => {
-                if negotiate_wire(
-                    request
-                        .headers()
-                        .get(WIRE_HEADER)
-                        .and_then(|value| value.to_str().ok()),
-                ) != Some(WIRE_ZSTD_STREAM)
-                {
-                    let mut rejection = server::ErrorResponse::new(Some(
-                        "hand requires nanocode-wire: zstd-stream".into(),
-                    ));
-                    *rejection.status_mut() = nanocode_http::StatusCode::UPGRADE_REQUIRED;
-                    return Err(rejection);
-                }
                 bound = Some(binding);
                 if let Some(digest) = request.headers().get(CATALOG_HEADER)
                     && let Some(lease) = digest
@@ -157,10 +145,19 @@ impl Acceptor {
                         .insert(CATALOG_HEADER, digest.clone());
                     offered = Some(lease);
                 }
-                response.headers_mut().insert(
-                    WIRE_HEADER,
-                    nanocode_http::header::HeaderValue::from_static(WIRE_ZSTD_STREAM),
-                );
+                if negotiate_wire(
+                    request
+                        .headers()
+                        .get(WIRE_HEADER)
+                        .and_then(|value| value.to_str().ok()),
+                ) == Some(WIRE_ZSTD_STREAM)
+                {
+                    response.headers_mut().insert(
+                        WIRE_HEADER,
+                        nanocode_http::header::HeaderValue::from_static(WIRE_ZSTD_STREAM),
+                    );
+                    zstd = true;
+                }
                 Ok(response)
             }
             Err(refusal) => {
@@ -183,15 +180,18 @@ impl Acceptor {
             .key;
         let (mut sink, stream) = socket.split();
         let mut stream = stream.map(|message| message.map(Frame));
-        let mut decoder = WireDecoder::new(limit);
+        let mut decoder = zstd.then(|| WireDecoder::new(limit));
         let first = async {
-            match stream.next().await {
-                Some(Ok(Frame(Message::Binary(bytes)))) => match decoder.decode(&bytes) {
-                    Ok(mut frames) if !frames.is_empty() => Some(Some(frames.remove(0))),
-                    _ => Some(None),
-                },
-                Some(Ok(_)) => Some(None),
-                Some(Err(_)) | None => None,
+            match (decoder.as_mut(), stream.next().await) {
+                (Some(decoder), Some(Ok(Frame(Message::Binary(bytes))))) => {
+                    match decoder.decode(&bytes) {
+                        Ok(mut frames) if !frames.is_empty() => Some(Some(frames.remove(0))),
+                        _ => Some(None),
+                    }
+                }
+                (None, Some(Ok(Frame(Message::Text(text))))) => Some(Some(text.into())),
+                (_, Some(Ok(_))) => Some(None),
+                (_, Some(Err(_)) | None) => None,
             }
         };
         let (catalog, _lease) = read_held_catalog(
@@ -213,7 +213,16 @@ impl Acceptor {
         }
         let sink = sink
             .with(|frame: Frame| std::future::ready(Ok::<_, nanocode_websocket::Error>(frame.0)));
-        let (writer, writing) = MessageWriter::new(sink, binary);
+        let (writer, writing): (
+            MessageWriter<Frame>,
+            Pin<Box<dyn Future<Output = ()> + Send>>,
+        ) = if zstd {
+            let (writer, writing) = MessageWriter::new(sink, binary);
+            (writer, Box::pin(writing))
+        } else {
+            let (writer, writing) = MessageWriter::new_text(sink);
+            (writer, Box::pin(writing))
+        };
         let beat = (self.options.ping, self.options.heartbeat_timeout);
         let (link, heartbeat) = websocket(
             stream,

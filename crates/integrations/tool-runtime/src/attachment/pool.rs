@@ -576,9 +576,6 @@ impl RunnerPool {
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
         let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
-            let decoder = decoder.ok_or_else(|| {
-                AttachmentError::Catalog("hand requires nanocode-wire: zstd-stream".into())
-            })?;
             let transport = SocketTransport::established(
                 socket,
                 first,
@@ -1369,7 +1366,7 @@ const DUPLICATE_EXECUTOR: &str = "another runner already uses this name; pass a 
 async fn incoming_executor(
     socket: nanocode_websocket::WebSocketStream<TcpStream>,
     first: String,
-    decoder: crate::remote::WireDecoder,
+    decoder: Option<crate::remote::WireDecoder>,
     pool: Weak<PoolInner>,
     endpoint: String,
     timeout: Option<Duration>,
@@ -1702,9 +1699,6 @@ async fn incoming(
         .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
     let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
     if code_mode_catalog(&first) {
-        let decoder = decoder.ok_or_else(|| {
-            AttachmentError::Catalog("hand requires nanocode-wire: zstd-stream".into())
-        })?;
         return incoming_executor(
             socket, first, decoder, pool, endpoint, timeout, mode, workspace,
         )
