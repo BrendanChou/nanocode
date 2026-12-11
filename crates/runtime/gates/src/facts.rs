@@ -2502,6 +2502,23 @@ impl GateFacts {
         self
     }
 
+    pub async fn reopen(&self, state: &str) -> Result<bool, GatesError> {
+        let Some(log) = self.logs.get(state) else {
+            return Ok(false);
+        };
+        let Some(task) = log.task.get() else {
+            return Ok(false);
+        };
+        match task.fenced().await {
+            Ok(None) => return Ok(false),
+            Ok(Some(_)) | Err(GatesError::Stopped) => {}
+            Err(error) => return Err(error),
+        }
+        self.logs
+            .remove_if(state, |kept| Arc::ptr_eq(kept, &log));
+        Ok(true)
+    }
+
     #[must_use]
     pub fn log(&self, state: &str) -> Arc<GateFactLog> {
         if let Some(log) = self.logs.get(state) {
