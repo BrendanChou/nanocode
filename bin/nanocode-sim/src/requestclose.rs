@@ -192,6 +192,7 @@ struct Wire {
     waits: AtomicBool,
     answered: AtomicBool,
     hold_completion: AtomicBool,
+    completion_held: AtomicBool,
     slow_completion: AtomicBool,
     hang: Atom<Option<(String, String)>>,
 }
@@ -323,8 +324,11 @@ impl HttpTransport for WireTransport {
                 .map(content)
                 .is_some_and(|text| text.contains(RESULT_B));
             if completion {
-                while self.0.hold_completion.load(Ordering::Acquire) {
-                    nanocode_platform::sleep(Duration::from_millis(25)).await;
+                if self.0.hold_completion.load(Ordering::Acquire) {
+                    self.0.completion_held.store(true, Ordering::Release);
+                    while self.0.hold_completion.load(Ordering::Acquire) {
+                        nanocode_platform::sleep(Duration::from_millis(25)).await;
+                    }
                 }
                 if self.0.slow_completion.load(Ordering::Acquire) {
                     nanocode_platform::sleep(Duration::from_millis(350)).await;
@@ -394,7 +398,9 @@ impl InboxHost for Inbox {
             });
             for event in &events {
                 if let Ok(body) = serde_json::from_str::<Value>(event.event.get()) {
-                    if body.pointer("/event/payload/replayed").and_then(Value::as_bool)
+                    if body
+                        .pointer("/event/payload/replayed")
+                        .and_then(Value::as_bool)
                         == Some(true)
                         && let Some(id) = &event.request_id
                     {
@@ -471,7 +477,6 @@ fn epoch<T>(
     }
     (ended, result.into_inner())
 }
-
 
 struct NoEffects;
 
@@ -742,17 +747,22 @@ async fn watch<L: Submittable + ?Sized>(
         if case == Case::HostOwnedCancelCompletion {
             loop {
                 nanocode_platform::sleep(Duration::from_millis(25)).await;
-                let completion = inbox
+                if !wire.completion_held.load(Ordering::Acquire) {
+                    continue;
+                }
+                let completions: Vec<String> = inbox
                     .agent()
                     .turn_controls()
                     .into_iter()
                     .map(|(id, _)| id)
-                    .find(|id| id.starts_with("subagent-completion:"));
-                let Some(id) = completion else {
+                    .filter(|id| id.starts_with("subagent-completion:"))
+                    .collect();
+                if completions.is_empty() {
                     continue;
-                };
-                drop(inbox.cancel_guarded(&id, &serde_json::Map::new()).await);
-                nanocode_platform::sleep(Duration::from_millis(50)).await;
+                }
+                for id in completions {
+                    drop(inbox.cancel_guarded(&id, &serde_json::Map::new()).await);
+                }
                 wire.hold_completion.store(false, Ordering::Release);
                 break;
             }
@@ -785,9 +795,7 @@ async fn settle<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<(), String>
     ))
 }
 
-async fn inspect<L: TurnLog + ?Sized>(
-    process: &Process<L>,
-) -> Result<Option<TurnRecord>, String> {
+async fn inspect<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<Option<TurnRecord>, String> {
     process
         .inbox
         .log()
