@@ -2,7 +2,7 @@ use std::{
     collections::{HashMap, VecDeque},
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -30,6 +30,16 @@ static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(DEFAULT_INTERRUPT_CHECKS);
 
 #[cfg(not(target_family = "wasm"))]
 static INTERRUPT_CHECKS: AtomicU64 = AtomicU64::new(u64::MAX);
+
+static TYPECHECK: AtomicBool = AtomicBool::new(false);
+
+pub fn set_typecheck(enabled: bool) {
+    TYPECHECK.store(enabled, Ordering::Relaxed);
+}
+
+pub fn typecheck_enabled() -> bool {
+    TYPECHECK.load(Ordering::Relaxed)
+}
 
 pub fn set_interrupt_checks(checks: u64) {
     INTERRUPT_CHECKS.store(checks.max(1), Ordering::Relaxed);
@@ -581,6 +591,7 @@ pub struct EmbeddedHost {
     state: ExecutionState,
     machine: Option<Machine>,
     failure: Option<String>,
+    typecheck: bool,
 }
 
 impl EmbeddedHost {
@@ -589,7 +600,21 @@ impl EmbeddedHost {
             state: ExecutionState::new(),
             machine: None,
             failure: None,
+            typecheck: typecheck_enabled(),
         })
+    }
+
+    pub const fn with_typecheck(mut self, enabled: bool) -> Self {
+        self.typecheck = enabled;
+        self
+    }
+
+    pub const fn set_typecheck(&mut self, enabled: bool) {
+        self.typecheck = enabled;
+    }
+
+    pub const fn typecheck(&self) -> bool {
+        self.typecheck
     }
 
     pub async fn spawn_available() -> Result<Self, String> {
@@ -609,6 +634,17 @@ impl EmbeddedHost {
     ) -> Result<(), String> {
         self.machine = None;
         if let Err(message) = crate::precheck::precheck_source(source, &tools) {
+            self.state.begin(execution_id, stored, tools, journaling);
+            self.state.send(RuntimeEvent::Error {
+                cell_id: execution_id,
+                message,
+                stored: HashMap::new(),
+            });
+            return Ok(());
+        }
+        if self.typecheck
+            && let Err(message) = crate::typecheck::typecheck_source(source, &tools)
+        {
             self.state.begin(execution_id, stored, tools, journaling);
             self.state.send(RuntimeEvent::Error {
                 cell_id: execution_id,

@@ -86,13 +86,7 @@ pub(crate) fn precheck_source(source: &str, tools: &CellTools) -> Result<(), Str
                                 let line = count_lines(&bytes[..start]);
                                 p.advance();
                                 if let Some(arg) = p.parse_call_first_arg() {
-                                    validate_partial_root(
-                                        schema,
-                                        &arg,
-                                        is_function,
-                                        method,
-                                        line,
-                                    )?;
+                                    validate_partial_root(schema, &arg, is_function, method, line)?;
                                 }
                                 prev_was_dot = false;
                                 continue;
@@ -176,13 +170,13 @@ fn validate_partial_root(
             } else {
                 Value::Null
             };
-            schema.validate_root(&v).map_err(|e| {
-                format!("Invalid arguments for tools.{method}() at line {line}: {e}")
-            })
+            schema
+                .validate_root(&v)
+                .map_err(|e| format!("Invalid arguments for tools.{method}() at line {line}: {e}"))
         }
-        PartialArg::Value(v) => schema.validate_root(v).map_err(|e| {
-            format!("Invalid arguments for tools.{method}(...) at line {line}: {e}")
-        }),
+        PartialArg::Value(v) => schema
+            .validate_root(v)
+            .map_err(|e| format!("Invalid arguments for tools.{method}(...) at line {line}: {e}")),
         PartialArg::PartialObject { fields, has_spread } => {
             let dummy = Value::Object(Map::new());
             if !schema.types.matches_value(&dummy) {
@@ -218,7 +212,7 @@ fn validate_partial_root(
                     }
                 } else {
                     match &schema.additional {
-                        AdditionalProps::Allow => {}
+                        AdditionalProps::Allow | AdditionalProps::Implicit => {}
                         AdditionalProps::Deny => {
                             return Err(format!(
                                 "Invalid arguments for tools.{method}(...) at line {line}: unknown property '{k}'"
@@ -534,7 +528,12 @@ impl<'a> Scanner<'a> {
                     self.advance();
                 }
                 while self.peek().is_some_and(|b| {
-                    b.is_ascii_digit() || b == b'.' || b == b'e' || b == b'E' || b == b'+' || b == b'-'
+                    b.is_ascii_digit()
+                        || b == b'.'
+                        || b == b'e'
+                        || b == b'E'
+                        || b == b'+'
+                        || b == b'-'
                 }) {
                     self.advance();
                 }
@@ -628,7 +627,6 @@ impl<'a> Scanner<'a> {
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::precheck_source;
@@ -694,21 +692,21 @@ mod tests {
             )
             .is_ok()
         );
-        assert!(
-            precheck_source("await tools.phone_camera({ hand: 'ios' });", &tools).is_ok()
-        );
+        assert!(precheck_source("await tools.phone_camera({ hand: 'ios' });", &tools).is_ok());
     }
 
     #[test]
     fn rejects_provably_invalid_literal_calls() {
         let tools = sample_tools();
-        let err = precheck_source("await tools.read_file({ path: 'a.rs', pathh: 'b.rs' });", &tools)
-            .unwrap_err();
+        let err = precheck_source(
+            "await tools.read_file({ path: 'a.rs', pathh: 'b.rs' });",
+            &tools,
+        )
+        .unwrap_err();
         assert!(err.contains("read_file"), "{err}");
         assert!(err.contains("unknown property 'pathh'"), "{err}");
 
-        let err = precheck_source("await tools.read_file({ path: 123 });", &tools)
-            .unwrap_err();
+        let err = precheck_source("await tools.read_file({ path: 123 });", &tools).unwrap_err();
         assert!(err.contains("expected string"), "{err}");
 
         let err = precheck_source("await tools.search({});", &tools).unwrap_err();

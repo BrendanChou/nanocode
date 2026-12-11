@@ -28,6 +28,46 @@ impl TypeMask {
     }
 
     #[inline]
+    pub(crate) const fn is_any(self) -> bool {
+        self.0 == Self::ANY
+    }
+
+    #[inline]
+    pub(crate) const fn allows_null(self) -> bool {
+        (self.0 & Self::NULL) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_bool(self) -> bool {
+        (self.0 & Self::BOOL) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_int(self) -> bool {
+        (self.0 & Self::INT) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_num(self) -> bool {
+        (self.0 & Self::NUM) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_str(self) -> bool {
+        (self.0 & Self::STR) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_arr(self) -> bool {
+        (self.0 & Self::ARR) != 0
+    }
+
+    #[inline]
+    pub(crate) const fn allows_obj(self) -> bool {
+        (self.0 & Self::OBJ) != 0
+    }
+
+    #[inline]
     pub(crate) fn matches_value(self, value: &Value) -> bool {
         if self.0 == Self::ANY {
             return true;
@@ -161,6 +201,7 @@ impl ValidationErr {
 #[derive(Debug, Clone)]
 pub(crate) enum AdditionalProps {
     Allow,
+    Implicit,
     Deny,
     Schema(Box<CompiledSchema>),
 }
@@ -204,7 +245,10 @@ impl CompiledSchema {
         self.types.0 == TypeMask::ANY
             && self.properties.is_empty()
             && self.required.is_empty()
-            && matches!(self.additional, AdditionalProps::Allow)
+            && matches!(
+                self.additional,
+                AdditionalProps::Allow | AdditionalProps::Implicit
+            )
             && self.items.is_none()
             && self.prefix_items.is_empty()
             && self.enum_values.is_none()
@@ -290,14 +334,14 @@ impl CompiledSchema {
                         }
                     } else if is_root && !self.declares_hand && k == "hand" {
                         if !v.is_string() {
-                            return Err(
-                                ValidationErr::new("expected string for hand routing".to_owned())
-                                    .with_key(k),
-                            );
+                            return Err(ValidationErr::new(
+                                "expected string for hand routing".to_owned(),
+                            )
+                            .with_key(k));
                         }
                     } else {
                         match &self.additional {
-                            AdditionalProps::Allow => {}
+                            AdditionalProps::Allow | AdditionalProps::Implicit => {}
                             AdditionalProps::Deny => {
                                 return Err(ValidationErr::new(format!("unknown property '{k}'")));
                             }
@@ -377,9 +421,7 @@ impl CompiledSchema {
                     if let Some(max) = self.maximum
                         && f > max
                     {
-                        return Err(ValidationErr::new(format!(
-                            "{f} exceeds maximum {max}"
-                        )));
+                        return Err(ValidationErr::new(format!("{f} exceeds maximum {max}")));
                     }
                     if let Some(emin) = self.exclusive_minimum
                         && f <= emin
@@ -391,9 +433,7 @@ impl CompiledSchema {
                     if let Some(emax) = self.exclusive_maximum
                         && f >= emax
                     {
-                        return Err(ValidationErr::new(format!(
-                            "{f} must be less than {emax}"
-                        )));
+                        return Err(ValidationErr::new(format!("{f} must be less than {emax}")));
                     }
                 }
             }
@@ -533,6 +573,7 @@ fn compile_object(
 
     let additional = match map.get("additionalProperties") {
         Some(Value::Bool(false)) => AdditionalProps::Deny,
+        Some(Value::Bool(true)) => AdditionalProps::Allow,
         Some(Value::Object(_)) => match map
             .get("additionalProperties")
             .and_then(|v| compile_node(root, v, visited, depth + 1))
@@ -540,7 +581,7 @@ fn compile_object(
             Some(s) if !s.is_unconstrained() => AdditionalProps::Schema(Box::new(s)),
             _ => AdditionalProps::Allow,
         },
-        _ => AdditionalProps::Allow,
+        _ => AdditionalProps::Implicit,
     };
 
     let items = map
@@ -701,7 +742,10 @@ mod tests {
         let err = schema
             .validate_root(&json!({ "path": "a.rs", "tags": ["ok", 42] }))
             .unwrap_err();
-        assert!(err.contains("tags[1]: expected string, got integer"), "{err}");
+        assert!(
+            err.contains("tags[1]: expected string, got integer"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -763,11 +807,7 @@ mod tests {
                 .validate_root(&json!({ "mode": "fast", "nullable": null, "choice": 5 }))
                 .is_ok()
         );
-        assert!(
-            schema
-                .validate_root(&json!({ "mode": "invalid" }))
-                .is_err()
-        );
+        assert!(schema.validate_root(&json!({ "mode": "invalid" })).is_err());
         assert!(
             schema
                 .validate_root(&json!({ "mode": "full", "choice": -1 }))
