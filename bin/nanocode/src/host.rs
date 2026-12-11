@@ -1278,7 +1278,7 @@ pub fn home_dir(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 async fn home_gates(home: &Path) -> Result<nanocode::gates::SharedGates> {
-    Ok(nanocode_agent_host::home_gates(home).await?)
+    Ok(nanocode_store_sqlite::home_gates(home).await?)
 }
 
 pub async fn open_gate_listing(
@@ -1400,6 +1400,9 @@ pub fn runner_configs(args: &RemoteArgs) -> Result<RunnerConfigs> {
             }
             if let Some(ms) = args.runner_call_timeout_ms {
                 runner = runner.call_timeout(std::time::Duration::from_millis(ms));
+            }
+            if let Some(ms) = args.runner_connect_timeout_ms {
+                runner = runner.connect_within(std::time::Duration::from_millis(ms));
             }
             runners.push(runner);
         }

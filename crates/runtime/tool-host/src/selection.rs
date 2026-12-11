@@ -608,6 +608,12 @@ impl Tools {
         self
     }
 
+    #[must_use]
+    pub fn with_tool_recovery(mut self, recovery: Arc<dyn crate::ToolRecovery>) -> Self {
+        self.recovery = Some(recovery);
+        self
+    }
+
     #[cfg(not(target_family = "wasm"))]
     pub fn attach<T: AttachTarget>(self, target: T) -> T::Connector {
         target.connect_tools(self)

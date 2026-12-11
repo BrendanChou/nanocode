@@ -1,5 +1,5 @@
 use std::{
-    cell::{Cell, OnceCell, RefCell},
+    cell::{Cell, RefCell},
     future::Future,
     io,
     pin::Pin,
@@ -31,39 +31,60 @@ pub struct Command {
 
 #[cfg(not(target_family = "wasm"))]
 thread_local! {
-    static IDLE_PYTHON: RefCell<Vec<Python>> = const { RefCell::new(Vec::new()) };
+    static HAS_IDLE_PYTHON: Cell<bool> = const { Cell::new(false) };
+    static IDLE_PYTHON: RefCell<Option<Python>> = const { RefCell::new(None) };
 }
 
 fn take_idle_python() -> io::Result<Option<Python>> {
     #[cfg(not(target_family = "wasm"))]
-    if nanocode_platform::lend().is_none() {
-        return Ok(IDLE_PYTHON.with(|pool| pool.borrow_mut().pop()));
+    if nanocode_platform::lend().is_none() && HAS_IDLE_PYTHON.get() {
+        HAS_IDLE_PYTHON.set(false);
+        return Ok(IDLE_PYTHON.with(|slot| slot.borrow_mut().take()));
     }
     Ok(None)
 }
 
+enum Engine {
+    Empty,
+    Local(Python),
+    #[cfg(not(target_family = "wasm"))]
+    Native,
+}
+
 struct Kept {
     budget: Budget,
-    python: OnceCell<Python>,
-    running: Cell<bool>,
-    #[cfg(not(target_family = "wasm"))]
-    native: Cell<bool>,
+    engine: RefCell<Engine>,
+    reusable: Cell<bool>,
+    depth: Cell<usize>,
 }
 
 impl Drop for Kept {
     fn drop(&mut self) {
         #[cfg(not(target_family = "wasm"))]
-        if !self.running.get()
+        if self.depth.get() == 0
+            && self.reusable.get()
             && nanocode_platform::lend().is_none()
-            && let Some(python) = self.python.take()
+            && let Engine::Local(python) = std::mem::replace(self.engine.get_mut(), Engine::Empty)
         {
-            let _ = IDLE_PYTHON.try_with(|pool| {
-                let mut pool = pool.borrow_mut();
-                if pool.len() < 2 {
-                    pool.push(python);
+            let _ = IDLE_PYTHON.try_with(|slot| {
+                if let Ok(mut slot) = slot.try_borrow_mut()
+                    && slot.is_none()
+                {
+                    *slot = Some(python);
+                    HAS_IDLE_PYTHON.set(true);
                 }
             });
         }
+    }
+}
+
+#[cfg(not(target_family = "wasm"))]
+struct ExtensionsGuard(bool);
+
+#[cfg(not(target_family = "wasm"))]
+impl Drop for ExtensionsGuard {
+    fn drop(&mut self) {
+        crate::capi::set_extensions_allowed(self.0);
     }
 }
 
@@ -86,10 +107,9 @@ impl Command {
     pub fn new(budget: Budget, rest: Rc<dyn Commands>) -> Self {
         let kept = Kept {
             budget,
-            python: OnceCell::new(),
-            running: Cell::new(false),
-            #[cfg(not(target_family = "wasm"))]
-            native: Cell::new(false),
+            engine: RefCell::new(Engine::Empty),
+            reusable: Cell::new(true),
+            depth: Cell::new(0),
         };
         Self {
             kept: Rc::new(kept),
@@ -119,7 +139,11 @@ impl Commands for Command {
         }
         let kept = self.kept.clone();
         Box::pin(async move {
-            if kept.running.get() {
+            #[cfg(target_family = "wasm")]
+            let blocked = kept.depth.get() > 0;
+            #[cfg(not(target_family = "wasm"))]
+            let blocked = kept.depth.get() >= kept.budget.depth.max(1);
+            if blocked {
                 call.shell.lacks(b"python3");
                 let said =
                     b"python3: Python is running in this shell, which keeps one interpreter\n";
@@ -149,11 +173,21 @@ impl Kept {
             .map(|argument| String::from_utf8(argument.clone()))
             .collect();
         let argv = argv.map_err(|_| io::Error::other("an argument is not UTF-8"))?;
-        let mut stdin = Vec::new();
-        if call.stdin.read_to_end(&mut stdin).await.is_err() {
-            stdin.clear();
-        }
         let shell = call.shell.limits();
+        let mut stdin = Vec::new();
+        let stdin_cap = usize::try_from(shell.file).unwrap_or(usize::MAX);
+        let mut chunk = vec![0u8; 65_536];
+        while stdin.len() < stdin_cap {
+            let want = chunk.len().min(stdin_cap - stdin.len());
+            match call.stdin.read(&mut chunk[..want]).await {
+                Ok(0) => break,
+                Ok(read) => stdin.extend_from_slice(&chunk[..read]),
+                Err(_) => {
+                    stdin.clear();
+                    break;
+                }
+            }
+        }
         let fuel = call.shell.fuel();
         let run = || Run {
             argv: argv.clone(),
@@ -223,29 +257,135 @@ impl Kept {
     }
 
     fn interpret(&self, run: Run, files: Rc<dyn Files>) -> io::Result<Ran> {
-        self.running.set(true);
-        let ran = self.interpret_where(run, files);
-        self.running.set(false);
-        ran
+        struct Depth<'a>(&'a Cell<usize>);
+        impl Drop for Depth<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_sub(1));
+            }
+        }
+        let depth = self.depth.get().saturating_add(1);
+        self.depth.set(depth);
+        let _depth = Depth(&self.depth);
+        let ran = self.interpret_where(run, files, depth > 1)?;
+        if depth == 1 && matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
+            self.reusable.set(false);
+            if matches!(*self.engine.borrow(), Engine::Local(_)) {
+                *self.engine.borrow_mut() = Engine::Empty;
+            }
+        }
+        Ok(ran)
     }
 
-    fn interpret_where(&self, run: Run, files: Rc<dyn Files>) -> io::Result<Ran> {
+    fn interpret_where(&self, run: Run, files: Rc<dyn Files>, nested: bool) -> io::Result<Ran> {
+        #[cfg(target_family = "wasm")]
+        let _ = nested;
         #[cfg(not(target_family = "wasm"))]
-        if self.native.get() || crate::native::wanted(&run, &*files) {
-            self.native.set(true);
-            return crate::native::run(run, &*files);
-        }
-        let python = match self.python.get() {
-            Some(python) => python,
-            None => {
+        {
+            if nested {
+                if crate::native::wanted(&run, &*files) {
+                    return crate::native::run(run, &*files);
+                }
+                let backup = Run {
+                    argv: run.argv.clone(),
+                    stdio: match &run.stdio {
+                        crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
+                        crate::Stdio::Process => crate::Stdio::Process,
+                    },
+                    cwd: run.cwd.clone(),
+                    env: run.env.clone(),
+                    limits: run.limits,
+                    stop: run.stop.clone(),
+                };
+                let before = crate::host::held();
                 let python = match take_idle_python()? {
                     Some(python) => python,
                     None => Python::new()?,
                 };
-                self.python.get_or_init(|| python)
+                let ran = {
+                    let _ = crate::capi::take_extension_blocked();
+                    let _guard = ExtensionsGuard(crate::capi::set_extensions_allowed(false));
+                    python.run(run, files.clone())
+                };
+                if crate::capi::take_extension_blocked() {
+                    return crate::native::run(backup, &*files);
+                }
+                let bloated = matches!(
+                    (self.budget.memory, before, crate::host::held()),
+                    (Some(limit), Some(before), Some(after))
+                        if after.saturating_sub(before).max(0).cast_unsigned() > limit / 2
+                );
+                if !bloated
+                    && !matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled)
+                    && nanocode_platform::lend().is_none()
+                {
+                    let _ = IDLE_PYTHON.try_with(|slot| {
+                        if let Ok(mut slot) = slot.try_borrow_mut()
+                            && slot.is_none()
+                        {
+                            *slot = Some(python);
+                            HAS_IDLE_PYTHON.set(true);
+                        }
+                    });
+                }
+                return Ok(ran);
             }
-        };
-        Ok(python.run(run, files))
+            if matches!(*self.engine.borrow(), Engine::Native)
+                || crate::native::wanted(&run, &*files)
+            {
+                *self.engine.borrow_mut() = Engine::Native;
+                return crate::native::run(run, &*files);
+            }
+            let backup = Run {
+                argv: run.argv.clone(),
+                stdio: match &run.stdio {
+                    crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
+                    crate::Stdio::Process => crate::Stdio::Process,
+                },
+                cwd: run.cwd.clone(),
+                env: run.env.clone(),
+                limits: run.limits,
+                stop: run.stop.clone(),
+            };
+            let before = crate::host::held();
+            let ran = {
+                let mut engine = self.engine.borrow_mut();
+                if matches!(*engine, Engine::Empty) {
+                    let python = match take_idle_python()? {
+                        Some(python) => python,
+                        None => Python::new()?,
+                    };
+                    *engine = Engine::Local(python);
+                }
+                let Engine::Local(python) = &*engine else {
+                    unreachable!()
+                };
+                let _ = crate::capi::take_extension_blocked();
+                let _guard = ExtensionsGuard(crate::capi::set_extensions_allowed(false));
+                python.run(run, files.clone())
+            };
+            if crate::capi::take_extension_blocked() {
+                *self.engine.borrow_mut() = Engine::Native;
+                return crate::native::run(backup, &*files);
+            }
+            if let (Some(limit), Some(before), Some(after)) =
+                (self.budget.memory, before, crate::host::held())
+                && after.saturating_sub(before).max(0).cast_unsigned() > limit / 2
+            {
+                self.reusable.set(false);
+            }
+            return Ok(ran);
+        }
+        #[cfg(target_family = "wasm")]
+        {
+            let mut engine = self.engine.borrow_mut();
+            if matches!(*engine, Engine::Empty) {
+                *engine = Engine::Local(Python::new()?);
+            }
+            let Engine::Local(python) = &*engine else {
+                unreachable!()
+            };
+            Ok(python.run(run, files))
+        }
     }
 
     async fn report(&self, call: &Call, ran: Ran) -> io::Result<i32> {

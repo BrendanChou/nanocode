@@ -112,18 +112,40 @@ impl ClaudeBuilder {
             None => None,
         };
         if !round.is_empty() {
+            let hosted = match this.async_tool_yield {
+                Some(_) => messages
+                    .iter()
+                    .rev()
+                    .take(1)
+                    .flat_map(|assistant| assistant.message().content)
+                    .filter_map(|block| match block {
+                        ContentBlock::ToolUse { id, name, .. } if super::async_tools::hosted(&name) => Some(id),
+                        _ => None,
+                    })
+                    .collect(),
+                None => Vec::new(),
+            };
             messages.push(crate::durability::RestoredMessage::Typed(
                 Message::tool_results(
                     round
                         .into_iter()
-                        .map(|(id, result)| {
-                            result.unwrap_or_else(|| {
-                                ContentBlock::tool_result_content(
-                                    id,
-                                    ToolResultContent::Text(HOST_CRASHED.into()),
-                                    true,
-                                )
-                            })
+                        .map(|(id, result)| match result {
+                            Some(ContentBlock::ToolResult {
+                                content: ToolResultContent::Text(text),
+                                is_error: Some(true),
+                                ..
+                            }) if text == HOST_CRASHED && hosted.contains(&id) => {
+                                super::async_tools::unanswered(id)
+                            }
+                            Some(result) => result,
+                            None if this.async_tool_yield.is_some() => {
+                                super::async_tools::unanswered(id)
+                            }
+                            None => ContentBlock::tool_result_content(
+                                id,
+                                ToolResultContent::Text(HOST_CRASHED.into()),
+                                true,
+                            ),
                         })
                         .collect(),
                 ),
@@ -2107,6 +2129,21 @@ impl State {
                 ToolResultContent::Text(unavailable(name, &cursor.template.tools)),
                 true,
             )
+        };
+        let revived = match &result {
+            ContentBlock::ToolResult {
+                content: ToolResultContent::Text(text),
+                is_error: Some(true),
+                ..
+            } if text == HOST_CRASHED => super::async_tools::crashed(self, id, name, events, cursor),
+            _ => None,
+        };
+        let result = match revived {
+            Some(block) => {
+                emit_unknown = false;
+                block
+            }
+            None => result,
         };
         let mut deferred = None;
         if let Some(effect) = &effect {

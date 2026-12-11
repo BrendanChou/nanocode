@@ -360,7 +360,10 @@ pub extern "C" fn PyErr_NewException(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_CheckSignals() -> c_int {
-    status(|vm| vm.check_signals())
+    status(|vm| {
+        vm.check_signals()?;
+        vm.step()
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -3337,10 +3340,14 @@ pub extern "C" fn PyInterpreterState_GetID(_interpreter: *mut c_void) -> i64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyObject_GC_Track(_pointer: *mut c_void) {}
+pub extern "C" fn PyObject_GC_Track(pointer: *mut c_void) {
+    crate::bridge::track_gc(pointer);
+}
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyObject_GC_UnTrack(_pointer: *mut c_void) {}
+pub extern "C" fn PyObject_GC_UnTrack(pointer: *mut c_void) {
+    crate::bridge::untrack_gc(pointer);
+}
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyObject_GC_Del(pointer: *mut c_void) {

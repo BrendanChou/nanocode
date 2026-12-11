@@ -1,13 +1,9 @@
-use std::{path::Path, sync::Arc, time::Duration};
+use std::sync::Arc;
 
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{AtRisk, Codec, Dictionary, LEVEL_MIN, Level, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_turnlog::{EffectClass, Effects};
-
-pub const GATES: &str = "gates.sqlite";
-
-const BUSY: Duration = Duration::from_secs(10);
 
 const RESENT_TURNS: u64 = 1;
 
@@ -25,18 +21,6 @@ pub(crate) const POLICY: Policy = Policy {
     seen: Window::Turns(RESENT_TURNS),
     thinking: ThinkingRetention::Session,
 };
-
-pub async fn home_gates(home: &Path) -> Result<SharedGates, StoreError> {
-    std::fs::create_dir_all(home).map_err(|error| StoreError::Backend(error.to_string()))?;
-    let host = nanocode_store_sqlite::Sqlite::waiting(
-        &home.join(GATES),
-        nanocode_store_sqlite::Synchronous::Full,
-        BUSY,
-    )?;
-    Ok(Arc::new(
-        nanocode_gatelog::SqlGates::sole(Arc::new(host)).await?,
-    ))
-}
 
 pub(crate) struct Builtin(pub(crate) Effects);
 

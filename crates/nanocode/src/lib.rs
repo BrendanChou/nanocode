@@ -97,7 +97,12 @@ pub use nanocode_backend_codex::CodexHarness;
 pub type Harness = nanocode_agent::Harness<Defaults>;
 pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
 #[cfg(all(not(target_family = "wasm"), not(nanocode_gates_only)))]
-pub use nanocode_agent_host as runners;
+pub mod runners {
+    pub use nanocode_agent_host::*;
+    pub use nanocode_store_sqlite::{
+        DumpOptions, DumpStats, GATES, dump_jsonl, home_gates, resolve_db_and_session,
+    };
+}
 #[cfg(not(nanocode_claude_only))]
 pub use nanocode_backend_codex::CodexBuilder;
 
@@ -259,18 +264,23 @@ pub use nanocode_subagents::{
 type CodexBackend = CodexHarness;
 #[cfg(nanocode_claude_only)]
 type CodexBackend = Absent<ClaudeHarness>;
-#[cfg(not(nanocode_claude_only))]
 #[derive(Clone, Default)]
 pub struct BuiltinExtraFormats;
 
-#[cfg(not(nanocode_claude_only))]
 impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormats {
+    #[cfg(not(nanocode_claude_only))]
     fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
         let mut formats = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats();
         formats.extend(<pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats());
         formats
     }
 
+    #[cfg(nanocode_claude_only)]
+    fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
+        Vec::new()
+    }
+
+    #[cfg(not(nanocode_claude_only))]
     fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
         let mut extracts = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts();
         extracts.extend(
@@ -279,12 +289,18 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
         );
         extracts
     }
+
+    #[cfg(not(target_family = "wasm"))]
+    fn home_gates(
+        home: std::path::PathBuf,
+    ) -> Option<nanocode_agent_config::configuration::HomeGates> {
+        Some(Box::pin(async move {
+            nanocode_store_sqlite::home_gates(&home).await
+        }))
+    }
 }
 
-#[cfg(not(nanocode_claude_only))]
 type Formats = BuiltinExtraFormats;
-#[cfg(nanocode_claude_only)]
-type Formats = ();
 #[cfg(nanocode_gates_only)]
 mod gates_defaults {
     use std::{marker::PhantomData, sync::Arc};
@@ -501,7 +517,9 @@ pub mod gates {
     #[cfg(feature = "subagents")]
     pub use nanocode_agent::gate_children;
     #[cfg(not(target_family = "wasm"))]
-    pub use nanocode_agent_host::{GateLogs, gate_sessions, home_gates};
+    pub use nanocode_agent_host::{GateLogs, gate_sessions};
+    #[cfg(not(target_family = "wasm"))]
+    pub use nanocode_store_sqlite::home_gates;
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_antigravity::AntigravityExtract;
     pub use nanocode_backend_claude::durability::ClaudeExtract;
@@ -633,7 +651,6 @@ pub mod codex_tools {
     pub use nanocode_backend_codex::builtin_tools::*;
 }
 
-#[cfg(not(nanocode_gates_only))]
 #[cfg(not(nanocode_gates_only))]
 pub use tools as code_mode;
 

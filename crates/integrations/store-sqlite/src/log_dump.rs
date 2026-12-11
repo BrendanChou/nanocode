@@ -5,12 +5,12 @@ use std::{
     sync::Arc,
 };
 
-use nanocode_durability::{Sql, SqlAccess, SqlStatement, StoreError};
+use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Decoded, Entry, GateStore, Hash, Head,
     InputClass, Kind, LiveSink, Outcome, Session, SqlGates, Status, ValueKind, chunk_body, decode,
 };
-use nanocode_store_sqlite::{DEFAULT_BUSY, Sqlite, Synchronous};
+use crate::{DEFAULT_BUSY, Sqlite, Synchronous};
 use serde_json::{Value, json};
 
 #[derive(Clone, Debug)]

@@ -35,6 +35,7 @@ nanocode-io.workspace = true
 nanocode-sys.workspace = true
 nanocode = { path = "../../crates/nanocode", version = "0.7.0", default-features = false, features = ["local-cells", "subagents"] }
 nanocode-agent-host = { path = "../../crates/integrations/agent-host", version = "0.7.0", features = ["cua"] }
+nanocode-store-sqlite.workspace = true
 nanocode-arguments.workspace = true
 nanocode-process.workspace = true
 nanocode-psh.workspace = true

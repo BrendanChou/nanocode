@@ -31,6 +31,7 @@ mod event;
 mod factory;
 mod facts;
 mod history;
+pub(crate) use async_tools::detached;
 pub(crate) use history::{json_words, packed_index, scan};
 pub(crate) mod images;
 mod keep;

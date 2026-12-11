@@ -476,8 +476,8 @@ fn check_n1_budget(run: &mut Run, dir: &Path, mutation: Option<Mutation>) {
         let locking_mode = pragma_text(&host, "PRAGMA locking_mode")?;
         let read_sync_switches = sqlite_sim::sync_switches();
         let mut dumped = Vec::new();
-        let stats = block_on(nanocode_agent_host::dump_jsonl(
-            &nanocode_agent_host::DumpOptions {
+        let stats = block_on(nanocode_store_sqlite::dump_jsonl(
+            &nanocode_store_sqlite::DumpOptions {
                 db: db.clone(),
                 session: Some("n1-budget-session".to_owned()),
             },
@@ -877,11 +877,11 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
         let r1 = std::thread::spawn(move || {
             while !stop_r1.load(std::sync::atomic::Ordering::Acquire) {
                 let mut sink = Vec::new();
-                let opts = nanocode_agent_host::DumpOptions {
+                let opts = nanocode_store_sqlite::DumpOptions {
                     db: db_r1.clone(),
                     session: None,
                 };
-                match block_on(nanocode_agent_host::dump_jsonl(&opts, &mut sink)) {
+                match block_on(nanocode_store_sqlite::dump_jsonl(&opts, &mut sink)) {
                     Ok(_) => {
                         for line in String::from_utf8_lossy(&sink).lines() {
                             if serde_json::from_str::<serde_json::Value>(line).is_err() {
@@ -1053,8 +1053,8 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
             .map_err(|e| format!("wa publish reply1: {e:?}"))?;
 
         let mut early = Vec::new();
-        let dumped = nanocode_agent_host::dump_jsonl(
-            &nanocode_agent_host::DumpOptions {
+        let dumped = nanocode_store_sqlite::dump_jsonl(
+            &nanocode_store_sqlite::DumpOptions {
                 db: db.clone(),
                 session: Some(sess_a.clone()),
             },
@@ -1151,8 +1151,8 @@ fn run_wal_at_risk_jsonl_dst(root: &Path, seed: u64) -> Result<(), String> {
     }
 
     let mut out = Vec::new();
-    let stats = block_on(nanocode_agent_host::dump_jsonl(
-        &nanocode_agent_host::DumpOptions {
+    let stats = block_on(nanocode_store_sqlite::dump_jsonl(
+        &nanocode_store_sqlite::DumpOptions {
             db: db.clone(),
             session: None,
         },

@@ -384,7 +384,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     let outcome = runtime.block_on(async move {
         match cli.command {
             Some(Command::Exec(args)) => {
-                on_worker(exec(Box::new(args.or(cli.session)), clients)).await
+                return on_worker(exec(Box::new(args.or(cli.session)), clients)).await;
             }
             _ if EXEC => Err("this executable runs only nanocode exec".into()),
             Some(Command::Hand(args)) => hand(args).await,
@@ -400,9 +400,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
                 args.home = args.home.or(cli.session.home);
                 on_worker(list_sessions(args)).await
             }
-            Some(Command::Log(args)) => {
-                on_worker(run_log(args, cli.session.home)).await
-            }
+            Some(Command::Log(args)) => on_worker(run_log(args, cli.session.home)).await,
             Some(Command::Models) => print_models(&clients).await,
             Some(Command::Default { words }) => match host::home_dir(cli.session.home.as_deref()) {
                 Ok(home) => defaults::command(words, clients, home).await,
@@ -415,6 +413,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
             }
             None => interactive(cli.session, clients).await,
         }
+        .map(|()| ExitCode::SUCCESS)
     });
     if let Some(closing) = closing {
         runtime.block_on(tempo::close(closing));
@@ -426,7 +425,7 @@ fn start<const EXEC: bool>(clients: ModelClients) -> ExitCode {
     }
     drop(telemetry);
     match outcome {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(status) => status,
         Err(error) => {
             eprintln!("nanocode: {error}");
             ExitCode::FAILURE
@@ -449,7 +448,9 @@ async fn opencode_login() -> Result<()> {
     Ok(())
 }
 
-async fn on_worker(work: impl Future<Output = Result<()>> + Send + 'static) -> Result<()> {
+async fn on_worker<T: Send + 'static>(
+    work: impl Future<Output = Result<T>> + Send + 'static,
+) -> Result<T> {
     nanocode_platform::spawn_task(work).await?
 }
 
@@ -608,7 +609,7 @@ async fn resumed_session(host: &Host, wanted: &str) -> Result<String> {
     }
 }
 
-async fn exec(args: Box<SessionArgs>, clients: ModelClients) -> Result<()> {
+async fn exec(args: Box<SessionArgs>, clients: ModelClients) -> Result<ExitCode> {
     exec::exec(args, clients).await
 }
 
@@ -855,13 +856,13 @@ async fn run_log(args: LogArgs, fallback_home: Option<PathBuf>) -> Result<()> {
             let _ = dump.jsonl;
             dump.home = dump.home.or(fallback_home);
             let home = host::home_dir(dump.home.as_deref())?;
-            let options = nanocode_agent_host::resolve_db_and_session(
+            let options = nanocode_store_sqlite::resolve_db_and_session(
                 &home,
                 dump.target.as_deref(),
                 dump.session,
             );
             let mut out = std::io::BufWriter::new(std::io::stdout());
-            nanocode_agent_host::dump_jsonl(&options, &mut out).await?;
+            nanocode_store_sqlite::dump_jsonl(&options, &mut out).await?;
             Ok(())
         }
     }

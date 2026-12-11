@@ -995,7 +995,7 @@ impl Postgres {
                     .and_then(|cells| cells.first())
                     .is_some_and(|cell| cell.as_deref() == Some("true"));
                 if !prepared {
-                    log.prepare().await?;
+                    log.migrate().await?;
                 }
                 migrate_format(&*sql, "board_holds", &[HOLDS]).await
             })

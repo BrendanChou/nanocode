@@ -59,6 +59,16 @@ thread_local! {
     static STATES: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
     static DEFS: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
     static CONTEXT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
+    static EXTENSIONS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+    static EXTENSION_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+pub fn set_extensions_allowed(allowed: bool) -> bool {
+    EXTENSIONS_ALLOWED.replace(allowed)
+}
+
+pub fn take_extension_blocked() -> bool {
+    EXTENSION_BLOCKED.replace(false)
 }
 
 /// Runs the C and C++ static constructors once, on wasm32.
@@ -125,6 +135,13 @@ fn create(
     spec: &PyObject,
     def: &'static PyModuleDef,
 ) -> PyResult<PyRef<PyModule>> {
+    if !EXTENSIONS_ALLOWED.get() {
+        EXTENSION_BLOCKED.set(true);
+        let stop = vm.new_exception_empty(vm.ctx.exceptions.system_exit.to_owned());
+        drop(vm.stopped.replace(Some(stop.clone())));
+        vm.fuel.set(0);
+        return Err(stop);
+    }
     run_constructors();
     let name = def.name.as_str();
     let extension = extensions()

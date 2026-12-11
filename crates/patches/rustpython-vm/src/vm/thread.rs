@@ -39,7 +39,9 @@ thread_local! {
 
 #[must_use]
 pub fn current_vm_is_set() -> bool {
-    VM_STACK.with(|vms| !vms.borrow().is_empty())
+    VM_STACK
+        .try_with(|vms| !vms.borrow().is_empty())
+        .unwrap_or(false)
 }
 
 pub fn with_current_vm<R>(f: impl FnOnce(&VirtualMachine) -> R) -> R {
@@ -49,23 +51,22 @@ pub fn with_current_vm<R>(f: impl FnOnce(&VirtualMachine) -> R) -> R {
             .last()
             .copied()
             .expect("call with_current_vm() but no current VM is attached");
-        // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
-        // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
         f(unsafe { vm.as_ref() })
     })
 }
 
 fn set_current_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {
-    // Attach to this VM's interpreter, detaching the enclosing one if this is a
-    // switch between interpreters on the same OS thread.
-
-    VM_STACK.with(|vms| {
+    let mut f = Some(f);
+    match VM_STACK.try_with(|vms| {
         vms.borrow_mut().push(vm.into());
         rustpython_common::defer! {
             vms.borrow_mut().pop();
         }
-        f()
-    })
+        f.take().unwrap()()
+    }) {
+        Ok(result) => result,
+        Err(_) => f.take().unwrap()(),
+    }
 }
 
 /// Pointer to the GC state of the interpreter running on this thread.
@@ -89,12 +90,13 @@ pub(crate) fn current_gc_state() -> Option<NonNull<crate::gc_state::GcInterprete
 }
 
 pub fn try_with_current_vm<R>(f: impl FnOnce(&VirtualMachine) -> R) -> Option<R> {
-    VM_STACK.with(|vms| {
-        let vm = vms.borrow().last().copied()?;
-        // SAFETY: entries in VM_STACK either borrow a VM for the dynamic
-        // scope of a set_current_vm()/enter_vm() call or point at GILSTATE_VM.
-        Some(f(unsafe { vm.as_ref() }))
-    })
+    VM_STACK
+        .try_with(|vms| {
+            let vm = vms.try_borrow().ok()?.last().copied()?;
+            Some(f(unsafe { vm.as_ref() }))
+        })
+        .ok()
+        .flatten()
 }
 
 pub fn enter_vm<R>(vm: &VirtualMachine, f: impl FnOnce() -> R) -> R {

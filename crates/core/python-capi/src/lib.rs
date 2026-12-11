@@ -23,4 +23,5 @@ mod types;
 
 pub use module::{
     EXTENSIONS, Extension, add_extensions, extension_names, module_defs, run_constructors,
+    set_extensions_allowed, take_extension_blocked,
 };

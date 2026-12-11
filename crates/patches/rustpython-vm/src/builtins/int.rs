@@ -148,11 +148,10 @@ fn inner_pow(int1: &BigInt, int2: &BigInt, vm: &VirtualMachine) -> PyResult {
         float::float_pow(v1, v2, vm)
     } else {
         let value = if let Some(v2) = int2.to_u64() {
-            // malachite builds a power of two at its exact size. Otherwise it allocates
-            // `bits * v2` bits for the result plus a scratch buffer of up to the same size.
             let base_bits = int1.bits();
             if base_bits > 1 {
-                let bits = if int1.trailing_zeros() == Some(base_bits - 1) {
+                let power_of_two = int1.trailing_zeros() == Some(base_bits - 1);
+                let bits = if power_of_two {
                     (base_bits - 1)
                         .checked_mul(v2)
                         .and_then(|b| b.checked_add(1))
@@ -160,6 +159,25 @@ fn inner_pow(int1: &BigInt, int2: &BigInt, vm: &VirtualMachine) -> PyResult {
                     base_bits.checked_mul(v2).and_then(|b| b.checked_mul(2))
                 };
                 reserve_result_bits(bits, vm)?;
+                if !power_of_two && bits.is_some_and(|b| b >= 1 << 16) {
+                    let mut base = int1.clone();
+                    let mut exp = v2;
+                    let mut acc = BigInt::from(1u8);
+                    while exp > 0 {
+                        if exp & 1 != 0 {
+                            let work = acc.bits().saturating_add(base.bits());
+                            vm.spend_many((work / 16).max(1))?;
+                            acc = &acc * &base;
+                        }
+                        exp >>= 1;
+                        if exp > 0 {
+                            let work = base.bits().saturating_mul(2);
+                            vm.spend_many((work / 16).max(1))?;
+                            base = &base * &base;
+                        }
+                    }
+                    return Ok(vm.ctx.new_int(acc).into());
+                }
             }
             return Ok(vm.ctx.new_int(Pow::pow(int1, v2)).into());
         } else if int1.is_one() {
@@ -500,6 +518,8 @@ impl Py<PyInt> {
         self.general_op(
             other,
             |a, b| {
+                vm.step()?;
+                reserve_result_bits(modulus.bits().checked_mul(2), vm)?;
                 let i = if b.is_negative() {
                     // modular multiplicative inverse
                     // based on rust-num/num-integer#10, should hopefully be published soon
@@ -776,11 +796,17 @@ impl Comparable for PyInt {
 /// Mirrors CPython's PEP 644 DoS mitigation. Cheap fast-path for small values via
 /// bit-count upper bound on decimal digits.
 pub(crate) fn check_int_to_str_digits(value: &BigInt, vm: &VirtualMachine) -> PyResult<()> {
+    let bits = value.bits();
+    if bits >= 1 << 16 {
+        let digits = usize::try_from(bits.saturating_mul(30103) / 100_000 + 1)
+            .map_err(|_| vm.no_memory_error())?;
+        vm.reserve(digits)?;
+        vm.spend_many(bits)?;
+    }
     let limit = vm.state.int_max_str_digits.load();
     if limit == 0 {
         return Ok(());
     }
-    let bits = value.bits();
     // Below ~452 decimal digits: definitely under any reasonable limit.
     if bits < 1500 {
         return Ok(());
@@ -830,7 +856,21 @@ impl PyInt {
     pub(super) const AS_NUMBER: PyNumberMethods = PyNumberMethods {
         add: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a + b, vm)),
         subtract: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a - b, vm)),
-        multiply: Some(|a, b, vm| Self::number_op(a, b, |a, b, _vm| a * b, vm)),
+        multiply: Some(|a, b, vm| {
+            Self::number_op(
+                a,
+                b,
+                |a, b, vm| -> PyResult {
+                    let bits = a.bits().checked_add(b.bits());
+                    if bits.is_none_or(|n| n >= 1 << 16) {
+                        vm.spend_many((bits.unwrap_or(u64::MAX) / 16).max(1))?;
+                        reserve_result_bits(bits, vm)?;
+                    }
+                    Ok(vm.ctx.new_int(a * b).into())
+                },
+                vm,
+            )
+        }),
         remainder: Some(|a, b, vm| Self::number_op(a, b, inner_mod, vm)),
         divmod: Some(|a, b, vm| Self::number_op(a, b, inner_divmod, vm)),
         power: Some(|a, b, c, vm| {

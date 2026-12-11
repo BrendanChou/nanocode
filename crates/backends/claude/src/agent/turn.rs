@@ -283,19 +283,17 @@ pub(super) fn call_tool<'a>(
                 metadata.as_ref(),
             ),
         );
-        let content = match &state.async_cells {
-            Some(cells) => match super::async_tools::result(
-                cells,
-                id,
-                name,
-                content,
-                is_error,
-                metadata.as_ref(),
-            ) {
-                Ok(block) => return Ok(block),
-                Err(content) => content,
-            },
-            None => content,
+        let content = match super::async_tools::result(
+            state,
+            (events, cursor),
+            id,
+            name,
+            content,
+            is_error,
+            metadata.as_ref(),
+        ) {
+            Ok(block) => return Ok(block),
+            Err(content) => content,
         };
         Ok(ContentBlock::ToolResult {
             tool_use_id: id.to_owned(),

@@ -29,11 +29,7 @@ mod computer;
 #[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
-pub use gate_sessions::{GATES, GateLogs, gate_sessions, home_gates};
-#[cfg(not(target_family = "wasm"))]
-mod log_dump;
-#[cfg(not(target_family = "wasm"))]
-pub use log_dump::{DumpOptions, DumpStats, dump_jsonl, resolve_db_and_session};
+pub use gate_sessions::{GateLogs, gate_sessions};
 #[cfg(not(target_family = "wasm"))]
 mod process_routes;
 #[cfg(not(target_family = "wasm"))]
@@ -497,7 +493,15 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
                     .enable_all()
                     .build()
                     .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
-                runtime.block_on(async { home_gates(&home).await })
+                runtime.block_on(async {
+                    match F::home_gates(home) {
+                        Some(open) => open.await,
+                        None => Err(nanocode_durability::StoreError::Backend(
+                            "no default gate store: give the runtime builder durability"
+                                .to_owned(),
+                        )),
+                    }
+                })
             })
             .join()
             .map_err(|_| {

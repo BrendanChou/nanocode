@@ -266,6 +266,18 @@ _stdlib = set(sys.stdlib_module_names)
 _stdlib.update(('_ast_unparse', '_hmac', '_py_warnings', '_remote_debugging', '_types', '_zstd', 'annotationlib', 'compression'))
 
 
+def _is_zip(path):
+    try:
+        fd = posix.open(path, posix.O_RDONLY)
+        try:
+            head = posix.read(fd, 4)
+        finally:
+            posix.close(fd)
+    except OSError:
+        return False
+    return head in (b'PK\x03\x04', b'PK\x05\x06')
+
+
 def _archive(base):
     while base:
         try:
@@ -276,7 +288,7 @@ def _archive(base):
                 return None
             base = parent
             continue
-        return base if kind == 0o100000 else None
+        return base if kind == 0o100000 and _is_zip(base) else None
     return None
 
 
@@ -304,7 +316,7 @@ def _dir_entries(base):
             except OSError:
                 result = None
         elif kind == 0o100000:
-            result = 'archive'
+            result = 'archive' if _is_zip(base) else None
         else:
             result = None
     if len(_dir_cache) < 512:
@@ -829,6 +841,13 @@ posix._is_core = _is_core
 posix._stdio = _stdio
 
 _warnings_base = None
+_builtins_base = None
+_meta_path_base = None
+_int_digits_base = 4300
+_gc_collect_fn = None
+_gc_enable_fn = None
+_gc_threshold_fn = None
+_gc_runs = 0
 
 
 def _start(argv, first, flags=0):
@@ -879,6 +898,40 @@ def _start(argv, first, flags=0):
         environ = sys.modules['os'].environ
         environ._data.clear()
         environ._data.update(fresh)
+    global _builtins_base, _meta_path_base, _int_digits_base, _gc_collect_fn, _gc_enable_fn, _gc_threshold_fn
+    if _builtins_base is None:
+        _builtins_base = dict(builtins.__dict__)
+        _meta_path_base = list(sys.meta_path)
+        _int_digits_base = sys.get_int_max_str_digits()
+        import gc as _gc_mod
+        _gc_collect_fn = _gc_mod.collect
+        _gc_enable_fn = _gc_mod.enable
+        _gc_threshold_fn = _gc_mod.set_threshold
+    else:
+        builtins.__dict__.clear()
+        builtins.__dict__.update(_builtins_base)
+        sys.meta_path[:] = _meta_path_base
+        sys.set_int_max_str_digits(_int_digits_base)
+        _gc_enable_fn()
+        _gc_threshold_fn(700, 10, 10)
+    warnings = sys.modules.get('warnings')
+    if warnings is not None and hasattr(warnings, '_showwarning_orig'):
+        warnings.showwarning = warnings._showwarning_orig
+    elif warnings is not None:
+        warnings._showwarning_orig = warnings.showwarning
+    np = sys.modules.get('numpy')
+    if np is not None:
+        try:
+            np.seterr(divide='warn', over='warn', under='ignore', invalid='warn')
+            np.set_printoptions()
+        except Exception:
+            pass
+    pd = sys.modules.get('pandas')
+    if pd is not None:
+        try:
+            pd.reset_option('all')
+        except Exception:
+            pass
     sys.excepthook = sys.__excepthook__
     events = sys.modules.get('asyncio.events')
     if events is not None:
@@ -985,7 +1038,13 @@ def _finish(stopped):
     linecache = sys.modules.get('linecache')
     if linecache is not None:
         linecache.clearcache()
-    import gc
-    gc.collect()
-    global _unfinished
+    global _gc_runs, _unfinished
+    _dir_cache.clear()
+    _gc_runs += 1
+    gen = 2 if stopped or (_gc_runs & 15) == 0 else 0
+    if _gc_collect_fn is not None:
+        _gc_collect_fn(gen)
+    else:
+        import gc
+        gc.collect(gen)
     _unfinished = stopped

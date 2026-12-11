@@ -663,6 +663,11 @@ const REMOTE: Group = Group::named(
         Argument::value("runner_call_timeout_ms", "MS", Parser::U64)
             .long("runner-call-timeout-ms")
             .help("Hard deadline for each remote tool call, in milliseconds"),
+        Argument::value("runner_connect_timeout_ms", "MS", Parser::U64)
+            .long("runner-connect-timeout-ms")
+            .help(
+                "Fail instead of retrying when --runner-connect has not connected within this many milliseconds",
+            ),
         Argument::flag("tab")
             .long("tab")
             .conflicts(&["runner_connect", "runner_host"])
@@ -1302,6 +1307,10 @@ impl SessionArgs {
                     .remote
                     .runner_call_timeout_ms
                     .or(root.remote.runner_call_timeout_ms),
+                runner_connect_timeout_ms: self
+                    .remote
+                    .runner_connect_timeout_ms
+                    .or(root.remote.runner_connect_timeout_ms),
                 tab: self.remote.tab || root.remote.tab,
                 ..self.remote
             },
@@ -1367,6 +1376,7 @@ pub struct RemoteArgs {
     pub runner_workspace: Option<PathBuf>,
     pub runner_mode: RunnerModeArg,
     pub runner_call_timeout_ms: Option<u64>,
+    pub runner_connect_timeout_ms: Option<u64>,
     pub tab: bool,
 }
 
@@ -1382,6 +1392,7 @@ impl RemoteArgs {
                 .choice("runner_mode")
                 .expect("runner_mode has a default")],
             runner_call_timeout_ms: matches.u64("runner_call_timeout_ms"),
+            runner_connect_timeout_ms: matches.u64("runner_connect_timeout_ms"),
             tab: matches.flag("tab"),
         }
     }

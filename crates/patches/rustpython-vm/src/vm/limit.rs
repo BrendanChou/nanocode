@@ -63,6 +63,24 @@ impl VirtualMachine {
         Ok(())
     }
 
+    #[inline]
+    pub fn spend_many(&self, mut units: u64) -> PyResult<()> {
+        while units > 0 {
+            let left = self.fuel.get();
+            if left > units {
+                self.fuel.set(left - units);
+                return Ok(());
+            }
+            units -= left;
+            self.fuel.set(0);
+            self.refuel()?;
+            if self.fuel.get() == u64::MAX {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
     /// Asks the limiter for more fuel. Fails with what it refused with, now and on
     /// every later call until [`Self::set_limiter`].
     #[cold]
@@ -132,8 +150,7 @@ impl VirtualMachine {
     /// first step asks it for fuel.
     pub fn set_limiter(&self, limiter: Option<PyRc<dyn Limiter>>) {
         let earlier = self.stopped.take();
-        self.fuel
-            .set(if limiter.is_some() { 0 } else { u64::MAX });
+        self.fuel.set(if limiter.is_some() { 0 } else { u64::MAX });
         *self.limiter.borrow_mut() = limiter;
         drop(earlier);
     }
@@ -214,7 +231,10 @@ fn room() -> usize {
             if ceiling == isize::MAX {
                 usize::MAX
             } else {
-                ceiling.saturating_sub(meter.held.get()).max(0).cast_unsigned()
+                ceiling
+                    .saturating_sub(meter.held.get())
+                    .max(0)
+                    .cast_unsigned()
             }
         })
         .unwrap_or(usize::MAX)
@@ -232,16 +252,24 @@ impl VirtualMachine {
     /// now ([`held`]): an allocation that crosses the ceiling spends the fuel, so the
     /// limiter is asked at the next step and can refuse. `None` sets no ceiling.
     pub fn with_memory_ceiling<R>(&self, more: Option<usize>, run: impl FnOnce() -> R) -> R {
-        struct Lift;
-        impl Drop for Lift {
+        struct Restore(isize, Option<NonNull<Cell<u64>>>);
+        impl Drop for Restore {
             fn drop(&mut self) {
-                lift_memory_ceiling();
+                let _ = METER.try_with(|meter| {
+                    meter.ceiling.set(self.0);
+                    meter.watch.set(self.1);
+                });
             }
         }
-        let _lift = Lift;
+        let previous = METER.with(|meter| (meter.ceiling.get(), meter.watch.get()));
+        let _restore = Restore(previous.0, previous.1);
         if let Some(more) = more {
             METER.with(|meter| {
-                let ceiling = meter.held.get().saturating_add_unsigned(more);
+                let ceiling = meter
+                    .held
+                    .get()
+                    .saturating_add_unsigned(more)
+                    .min(previous.0);
                 meter.ceiling.set(ceiling);
                 meter.watch.set(Some(NonNull::from(&self.fuel)));
             });
@@ -263,7 +291,9 @@ pub fn raise_memory_ceiling(by: isize) {
     let _ = METER.try_with(|meter| {
         let ceiling = meter.ceiling.get();
         if ceiling != isize::MAX {
-            meter.ceiling.set(ceiling.saturating_add(by).min(isize::MAX - 1));
+            meter
+                .ceiling
+                .set(ceiling.saturating_add(by).min(isize::MAX - 1));
         }
     });
 }
@@ -295,7 +325,12 @@ unsafe impl<A: core::alloc::GlobalAlloc> core::alloc::GlobalAlloc for Metered<A>
         ptr
     }
 
-    unsafe fn realloc(&self, ptr: *mut u8, layout: core::alloc::Layout, new_size: usize) -> *mut u8 {
+    unsafe fn realloc(
+        &self,
+        ptr: *mut u8,
+        layout: core::alloc::Layout,
+        new_size: usize,
+    ) -> *mut u8 {
         // SAFETY: the caller's contract, forwarded.
         let new = unsafe { self.0.realloc(ptr, layout, new_size) };
         if !new.is_null() {

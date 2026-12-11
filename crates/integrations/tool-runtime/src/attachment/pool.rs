@@ -37,6 +37,7 @@ pub struct Runner {
     named: bool,
     mode: RemoteMode,
     timeout: Option<Duration>,
+    connect_within: Option<Duration>,
     workspace: Option<PathBuf>,
 }
 
@@ -87,6 +88,7 @@ impl Runner {
             named: false,
             mode: RemoteMode::Alongside,
             timeout: None,
+            connect_within: None,
             workspace: None,
         }
     }
@@ -109,6 +111,10 @@ impl Runner {
     }
     pub const fn call_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = Some(timeout);
+        self
+    }
+    pub const fn connect_within(mut self, limit: Duration) -> Self {
+        self.connect_within = Some(limit);
         self
     }
 }
@@ -1116,6 +1122,8 @@ async fn supervise(
 ) {
     let mut backoff = super::INITIAL_TRANSPORT_BACKOFF;
     let mut reported = false;
+    let began = nanocode_platform::now();
+    let mut connected = false;
     let started = |outcome| {
         if receipt.borrow().is_none() {
             receipt.send_replace(Some(outcome));
@@ -1132,6 +1140,7 @@ async fn supervise(
         match pool_handle.connect_detected(config.clone()).await {
             Ok(handle) => {
                 started(Ok(()));
+                connected = true;
                 backoff = super::INITIAL_TRANSPORT_BACKOFF;
                 reported = false;
                 let HandleKind::CodeMode { .. } = handle.kind else {
@@ -1166,7 +1175,30 @@ async fn supervise(
                 }
             }
             Err(failure @ (AttachmentError::Transport(_) | AttachmentError::Timeout { .. })) => {
+                let remaining = match config.connect_within {
+                    Some(limit) if !connected => {
+                        let spent = nanocode_platform::now().duration_since(began);
+                        if spent >= limit {
+                            let failure = AttachmentError::Transport(
+                                format!(
+                                    "runner did not connect within {} ms: {failure}",
+                                    limit.as_millis()
+                                )
+                                .into(),
+                            );
+                            pool_handle.report_failure(config.name.clone(), failure.to_string());
+                            if config.mode == RemoteMode::Replace {
+                                pool_handle.inner.code_mode.await_replacement(false);
+                            }
+                            started(Err(failure));
+                            return;
+                        }
+                        Some(limit - spent)
+                    }
+                    _ => None,
+                };
                 let delay = super::reconnect_delay(&mut backoff);
+                let delay = remaining.map_or(delay, |remaining| delay.min(remaining));
                 let delay_ms = delay.as_millis();
                 nanocode_trace::warn!(target: "nanocode_code_mode::attachment",
                     runner = config.name, error = %failure, reconnect_delay_ms = delay_ms,
@@ -1178,7 +1210,9 @@ async fn supervise(
                     );
                     reported = true;
                 }
-                started(Ok(()));
+                if remaining.is_none() {
+                    started(Ok(()));
+                }
                 drop(pool_handle);
                 nanocode_platform::sleep(delay).await;
             }

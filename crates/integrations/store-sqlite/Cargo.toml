@@ -9,12 +9,13 @@ publish.workspace = true
 authors.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Native SQLite `Sql` host on an owning worker thread, and the one-call native gate log over it"
+description = "Native SQLite `Sql` host on an owning worker thread, the one-call native gate log over it, the home gate store and its JSONL dump"
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
 nanocode-durability-core.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-sync.workspace = true
+serde_json.workspace = true
 rusqlite = { version = "0.38", features = ["bundled", "hooks", "limits"] }
 
 [lints]

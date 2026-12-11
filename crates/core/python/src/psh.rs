@@ -77,15 +77,44 @@ impl Files for Shell {
 
 fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
     thread_local! {
+        static HAS_PYTHON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static PYTHON: RefCell<Option<Python>> = const { RefCell::new(None) };
     }
-    PYTHON.with_borrow_mut(|kept| {
-        let python = match kept {
-            Some(python) => python,
-            None => kept.insert(Python::new()?),
-        };
-        Ok(python.run(run, Rc::new(Shell(files))))
-    })
+    let mut python = if HAS_PYTHON.get() {
+        HAS_PYTHON.set(false);
+        PYTHON.with_borrow_mut(Option::take)
+    } else {
+        None
+    };
+    let vm = match python.take() {
+        Some(vm) => vm,
+        None => Python::new()?,
+    };
+    #[cfg(not(target_family = "wasm"))]
+    let ran = {
+        struct Guard(bool);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                crate::capi::set_extensions_allowed(self.0);
+            }
+        }
+        let _ = crate::capi::take_extension_blocked();
+        let _guard = Guard(crate::capi::set_extensions_allowed(false));
+        vm.run(run, Rc::new(Shell(files)))
+    };
+    #[cfg(target_family = "wasm")]
+    let ran = vm.run(run, Rc::new(Shell(files)));
+    if !matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
+        let _ = PYTHON.try_with(|slot| {
+            if let Ok(mut slot) = slot.try_borrow_mut()
+                && slot.is_none()
+            {
+                *slot = Some(vm);
+                HAS_PYTHON.set(true);
+            }
+        });
+    }
+    Ok(ran)
 }
 
 #[cfg(target_family = "wasm")]
@@ -102,7 +131,7 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     struct Job {
         run: Run,
         native: NativePathFn,
-        reply: mpsc::Sender<io::Result<Ran>>,
+        reply: mpsc::Sender<io::Result<(Ran, bool)>>,
     }
 
     static IDLE: LazyLock<Slot<mpsc::Sender<Job>>> = LazyLock::new(Slot::default);
@@ -111,9 +140,21 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     if crate::native::wanted(&run, &shell) {
         return crate::native::run(run, &shell);
     }
+    let backup = Run {
+        argv: run.argv.clone(),
+        stdio: match &run.stdio {
+            crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
+            crate::Stdio::Process => crate::Stdio::Process,
+        },
+        cwd: run.cwd.clone(),
+        env: run.env.clone(),
+        limits: run.limits,
+        stop: run.stop.clone(),
+    };
     let Shell(files) = shell;
     let Some(native) = files.native() else {
-        return kept(run, files);
+        let ran = kept(run, files)?;
+        return Ok(ran);
     };
     let jobs = match IDLE.take() {
         Some(jobs) => jobs,
@@ -121,11 +162,19 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
             let (jobs, queue) = mpsc::channel::<Job>();
             let owner = move || {
                 for job in queue {
-                    let _ = job.reply.send(kept(job.run, SyncFiles::on(job.native)));
+                    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        let ran = kept(job.run, SyncFiles::on(job.native))?;
+                        Ok((ran, crate::capi::take_extension_blocked()))
+                    }));
+                    let _ = job.reply.send(match res {
+                        Ok(ran) => ran,
+                        Err(_) => Err(io::Error::other("the interpreter thread panicked")),
+                    });
                 }
             };
             std::thread::Builder::new()
                 .name("python3".to_owned())
+                .stack_size(16 * 1024 * 1024)
                 .spawn(owner)?;
             jobs
         }
@@ -136,7 +185,11 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     jobs.send(job).map_err(|_| ended())?;
     let ran = ran.recv().map_err(|_| ended())?;
     drop(IDLE.put(jobs));
-    ran
+    match ran {
+        Ok((_, true)) => crate::native::run(backup, &Shell(SyncFiles::on(native))),
+        Ok((ran, false)) => Ok(ran),
+        Err(error) => Err(error),
+    }
 }
 
 const fn limits() -> Limits {
@@ -282,7 +335,10 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
     };
     let mut stdin = Vec::new();
     if ctx.stdin_readable()
-        && let Err(error) = ctx.stdin().read_to_end(&mut stdin)
+        && let Err(error) = ctx
+            .stdin()
+            .take(INLINE_INPUT_LIMIT as u64)
+            .read_to_end(&mut stdin)
     {
         ctx.error(&format!("read error: {error}"));
         return 1;

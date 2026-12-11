@@ -93,6 +93,7 @@ pub(super) fn run_rounds<'a>(
         }
         *usage = cursor.usage.clone();
         let mut pending = cursor.pending.clone();
+        super::async_tools::revive(state, &pending, &request.events, &cursor);
         if !cursor.prepared {
             prepare_turn_prompt(
                 state,

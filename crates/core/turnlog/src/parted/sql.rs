@@ -13,8 +13,8 @@ use std::{
 };
 
 use nanocode_durability_core::{
-    Migrated, Migration, Settle, Sql, SqlAccess, SqlDialect, SqlRow, SqlStatement, StoreError,
-    StoreFuture, migrate_format_then,
+    Migrated, Migration, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, SqlRow, SqlSink,
+    SqlStatement, StoreError, StoreFuture, migrate_format_then,
 };
 use nanocode_partitions::{Partition, Row};
 use nanocode_sync::{Atom, Notify};
@@ -123,6 +123,7 @@ const INSERT: Dialects = [
     "WITH input AS (SELECT CAST(a.key AS INTEGER) AS app, json_extract(a.value, '$[0]') AS scope, CAST(json_extract(r.value, '$[0]') AS INTEGER) AS seq, json_extract(r.value, '$[1]') AS body, CAST(r.key AS INTEGER) AS rord FROM json_each(?3) AS a, json_each(a.value, '$[1]') AS r), keep AS (SELECT i.* FROM input i WHERE EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST(?1 AS INTEGER) AND (CAST(?2 AS INTEGER) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST(?2 AS INTEGER)))) AND i.app NOT IN (SELECT j.app FROM input j WHERE (SELECT MAX(p.seq) FROM nanocode_plog p WHERE p.part = CAST(?1 AS INTEGER) AND p.scope = j.scope) >= j.seq)) INSERT INTO nanocode_plog (part, scope, seq, pos, snap, body) SELECT CAST(?1 AS INTEGER), scope, seq, (SELECT COALESCE(MAX(pos), 0) FROM nanocode_plog WHERE part = CAST(?1 AS INTEGER)) + row_number() OVER (ORDER BY app, rord), substr(body, 1, 1) = 's', body FROM keep WHERE true RETURNING scope, CAST(seq AS TEXT)",
     "WITH input AS (SELECT a.ord AS app, a.e ->> 0 AS scope, CAST(r.e ->> 0 AS BIGINT) AS seq, r.e ->> 1 AS body, r.e ->> 2 AS data, r.ord AS rord FROM jsonb_array_elements(CAST($3::text AS jsonb)) WITH ORDINALITY AS a(e, ord) CROSS JOIN LATERAL jsonb_array_elements(a.e -> 1) WITH ORDINALITY AS r(e, ord)), clash AS (SELECT DISTINCT i.app FROM input i WHERE (SELECT max(p.seq) FROM nanocode_plog p WHERE p.part = CAST($1::text AS INTEGER) AND p.scope = i.scope) >= i.seq), ins AS (INSERT INTO nanocode_plog (part, scope, seq, pos, snap, body, data) SELECT CAST($1::text AS INTEGER), s.scope, s.seq, nextval('nanocode_log_pos'), substr(s.body, 1, 1) = 's', CASE WHEN s.data IS NULL THEN s.body ELSE substr(s.body, 1, 1) END, decode(s.data, 'base64') FROM (SELECT i.scope, i.seq, i.body, i.data FROM input i WHERE EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST($1::text AS INTEGER) AND (CAST($2::text AS BIGINT) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST($2::text AS BIGINT)))) AND NOT EXISTS (SELECT 1 FROM clash c WHERE c.app = i.app) ORDER BY i.app, i.rord) s RETURNING scope, seq), note AS (SELECT count(*) AS n FROM (SELECT pg_notify('nanocode_log', h.scope || ':' || h.head) FROM (SELECT scope, max(seq) AS head FROM ins GROUP BY scope) h WHERE CAST($4::text AS INTEGER) = 1) notified) SELECT ins.scope, CAST(ins.seq AS TEXT) FROM ins, note",
 ];
+const INSERT_PG: &str = "WITH app AS (SELECT a.ord, convert_from(a.scope, 'UTF8') COLLATE \"default\" AS scope, a.first FROM unnest($3::bytea[], CAST($4::text AS BIGINT[])) WITH ORDINALITY AS a(scope, first, ord)), keep AS (SELECT a.ord, a.scope FROM app a WHERE EXISTS (SELECT 1 FROM nanocode_log_fence f WHERE f.part = CAST($1::text AS INTEGER) AND (CAST($2::text AS BIGINT) < 0 OR (f.holder IS NOT NULL AND f.epoch = CAST($2::text AS BIGINT)))) AND COALESCE((SELECT max(p.seq) FROM nanocode_plog p WHERE p.part = CAST($1::text AS INTEGER) AND p.scope = a.scope), -1) < a.first), ins AS (INSERT INTO nanocode_plog (part, scope, seq, pos, snap, body, data) SELECT CAST($1::text AS INTEGER), s.scope, s.seq, nextval('nanocode_log_pos'), substr(s.body, 1, 1) = 's', s.body, CASE WHEN s.dix = 0 THEN NULL ELSE ($8::bytea[])[s.dix] END FROM (SELECT k.scope, r.seq, convert_from(r.body, 'UTF8') AS body, r.dix FROM unnest(CAST($5::text AS BIGINT[]), CAST($6::text AS BIGINT[]), $7::bytea[], CAST($9::text AS INTEGER[])) WITH ORDINALITY AS r(app, seq, body, dix, ord) JOIN keep k ON k.ord = r.app ORDER BY r.ord) s) SELECT CAST(ord AS TEXT) FROM keep";
 /// INSERT on Postgres, then in the same statement each landed append's compaction: its archived
 /// rows rewritten and its dropped and superseded ranges deleted, never a row some cursor has not
 /// consumed. An append that conflicted lands nothing and compacts nothing.
@@ -347,6 +348,47 @@ fn data(postgres: bool, rows: &[(u64, String)]) -> Vec<(u64, &str, Option<String
         .collect()
 }
 
+struct Kept<'a> {
+    present: bool,
+    first: usize,
+    sent: &'a [usize],
+    landed: Vec<bool>,
+}
+
+impl SqlSink for Kept<'_> {
+    fn row(&mut self, statement: usize, columns: &[Option<&[u8]>]) -> Result<(), StoreError> {
+        if statement + self.first == 0 {
+            self.present = true;
+            return Ok(());
+        }
+        let ord = columns
+            .first()
+            .copied()
+            .flatten()
+            .and_then(|cell| std::str::from_utf8(cell).ok())
+            .and_then(|cell| cell.parse::<usize>().ok())
+            .ok_or_else(|| invalid("no append ordinal"))?;
+        let at = ord
+            .checked_sub(1)
+            .and_then(|ord| self.sent.get(ord))
+            .ok_or_else(|| invalid(format!("append ordinal {ord} of {}", self.sent.len())))?;
+        self.landed[*at] = true;
+        Ok(())
+    }
+}
+
+fn array<T: std::fmt::Display>(values: &[T]) -> String {
+    let mut text = String::from("{");
+    for (at, value) in values.iter().enumerate() {
+        if at > 0 {
+            text.push(',');
+        }
+        text.push_str(&value.to_string());
+    }
+    text.push('}');
+    text
+}
+
 type Compacted<'a> = (
     &'a str,
     u64,
@@ -392,41 +434,25 @@ impl<H: Sql + Send + Sync + ?Sized> SqlParts<H> {
         batch: &[Append],
         compactions: Option<&str>,
     ) -> Result<Vec<Verdict>, StoreError> {
-        let postgres = self.postgres();
-        let encoded: Vec<(&str, Vec<(u64, &str, Option<String>)>)> = batch
-            .iter()
-            .map(|append| (append.scope.as_ref(), data(postgres, &append.rows)))
-            .collect();
-        let json = serde_json::to_string(&encoded)
-            .map_err(|error| StoreError::Backend(format!("encode batch: {error}")))?;
-        let (part, epoch_text) = (part.0.to_string(), token(epoch));
-        let mut params = vec![part.as_str(), epoch_text.as_str(), json.as_str()];
-        if self.postgres() {
-            params.push("0");
-        }
-        let sql = match compactions {
-            Some(compactions) => {
-                params.push(compactions);
-                INSERT_COMPACTING
-            }
-            None => self.pick(&INSERT),
+        let landed = match compactions {
+            None if self.postgres() => self.inserting(part, epoch, batch).await,
+            compactions => self.inserting_json(part, epoch, batch, compactions).await,
         };
-        let insert = SqlStatement { sql, params };
-        let answer = match self.fenced("plog_commit", &part, epoch, vec![insert]).await {
+        let landed = match landed {
             Err(StoreError::Fenced) if epoch.is_none() => {
                 return Err(StoreError::Backend(format!(
-                    "log partition {part} is not prepared"
+                    "log partition {} is not prepared",
+                    part.0
                 )));
             }
-            answer => answer?,
+            landed => landed?,
         };
-        let mut landed = HashSet::new();
-        let mut heads = std::collections::BTreeMap::new();
-        for cells in result(&answer, 1)? {
-            let (scope, seq) = (cell(cells, 0)?, number(cells, 1)?);
-            let head = heads.entry(scope).or_insert(seq);
-            *head = (*head).max(seq);
-            landed.insert((scope.to_owned(), seq));
+        let mut heads = BTreeMap::new();
+        for (append, _) in batch.iter().zip(&landed).filter(|(_, landed)| **landed) {
+            if let Some(seq) = append.rows.iter().map(|(seq, _)| *seq).max() {
+                let head = heads.entry(append.scope.as_ref()).or_insert(seq);
+                *head = (*head).max(seq);
+            }
         }
         if self.notify && self.postgres() && !heads.is_empty() {
             let queued = self.outbox.pending.update(|pending| {
@@ -444,17 +470,174 @@ impl<H: Sql + Send + Sync + ?Sized> SqlParts<H> {
                 send_notify(&*self.host, &notify_payloads(heads.into_iter())?).await;
             }
         }
-        Ok(batch
-            .iter()
-            .map(|append| {
-                let first = append.rows.first().map_or(0, |(seq, _)| *seq);
-                if landed.contains(&(append.scope.to_string(), first)) {
+        Ok(landed
+            .into_iter()
+            .map(|landed| {
+                if landed {
                     Verdict::Committed
                 } else {
                     Verdict::Conflict
                 }
             })
             .collect())
+    }
+
+    async fn inserting_json(
+        &self,
+        part: Partition,
+        epoch: Option<u64>,
+        batch: &[Append],
+        compactions: Option<&str>,
+    ) -> Result<Vec<bool>, StoreError> {
+        let postgres = self.postgres();
+        let encoded: Vec<(&str, Vec<(u64, &str, Option<String>)>)> = batch
+            .iter()
+            .map(|append| (append.scope.as_ref(), data(postgres, &append.rows)))
+            .collect();
+        let json = serde_json::to_string(&encoded)
+            .map_err(|error| StoreError::Backend(format!("encode batch: {error}")))?;
+        let (part, epoch_text) = (part.0.to_string(), token(epoch));
+        let mut params = vec![part.as_str(), epoch_text.as_str(), json.as_str()];
+        if postgres {
+            params.push("0");
+        }
+        let sql = match compactions {
+            Some(compactions) => {
+                params.push(compactions);
+                INSERT_COMPACTING
+            }
+            None => self.pick(&INSERT),
+        };
+        let insert = SqlStatement { sql, params };
+        let answer = self
+            .fenced("plog_commit", &part, epoch, vec![insert])
+            .await?;
+        let mut landed = HashSet::new();
+        for cells in result(&answer, 1)? {
+            landed.insert((cell(cells, 0)?.to_owned(), number(cells, 1)?));
+        }
+        Ok(batch
+            .iter()
+            .map(|append| {
+                let first = append.rows.first().map_or(0, |(seq, _)| *seq);
+                landed.contains(&(append.scope.to_string(), first))
+            })
+            .collect())
+    }
+
+    async fn inserting(
+        &self,
+        part: Partition,
+        epoch: Option<u64>,
+        batch: &[Append],
+    ) -> Result<Vec<bool>, StoreError> {
+        let sent: Vec<usize> = (0..batch.len())
+            .filter(|&at| !batch[at].rows.is_empty())
+            .collect();
+        let scopes: Vec<&[u8]> = sent.iter().map(|&at| batch[at].scope.as_bytes()).collect();
+        let rows = sent.iter().map(|&at| batch[at].rows.len()).sum();
+        let (mut firsts, mut apps, mut seqs, mut dixes) = (
+            Vec::new(),
+            Vec::with_capacity(rows),
+            Vec::with_capacity(rows),
+            Vec::with_capacity(rows),
+        );
+        let mut bodies: Vec<&[u8]> = Vec::with_capacity(rows);
+        let mut payloads: Vec<Vec<u8>> = Vec::new();
+        for (ord, &at) in sent.iter().enumerate() {
+            let appended = &batch[at].rows;
+            firsts.push(appended.iter().map(|(seq, _)| *seq).min().unwrap_or(0));
+            for ((seq, body), binary) in appended.iter().zip(crate::codec::binaries(appended)) {
+                apps.push(ord + 1);
+                seqs.push(*seq);
+                match binary {
+                    Some((tag, padded)) => {
+                        bodies.push(tag.as_bytes());
+                        payloads.push(nanocode_sys::base64::STANDARD.decode(&padded).map_err(
+                            |error| StoreError::Backend(format!("decode a binary row: {error}")),
+                        )?);
+                        dixes.push(payloads.len());
+                    }
+                    None => {
+                        bodies.push(body.as_bytes());
+                        dixes.push(0);
+                    }
+                }
+            }
+        }
+        let data: Vec<&[u8]> = payloads.iter().map(Vec::as_slice).collect();
+        let (part, epoch_text) = (part.0.to_string(), token(epoch));
+        let (firsts, apps, seqs, dixes) =
+            (array(&firsts), array(&apps), array(&seqs), array(&dixes));
+        let head = SqlQuery {
+            sql: if epoch.is_some() { HEAD[1] } else { PRESENT[1] },
+            params: if epoch.is_some() {
+                vec![SqlParam::Text(&part), SqlParam::Text(&epoch_text)]
+            } else {
+                vec![SqlParam::Text(&part)]
+            },
+        };
+        let insert = SqlQuery {
+            sql: INSERT_PG,
+            params: vec![
+                SqlParam::Text(&part),
+                SqlParam::Text(&epoch_text),
+                SqlParam::BytesArray(&scopes),
+                SqlParam::Text(&firsts),
+                SqlParam::Text(&apps),
+                SqlParam::Text(&seqs),
+                SqlParam::BytesArray(&bodies),
+                SqlParam::BytesArray(&data),
+                SqlParam::Text(&dixes),
+            ],
+        };
+        let mut kept = Kept {
+            present: false,
+            first: 0,
+            sent: &sent,
+            landed: vec![false; batch.len()],
+        };
+        if epoch.is_some() && super::sim::mutated(super::sim::Mutation::HeadOwnTransaction) {
+            let heads = [head];
+            self.host
+                .stream(
+                    SqlAccess::Write,
+                    Settle::Durable,
+                    "plog_commit",
+                    &heads,
+                    &mut kept,
+                )
+                .await?;
+            if !kept.present {
+                return Err(StoreError::Fenced);
+            }
+            kept.first = 1;
+            let inserts = [insert];
+            self.host
+                .stream(
+                    SqlAccess::Write,
+                    Settle::Durable,
+                    "plog_commit",
+                    &inserts,
+                    &mut kept,
+                )
+                .await?;
+            return Ok(kept.landed);
+        }
+        let statements = [head, insert];
+        self.host
+            .stream(
+                SqlAccess::Write,
+                Settle::Durable,
+                "plog_commit",
+                &statements,
+                &mut kept,
+            )
+            .await?;
+        if !kept.present {
+            return Err(StoreError::Fenced);
+        }
+        Ok(kept.landed)
     }
 
     /// Runs the head compare-and-set (fenced) or the partition read (unfenced), then the

@@ -3,6 +3,7 @@ use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use nanocode_durability_core::{Sql, SqlDialect, SqlRow, SqlStatement, StoreError, StoreFuture};
 use nanocode_partitions::Partition;
 use nanocode_sync::{Atom, block_on};
+use nanocode_sys::base64::STANDARD_NO_PAD;
 use nanocode_turnlog::parted::{Append, PartStore, SqlParts, sim as parted_sim};
 
 use super::PlogMutation;
@@ -51,6 +52,44 @@ fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("bounds host: {detail}"))
 }
 
+fn numbers(text: &str) -> Result<Vec<u64>, StoreError> {
+    let inner = text
+        .strip_prefix('{')
+        .and_then(|text| text.strip_suffix('}'))
+        .ok_or_else(|| invalid(format!("array {text}")))?;
+    inner
+        .split(',')
+        .filter(|item| !item.is_empty())
+        .map(|item| item.parse().map_err(invalid))
+        .collect()
+}
+
+fn hexes(text: &str) -> Result<Vec<Vec<u8>>, StoreError> {
+    let inner = text
+        .strip_prefix('{')
+        .and_then(|text| text.strip_suffix('}'))
+        .ok_or_else(|| invalid(format!("array {text}")))?;
+    inner
+        .split(',')
+        .filter(|item| !item.is_empty())
+        .map(|item| {
+            let digits = item
+                .strip_prefix("\"\\\\x")
+                .and_then(|item| item.strip_suffix('"'))
+                .ok_or_else(|| invalid(format!("bytea {item}")))?;
+            (0..digits.len())
+                .step_by(2)
+                .map(|at| {
+                    digits
+                        .get(at..at + 2)
+                        .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+                        .ok_or_else(|| invalid(format!("hex {digits}")))
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn stored(body: &str, data: Option<&str>) -> String {
     match data {
         Some(data) => format!("{}{}", &body[..1], data.trim_end_matches('=')),
@@ -76,6 +115,48 @@ impl Database {
                 self.version += 1;
                 *trip.written.entry(name).or_default() += 1;
                 return Ok(vec![vec![Some(self.version.to_string())]]);
+            }
+            if name == LOG && statement.sql.contains("unnest($3::bytea[]") {
+                let scopes = hexes(param(2)?)?;
+                let firsts = numbers(param(3)?)?;
+                let apps = numbers(param(4)?)?;
+                let seqs = numbers(param(5)?)?;
+                let bodies = hexes(param(6)?)?;
+                let data = hexes(param(7)?)?;
+                let dixes = numbers(param(8)?)?;
+                let mut kept = Vec::new();
+                for (ord, (scope, first)) in (1..).zip(scopes.into_iter().zip(firsts)) {
+                    let scope = String::from_utf8(scope).map_err(invalid)?;
+                    if self
+                        .rows
+                        .range((scope.clone(), first)..)
+                        .next()
+                        .is_some_and(|((owner, _), _)| *owner == scope)
+                    {
+                        continue;
+                    }
+                    for (((_, seq), body), dix) in apps
+                        .iter()
+                        .zip(&seqs)
+                        .zip(&bodies)
+                        .zip(&dixes)
+                        .filter(|(((app, _), _), _)| **app == ord)
+                    {
+                        let mut row = String::from_utf8(body.clone()).map_err(invalid)?;
+                        if *dix > 0 {
+                            let payload = usize::try_from(*dix - 1)
+                                .ok()
+                                .and_then(|at| data.get(at))
+                                .ok_or_else(|| invalid("payload index"))?;
+                            row.push_str(&STANDARD_NO_PAD.encode(payload));
+                        }
+                        trip.bytes += row.len() as u64;
+                        *trip.written.entry(name.clone()).or_default() += 1;
+                        self.rows.insert((scope.clone(), *seq), row);
+                    }
+                    kept.push(vec![Some(ord.to_string())]);
+                }
+                return Ok(kept);
             }
             if name == LOG && statement.sql.contains("jsonb_array_elements") {
                 let batch: Vec<(String, Vec<(u64, String, Option<String>)>)> =
