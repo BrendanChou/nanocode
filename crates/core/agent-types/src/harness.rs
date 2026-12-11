@@ -393,6 +393,25 @@ impl ModelSelection {
         display_name(self)
     }
 
+    pub fn description(&self) -> Option<&'static str> {
+        match self.as_codex()? {
+            Model::Astra63 => Some("Our most capable and intuitive model."),
+            Model::Sol62 => Some("Fast, go-to model for coding and everyday work."),
+            Model::Astra62 | Model::Astra => {
+                Some("Previous generation model for complex coding and professional work.")
+            }
+            Model::Sol => Some("Previous generation model for coding and everyday work."),
+            Model::Terra => {
+                Some("Efficient model that excels at visual understanding and computer use.")
+            }
+            Model::Luna => Some("Fast and affordable model for easier tasks."),
+            Model::DaybreakBlue => Some(
+                "Latest frontier agentic coding model for broad defensive cybersecurity work.",
+            ),
+            _ => None,
+        }
+    }
+
     pub fn for_family(family: HarnessFamily) -> impl Iterator<Item = Self> {
         Model::ALL
             .into_iter()

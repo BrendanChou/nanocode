@@ -78,6 +78,7 @@ pub(crate) const SUBMIT_RESULT_TOOL: &str = "submit_result";
 pub(crate) const SEND_AGENT_MESSAGE_TOOL: &str = "send_agent_message";
 const LIST_AGENTS_TOOL: &str = "list_agents";
 const LIST_MODELS_TOOL: &str = "list_models";
+const LIST_AGENT_MODELS_TOOL: &str = "list_agent_models";
 const WAIT_AGENT_TOOL: &str = "wait_agent";
 
 #[derive(Deserialize)]
@@ -2356,6 +2357,104 @@ impl Tool for ListModels {
     }
 }
 
+struct ListAgentModels {
+    registry: Weak<Registry>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ListAgentModelsArgs {}
+
+impl Tool for ListAgentModels {
+    fn definition(&self) -> ToolDefinition {
+        memoized(LIST_AGENT_MODELS_TOOL, || {
+            ToolDefinition::function(
+                LIST_AGENT_MODELS_TOOL,
+                "List currently available spawn_agent models, descriptions, supported reasoning efforts, defaults, and any selectable service tiers. No arguments.",
+                nanocode_tool_contracts::json_schema!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            )
+        })
+    }
+
+    recovers!(self, input, context, self.execute(input, context));
+
+    fn execute<'life0, 'life1, 'async_trait>(
+        &'life0 self,
+        input: ToolInput,
+        _context: ToolContext<'life1>,
+    ) -> nanocode_tool_contracts::ToolCallFuture<'async_trait, ToolResult>
+    where
+        'life0: 'async_trait,
+        'life1: 'async_trait,
+        Self: 'async_trait,
+    {
+        Box::pin(async move {
+            let output: ToolResult = {
+                let ListAgentModelsArgs {} = input.decode_json()?;
+                let registry = self
+                    .registry
+                    .upgrade()
+                    .ok_or_else(|| std::io::Error::other("subagent runtime is closed"))?;
+                Ok(ToolOutput::text(agent_model_listing(
+                    &registry.spawn_policy(),
+                )))
+            };
+            output
+        })
+    }
+}
+
+fn agent_model_listing(policy: &SpawnPolicy) -> String {
+    let models = match policy.offered_models() {
+        Some(models) => models.to_vec(),
+        None => HarnessFamily::builtin()
+            .into_iter()
+            .flat_map(|family| family.models())
+            .collect(),
+    };
+    if models.is_empty() {
+        return "No picker-visible model overrides are currently loaded.".to_owned();
+    }
+    let parameters = spawn_agent_parameters_for(policy);
+    let offered = parameters["properties"]["thinking"]["enum"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|thinking| thinking.as_str()?.parse::<Thinking>().ok())
+        .collect::<Vec<_>>();
+    let lines = models
+        .iter()
+        .map(|model| {
+            let description = match (model.description(), model.as_claude()) {
+                (Some(description), _) => format!(" {description}"),
+                (None, Some(_)) => format!(" {}.", model.display_name()),
+                (None, None) => String::new(),
+            };
+            let default = model.default_thinking();
+            let efforts = offered
+                .iter()
+                .filter(|thinking| model.supports_thinking(**thinking))
+                .map(|thinking| match *thinking == default {
+                    true => format!("{thinking} (default)"),
+                    false => thinking.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            let efforts = match efforts.is_empty() {
+                true => String::new(),
+                false => format!(" Reasoning efforts: {efforts}."),
+            };
+            format!("- `{}`:{description}{efforts}", model.as_str())
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("Available model overrides (optional; inherited parent model is preferred):\n{lines}")
+}
+
 struct ListAgents {
     registry: Weak<Registry>,
 }
@@ -2692,6 +2791,7 @@ fn shared_tools(
     code_mode: bool,
 ) -> Vec<Arc<dyn Tool>> {
     registry.register_handle(parent.clone());
+    let lists_agent_models = parent.harness_family() == HarnessFamily::Codex;
     let mut tools: Vec<Arc<dyn Tool>> = vec![
         Arc::new(SubmitResult {
             registry: Arc::downgrade(registry),
@@ -2719,6 +2819,11 @@ fn shared_tools(
             operation: LifecycleOperation::Close,
         }),
     ];
+    if lists_agent_models {
+        tools.push(Arc::new(ListAgentModels {
+            registry: Arc::downgrade(registry),
+        }));
+    }
     if registry.spawn_policy().providers.is_some() {
         tools.push(Arc::new(ListModels {
             registry: Arc::downgrade(registry),
