@@ -587,14 +587,21 @@ async fn write<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
     encoder: Option<&mut WireEncoder>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
-    let message = match encoder {
-        Some(encoder) => Message::Binary(encoder.encode_one(&text)),
-        None => Message::text(text),
-    };
-    nanocode_platform::timeout(policy.request_timeout, socket.send(message))
-        .await
-        .map_err(|_| error("remote write deadline elapsed"))?
-        .map_err(error)
+    let chunk_limit = policy.max_frame_bytes.min(WIRE_CHUNK_BYTES_MAX);
+    nanocode_platform::timeout(policy.request_timeout, async {
+        match encoder {
+            Some(encoder) => {
+                for bytes in encoder.encode_one_chunks(&text, chunk_limit) {
+                    socket.feed(Message::Binary(bytes)).await?;
+                }
+                socket.flush().await
+            }
+            None => socket.send(Message::text(text)).await,
+        }
+    })
+    .await
+    .map_err(|_| error("remote write deadline elapsed"))?
+    .map_err(error)
 }
 
 async fn write_all<
@@ -606,11 +613,13 @@ async fn write_all<
     encoder: Option<&mut WireEncoder>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
+    let chunk_limit = policy.max_frame_bytes.min(WIRE_CHUNK_BYTES_MAX);
     let result = nanocode_platform::timeout(policy.request_timeout, async {
         match encoder {
             Some(encoder) => {
-                let bytes = encoder.encode_batch(frames);
-                socket.feed(Message::Binary(bytes)).await?;
+                for bytes in encoder.encode_batch_chunks(frames, chunk_limit) {
+                    socket.feed(Message::Binary(bytes)).await?;
+                }
             }
             None => {
                 for frame in frames.iter() {

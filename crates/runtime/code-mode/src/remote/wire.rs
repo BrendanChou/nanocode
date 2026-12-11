@@ -7,6 +7,7 @@ pub const WIRE_HEADER: &str = "nanocode-wire";
 pub const WIRE_ZSTD_STREAM: &str = "zstd-stream";
 pub const WIRE_WINDOW_LOG: u32 = 17;
 pub const WIRE_LEVEL: i32 = 1;
+pub const WIRE_CHUNK_BYTES_MAX: usize = 512 * 1024;
 const WIRE_WINDOW_BYTES_MAX: u64 = 1_u64 << WIRE_WINDOW_LOG;
 const LENGTH_PREFIX_BYTES: usize = 4;
 const PENDING_SHRINK_THRESHOLD: usize = 256 * 1024;
@@ -100,6 +101,55 @@ impl WireEncoder {
         self.encoder.flush(&mut out);
         out
     }
+
+    #[must_use]
+    pub fn encode_one_chunks(&mut self, frame: &str, max_chunk_bytes: usize) -> Vec<Vec<u8>> {
+        self.encode_batch_chunks(&[frame], max_chunk_bytes)
+    }
+
+    #[must_use]
+    pub fn encode_batch_chunks<S: WireText>(
+        &mut self,
+        frames: &[S],
+        max_chunk_bytes: usize,
+    ) -> Vec<Vec<u8>> {
+        let chunk_limit = max_chunk_bytes.max(1);
+        let mut chunks = Vec::new();
+        let mut batch_raw = 0_usize;
+        let mut scratch = Vec::new();
+        for frame in frames {
+            let bytes = frame.as_wire_str().as_bytes();
+            let framed = LENGTH_PREFIX_BYTES.saturating_add(bytes.len());
+            if batch_raw > 0 && batch_raw.saturating_add(framed) > chunk_limit {
+                self.encoder.flush(&mut scratch);
+                push_chunks(&mut chunks, &mut scratch, chunk_limit);
+                batch_raw = 0;
+            }
+            let len = u32::try_from(bytes.len()).expect("frame length fits in u32");
+            self.encoder.write(&len.to_le_bytes());
+            self.encoder.write(bytes);
+            batch_raw = batch_raw.saturating_add(framed);
+        }
+        if batch_raw > 0 {
+            self.encoder.flush(&mut scratch);
+            push_chunks(&mut chunks, &mut scratch, chunk_limit);
+        }
+        chunks
+    }
+}
+
+fn push_chunks(chunks: &mut Vec<Vec<u8>>, scratch: &mut Vec<u8>, chunk_limit: usize) {
+    if scratch.is_empty() {
+        return;
+    }
+    if scratch.len() <= chunk_limit {
+        chunks.push(std::mem::take(scratch));
+        return;
+    }
+    for slice in scratch.chunks(chunk_limit) {
+        chunks.push(slice.to_vec());
+    }
+    scratch.clear();
 }
 
 pub struct WireDecoder {

@@ -12,7 +12,7 @@ use nanocode_sync::{mpsc, oneshot};
 
 #[cfg(not(target_family = "wasm"))]
 use super::wire::WireDecoder;
-use super::wire::WireEncoder;
+use super::wire::{WIRE_CHUNK_BYTES_MAX, WireEncoder};
 use super::{PEER_CLOSED, RemoteDelivery, RemoteFrame, RemoteLink};
 use crate::embedded::{CodeModeHostError, HostFuture};
 
@@ -65,9 +65,19 @@ where
             }
             ok
         }
-        FrameCodec::Zstd { encoder, to_binary } => {
-            let bytes = encoder.encode_batch(batch);
-            sink.feed(to_binary(bytes)).await.is_ok()
+        FrameCodec::Zstd {
+            encoder,
+            to_binary,
+            max_chunk_bytes,
+        } => {
+            let mut ok = true;
+            for bytes in encoder.encode_batch_chunks(batch, *max_chunk_bytes) {
+                if sink.feed(to_binary(bytes)).await.is_err() {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
         }
     };
     batch.clear();
@@ -79,6 +89,7 @@ enum FrameCodec<M> {
     Zstd {
         encoder: WireEncoder,
         to_binary: fn(Vec<u8>) -> M,
+        max_chunk_bytes: usize,
     },
 }
 
@@ -87,11 +98,23 @@ impl<M: Send + 'static> MessageWriter<M> {
     where
         Si: Sink<M> + Unpin + Send + 'static,
     {
+        Self::new_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
+    }
+
+    pub fn new_bounded<Si>(
+        sink: Si,
+        to_binary: fn(Vec<u8>) -> M,
+        max_chunk_bytes: usize,
+    ) -> (Self, impl Future<Output = ()> + Send)
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+    {
         Self::with_codec(
             sink,
             FrameCodec::Zstd {
                 encoder: WireEncoder::new(),
                 to_binary,
+                max_chunk_bytes: max_chunk_bytes.max(1),
             },
         )
     }
@@ -168,7 +191,15 @@ impl<M: Send + 'static> MessageWriter<M> {
     where
         Si: Sink<M> + Unpin + Send + 'static,
     {
-        let (writer, writing) = Self::new(sink, to_binary);
+        Self::spawn_bounded(sink, to_binary, WIRE_CHUNK_BYTES_MAX)
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn spawn_bounded<Si>(sink: Si, to_binary: fn(Vec<u8>) -> M, max_chunk_bytes: usize) -> Self
+    where
+        Si: Sink<M> + Unpin + Send + 'static,
+    {
+        let (writer, writing) = Self::new_bounded(sink, to_binary, max_chunk_bytes);
         nanocode_platform::spawn_task(writing);
         writer
     }

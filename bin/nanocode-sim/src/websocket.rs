@@ -16,8 +16,9 @@ use std::{
 };
 
 use nanocode_code_mode::remote::{
-    PeerEntryKind, PeerFrameDecoder, PeerFrameEncoder, PeerPacket, WIRE_ZSTD_STREAM, WireDecoder,
-    WireEncoder, base64_decode, base64_encode, constant_time_eq, negotiate_wire,
+    PeerEntryKind, PeerFrameDecoder, PeerFrameEncoder, PeerPacket, WIRE_CHUNK_BYTES_MAX,
+    WIRE_ZSTD_STREAM, WireDecoder, WireEncoder, base64_decode, base64_encode, constant_time_eq,
+    negotiate_wire,
 };
 use nanocode_sync::{SinkExt as _, StreamExt as _};
 use nanocode_websocket::{CloseCode, CloseFrame, Message, Utf8Bytes, client_async_with_config};
@@ -738,7 +739,102 @@ fn check_wire_stream(seed: u64) -> Result<(), String> {
     if small_dec.decode(&too_big).is_ok() {
         return Err("oversized wire frame was not rejected".to_owned());
     }
+    check_wire_chunking(seed)?;
     check_peer_codec(seed)
+}
+
+fn check_wire_chunking(seed: u64) -> Result<(), String> {
+    const ALPHA: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut rng = Rng::derive(seed, "wire-chunking");
+    let frame_limit = 64 * 1024;
+    let chunk_limit = frame_limit.min(WIRE_CHUNK_BYTES_MAX);
+    let mut enc = WireEncoder::new();
+    let mut dec = WireDecoder::new(frame_limit);
+    let mut batch = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let mut payload = String::with_capacity(frame_limit);
+        for _ in 0..(frame_limit - 32) {
+            payload.push(ALPHA[rng.pick(ALPHA.len())] as char);
+        }
+        batch.push(payload);
+    }
+    let chunks = enc.encode_batch_chunks(&batch, chunk_limit);
+    if chunks.len() < 2 {
+        return Err(format!(
+            "expected multiple wire chunks, got {}",
+            chunks.len()
+        ));
+    }
+    let mut decoded = Vec::new();
+    for chunk in &chunks {
+        if chunk.len() > chunk_limit {
+            return Err(format!(
+                "wire chunk of {} bytes exceeded chunk limit {}",
+                chunk.len(),
+                chunk_limit
+            ));
+        }
+        decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("chunked wire decode failed: {err}"))?,
+        );
+    }
+    if decoded != batch {
+        return Err(format!(
+            "chunked wire roundtrip mismatch: sent {}, got {}",
+            batch.len(),
+            decoded.len()
+        ));
+    }
+    let mut single = String::with_capacity(frame_limit);
+    for _ in 0..frame_limit {
+        single.push(ALPHA[rng.pick(ALPHA.len())] as char);
+    }
+    let split_limit = chunk_limit / 2;
+    let single_chunks = enc.encode_one_chunks(&single, split_limit);
+    if single_chunks.len() < 2 {
+        return Err(format!(
+            "expected split single wire frame, got {} chunks",
+            single_chunks.len()
+        ));
+    }
+    let mut single_decoded = Vec::new();
+    for chunk in &single_chunks {
+        if chunk.len() > split_limit {
+            return Err(format!(
+                "single-frame chunk of {} bytes exceeded split limit {}",
+                chunk.len(),
+                split_limit
+            ));
+        }
+        single_decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("split single wire decode failed: {err}"))?,
+        );
+    }
+    if single_decoded != vec![single] {
+        return Err("split single wire frame roundtrip mismatch".to_owned());
+    }
+    let compressible: Vec<String> = (0..12).map(|_| "a".repeat(frame_limit)).collect();
+    let comp_chunks = enc.encode_batch_chunks(&compressible, chunk_limit);
+    let mut comp_decoded = Vec::new();
+    for chunk in &comp_chunks {
+        if chunk.len() > chunk_limit {
+            return Err(format!(
+                "compressible wire chunk of {} bytes exceeded limit {}",
+                chunk.len(),
+                chunk_limit
+            ));
+        }
+        comp_decoded.extend(
+            dec.decode(chunk)
+                .map_err(|err| format!("compressible chunked decode failed: {err}"))?,
+        );
+    }
+    if comp_decoded != compressible {
+        return Err("compressible chunked wire roundtrip mismatch".to_owned());
+    }
+    Ok(())
 }
 
 fn check_peer_codec(seed: u64) -> Result<(), String> {
