@@ -31,7 +31,7 @@ pub(super) fn resume_turn<'a>(
             .submit(BackendPrompt {
                 key,
                 prompt,
-                request_id: Some(id),
+                request_id: Some(id.clone()),
                 carried_steers: Vec::new(),
                 cancel_on_admission: false,
                 events,
@@ -40,9 +40,9 @@ pub(super) fn resume_turn<'a>(
             .await;
         let turn = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(super::refused(durable.as_ref(), error).await),
+            Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
         };
-        drop(this.finishing(durable, None, Some(claim), turn.result));
+        drop(this.finishing(durable, None, Some(claim), None, turn.result));
         Ok(())
     })
 }
@@ -173,8 +173,9 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
             let admitted = Arc::new(Admitted {
                 key: this.next_key(),
                 settled: Signal::new(),
+                settlement: std::sync::atomic::AtomicU8::new(Settlement::Interrupted as u8),
             });
-            let previous = this.requests.0.rcu(|requests| {
+            let previous = this.requests.active.rcu(|requests| {
                 let mut requests = std::collections::HashMap::clone(requests);
                 requests
                     .entry(id.to_owned())

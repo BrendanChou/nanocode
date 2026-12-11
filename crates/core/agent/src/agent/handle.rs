@@ -100,13 +100,50 @@ impl Interrupted {
 }
 
 #[derive(Default)]
-pub(super) struct Requests(Swap<std::collections::HashMap<String, Arc<Admitted>>>);
+pub(super) struct Requests {
+    active: Swap<std::collections::HashMap<String, Arc<Admitted>>>,
+    cancelled: Swap<std::collections::HashSet<String>>,
+}
+
+impl Requests {
+    pub(super) fn mark_cancelled(&self, id: &str) {
+        self.cancelled.rcu(|cancelled| {
+            let mut cancelled = std::collections::HashSet::clone(cancelled);
+            cancelled.insert(id.to_owned());
+            cancelled
+        });
+    }
+
+    pub(super) fn is_cancelled(&self, id: &str) -> bool {
+        self.cancelled.load().contains(id)
+    }
+
+    pub(super) fn clear_cancelled(&self, id: &str) {
+        if !self.cancelled.load().contains(id) {
+            return;
+        }
+        self.cancelled.rcu(|cancelled| {
+            let mut cancelled = std::collections::HashSet::clone(cancelled);
+            cancelled.remove(id);
+            cancelled
+        });
+    }
+}
 
 pub(super) use nanocode_sync::Signal;
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+#[repr(u8)]
+enum Settlement {
+    Interrupted = 0,
+    Terminal = 1,
+    Retry = 2,
+}
 
 struct Admitted {
     key: BackendTurnKey,
     settled: Signal,
+    settlement: std::sync::atomic::AtomicU8,
 }
 
 struct RequestClaim {
@@ -117,7 +154,7 @@ struct RequestClaim {
 
 impl Drop for RequestClaim {
     fn drop(&mut self) {
-        self.requests.0.rcu(|requests| {
+        self.requests.active.rcu(|requests| {
             let mut requests = std::collections::HashMap::clone(requests);
             if requests
                 .get(&self.id)
@@ -127,6 +164,9 @@ impl Drop for RequestClaim {
             }
             requests
         });
+        if self.admitted.settlement.load(Ordering::Acquire) == Settlement::Terminal as u8 {
+            self.requests.clear_cancelled(&self.id);
+        }
         self.admitted.settled.fire();
     }
 }
@@ -180,6 +220,7 @@ impl Drop for ResumptionClaim<'_> {
 
 fn tracked(
     claim: Option<RequestClaim>,
+    cancel: Option<TurnControl>,
     result: super::backend::BackendFuture<Result<TurnResult>>,
 ) -> super::backend::BackendFuture<Result<TurnResult>> {
     let Some(claim) = claim else {
@@ -187,7 +228,32 @@ fn tracked(
     };
     let (sender, receiver) = nanocode_sync::oneshot::channel();
     let forward = async move {
-        drop(sender.send(result.await));
+        let outcome = match cancel {
+            Some(control) => {
+                let (outcome, ()) = nanocode_sync::future::join(result, async move {
+                    let _ = control.cancel().await;
+                })
+                .await;
+                outcome
+            }
+            None => result.await,
+        };
+        let settlement = match &outcome {
+            Ok(_) => Settlement::Terminal,
+            Err(error)
+                if error.execution_policy_disposition()
+                    == Some(crate::ExecutionPolicyDisposition::Retry) =>
+            {
+                Settlement::Retry
+            }
+            Err(error) if failure(error).is_some() => Settlement::Terminal,
+            Err(_) => Settlement::Interrupted,
+        };
+        claim
+            .admitted
+            .settlement
+            .store(settlement as u8, Ordering::Release);
+        drop(sender.send(outcome));
         drop(claim);
     };
     #[cfg(not(target_family = "wasm"))]
@@ -288,13 +354,17 @@ fn stored_result(
 
 async fn running(
     turns: &Arc<dyn super::backend::DurableTurns>,
+    requests: &Requests,
     id: &str,
     prompt: &Prompt,
     queue: bool,
 ) -> Result<(Arc<dyn super::backend::DurableTurns>, String)> {
     match begun(turns, id, prompt, queue).await? {
         Begun::Run(turns, id) => Ok((turns, id)),
-        Begun::AlreadyFinished(_) => Err(finished(id)),
+        Begun::AlreadyFinished(_) => {
+            requests.clear_cancelled(id);
+            Err(finished(id))
+        }
     }
 }
 
@@ -304,13 +374,17 @@ fn finished(id: &str) -> NanocodeError {
 
 async fn refused(
     durable: Option<&(Arc<dyn super::backend::DurableTurns>, String)>,
+    requests: &Requests,
     error: NanocodeError,
 ) -> NanocodeError {
     let (Some((turns, id)), Some(ending)) = (durable, failure(&error)) else {
         return error;
     };
     match turns.end(id.clone(), ending).await {
-        Ok(()) => error,
+        Ok(()) => {
+            requests.clear_cancelled(id);
+            error
+        }
         Err(ended) => ended,
     }
 }
@@ -891,7 +965,8 @@ impl Agent {
 
     #[doc(hidden)]
     pub fn requests_settled(&self) -> impl std::future::Future<Output = ()> + Send + 'static {
-        let mut admitted: Vec<Arc<Admitted>> = self.requests.0.load().values().cloned().collect();
+        let mut admitted: Vec<Arc<Admitted>> =
+            self.requests.active.load().values().cloned().collect();
         admitted.sort_by_key(|admitted| admitted.key.0);
         async move {
             for admitted in admitted {
@@ -900,11 +975,57 @@ impl Agent {
         }
     }
 
+    #[doc(hidden)]
+    pub fn active_request_settled(
+        &self,
+        request_id: &str,
+    ) -> Option<impl std::future::Future<Output = bool> + Send + 'static> {
+        let admitted = self.requests.active.load().get(request_id).cloned()?;
+        Some(async move {
+            admitted.settled.wait().await;
+            admitted.settlement.load(Ordering::Acquire) == Settlement::Retry as u8
+        })
+    }
+
+    #[doc(hidden)]
+    pub async fn cancel_request(&self, request_id: &str) -> Result<bool> {
+        if request_id.trim().is_empty() {
+            return Err(NanocodeError::InvalidRequest(
+                "request ID must not be empty".to_owned(),
+            ));
+        }
+        self.requests.mark_cancelled(request_id);
+        let active = self.requests.active.load().get(request_id).cloned();
+        let Some(admitted) = active else {
+            return Ok(false);
+        };
+        let control = TurnControl {
+            key: admitted.key,
+            backend: Arc::clone(&self.backend),
+        };
+        match control.cancel().await {
+            Ok(()) => Ok(true),
+            Err(NanocodeError::TurnNotCancellable) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
+    #[doc(hidden)]
+    pub fn clear_request_cancelled(&self, request_id: &str) {
+        self.requests.clear_cancelled(request_id);
+    }
+
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_request_cancelled(&self, request_id: &str) -> bool {
+        self.requests.is_cancelled(request_id)
+    }
+
     #[must_use]
     pub fn turn_controls(&self) -> Vec<(String, TurnControl)> {
         let mut turns: Vec<_> = self
             .requests
-            .0
+            .active
             .load()
             .iter()
             .map(|(id, admitted)| {
@@ -1013,6 +1134,7 @@ impl Agent {
             (Some(turns), Some(id)) => match begun(turns, id, &prompt, false).await? {
                 Begun::Run(turns, id) => Some((turns, id)),
                 Begun::AlreadyFinished(stored) => {
+                    self.requests.clear_cancelled(id);
                     let rerun =
                         super::backend::sim::mutated(super::backend::sim::Mutation::FinishedRerun);
                     match stored {
@@ -1041,6 +1163,10 @@ impl Agent {
             },
             _ => None,
         };
+        let cancel_on_admission = cancel_on_admission
+            || request_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id));
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
@@ -1060,17 +1186,26 @@ impl Agent {
         drop(resuming);
         let BackendTurn { request_id, result } = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(refused(durable.as_ref(), error).await),
+            Err(error) => return Err(refused(durable.as_ref(), &self.requests, error).await),
         };
-        let result = self.finishing(durable, claimed, request, result);
+        let control = TurnControl {
+            key,
+            backend: Arc::clone(&self.backend),
+        };
+        let late_cancel = (!cancel_on_admission
+            && admitted_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id)))
+        .then(|| TurnControl {
+            key,
+            backend: Arc::clone(&self.backend),
+        });
+        let result = self.finishing(durable, claimed, request, late_cancel, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {
             result: Self::turn_result(&turn_id, result),
             turn_id,
-            control: TurnControl {
-                key,
-                backend: Arc::clone(&self.backend),
-            },
+            control,
             request_id,
             events: event_stream,
         })
@@ -1088,6 +1223,7 @@ impl Agent {
         durable: Option<(Arc<dyn super::backend::DurableTurns>, String)>,
         claimed: Option<SeedClaim>,
         request: Option<RequestClaim>,
+        cancel: Option<TurnControl>,
         result: super::backend::BackendFuture<Result<TurnResult>>,
     ) -> super::backend::BackendFuture<Result<TurnResult>> {
         match durable {
@@ -1099,14 +1235,14 @@ impl Agent {
                 Box::pin(ended(
                     turns,
                     id,
-                    self.settle_seed(claimed, tracked(request, result)),
+                    self.settle_seed(claimed, tracked(request, cancel, result)),
                 ))
             }
             Some((turns, id)) => self.settle_seed(
                 claimed,
-                tracked(request, Box::pin(ended(turns, id, result))),
+                tracked(request, cancel, Box::pin(ended(turns, id, result))),
             ),
-            None => self.settle_seed(claimed, tracked(request, result)),
+            None => self.settle_seed(claimed, tracked(request, cancel, result)),
         }
     }
 
@@ -1151,9 +1287,14 @@ impl Agent {
         let request_id = self.durable_request_id(request_id);
         let admitted_id = request_id.clone();
         let (request, key, interrupted, resuming) = self.admit(admitted_id.as_deref()).await?;
+        let cancel_on_admission = cancel_on_admission
+            || request_id
+                .as_deref()
+                .is_some_and(|id| self.is_request_cancelled(id));
+        let submit_directly = interrupted || cancel_on_admission;
         let durable = match (&self.turns, &request_id) {
             (Some(_), Some(_))
-                if !interrupted
+                if !submit_directly
                     && super::backend::sim::mutated(
                         super::backend::sim::Mutation::RoutedUnhooked,
                     ) =>
@@ -1161,8 +1302,8 @@ impl Agent {
                 None
             }
             (Some(turns), Some(id)) => Some((
-                running(turns, id, &prompt, !interrupted).await?,
-                !interrupted,
+                running(turns, &self.requests, id, &prompt, !submit_directly).await?,
+                !submit_directly,
             )),
             _ => None,
         };
@@ -1186,7 +1327,7 @@ impl Agent {
             events,
             begun,
         };
-        let routed = if interrupted {
+        let routed = if submit_directly {
             self.backend
                 .submit(prompt)
                 .await
@@ -1197,20 +1338,30 @@ impl Agent {
         drop(resuming);
         match routed {
             Ok(BackendPromptRoute::Started(BackendTurn { request_id, result })) => {
+                let control = TurnControl {
+                    key,
+                    backend: Arc::clone(&self.backend),
+                };
+                let late_cancel = (!cancel_on_admission
+                    && admitted_id
+                        .as_deref()
+                        .is_some_and(|id| self.is_request_cancelled(id)))
+                .then(|| TurnControl {
+                    key,
+                    backend: Arc::clone(&self.backend),
+                });
                 let result = self.finishing(
                     durable.map(|(durable, _)| durable),
                     claimed,
                     request,
+                    late_cancel,
                     result,
                 );
                 let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
                 Ok(PromptRoute::Started(Turn {
                     result: Self::turn_result(&turn_id, result),
                     turn_id,
-                    control: TurnControl {
-                        key,
-                        backend: Arc::clone(&self.backend),
-                    },
+                    control,
                     request_id,
                     events: event_stream,
                 }))
@@ -1219,6 +1370,9 @@ impl Agent {
                 if let Some(((turns, id), true)) = &durable {
                     turns.routed(id.clone(), false).await?;
                 }
+                if let Some(id) = admitted_id.as_deref() {
+                    self.requests.clear_cancelled(id);
+                }
                 Ok(PromptRoute::Steered)
             }
             Err(error) => match durable {
@@ -1226,7 +1380,7 @@ impl Agent {
                     turns.routed(id, false).await?;
                     Err(error)
                 }
-                Some((durable, false)) => Err(refused(Some(&durable), error).await),
+                Some((durable, false)) => Err(refused(Some(&durable), &self.requests, error).await),
                 None => Err(error),
             },
         }

@@ -5,7 +5,7 @@ use std::{
     process::ExitCode,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     time::Duration,
 };
@@ -15,8 +15,8 @@ use nanocode::{
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
     durability::SessionRecord,
     session_host::{
-        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox, TurnRecord,
-        TurnState, inbox_sim,
+        Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, SessionLog, Submission, TurnInbox,
+        TurnRecord, TurnState, inbox_sim,
     },
 };
 use nanocode_agent::{GateLog, TurnLog};
@@ -30,6 +30,7 @@ use crate::{
     executor::{Clock, Ended, Executor, Task},
     rng::{FNV_OFFSET, Rng, fnv},
     server::text_of,
+    sqlstore::SimSql,
 };
 
 const SESSION: &str = "request-close";
@@ -58,16 +59,20 @@ pub enum RequestCloseMutation {
     LatePassReplacesAnswer,
     HoldSubscribesFirst,
     AnswersUnread,
+    UnloggedCancelIgnored,
+    ResumeReplaysActive,
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
         Self::LatePassReplacesAnswer,
         Self::HoldSubscribesFirst,
         Self::AnswersUnread,
+        Self::UnloggedCancelIgnored,
+        Self::ResumeReplaysActive,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -79,6 +84,8 @@ impl RequestCloseMutation {
             Self::LatePassReplacesAnswer => "late_pass_replaces_answer",
             Self::HoldSubscribesFirst => "hold_subscribes_first",
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
+            Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
+            Self::ResumeReplaysActive => "resume_replays_active",
         }
     }
 
@@ -93,6 +100,8 @@ impl RequestCloseMutation {
             Self::OwnedRequestHeld => inbox_sim::Mutation::OwnedRequestHeld,
             Self::OwnedCancelCloses => inbox_sim::Mutation::OwnedCancelCloses,
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
+            Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
+            Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
             Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst | Self::AnswersUnread => {
                 inbox_sim::Mutation::None
             }
@@ -153,10 +162,12 @@ enum Case {
     HostOwned,
     HostOwnedCancel,
     HostOwnedCancelLate,
+    HostOwnedJoinActive,
+    HostOwnedCancelCompletion,
     WaitRead,
 }
 
-const CASES: [Case; 10] = [
+const CASES: [Case; 12] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -166,6 +177,8 @@ const CASES: [Case; 10] = [
     Case::HostOwned,
     Case::HostOwnedCancel,
     Case::HostOwnedCancelLate,
+    Case::HostOwnedJoinActive,
+    Case::HostOwnedCancelCompletion,
     Case::WaitRead,
 ];
 
@@ -178,6 +191,9 @@ struct Wire {
     late: AtomicBool,
     waits: AtomicBool,
     answered: AtomicBool,
+    hold_completion: AtomicBool,
+    completion_held: AtomicBool,
+    slow_completion: AtomicBool,
     hang: Atom<Option<(String, String)>>,
 }
 
@@ -303,6 +319,21 @@ impl HttpTransport for WireTransport {
                 self.0.hang.set(None);
                 std::future::pending::<()>().await;
             }
+            let completion = messages(&body)
+                .last()
+                .map(content)
+                .is_some_and(|text| text.contains(RESULT_B));
+            if completion {
+                if self.0.hold_completion.load(Ordering::Acquire) {
+                    self.0.completion_held.store(true, Ordering::Release);
+                    while self.0.hold_completion.load(Ordering::Acquire) {
+                        nanocode_platform::sleep(Duration::from_millis(25)).await;
+                    }
+                }
+                if self.0.slow_completion.load(Ordering::Acquire) {
+                    nanocode_platform::sleep(Duration::from_millis(350)).await;
+                }
+            }
             nanocode_platform::sleep(Duration::from_millis(20)).await;
             let (block, delta, stop) = self.0.reply(&body).await;
             self.0.calls.update(|calls| *calls += 1);
@@ -334,11 +365,19 @@ struct Inbox {
     hang_finishing: AtomicBool,
     owns: AtomicBool,
     answer: Atom<Option<String>>,
+    replayed: Atom<Vec<String>>,
+    placed_after_close: AtomicU64,
 }
 
 impl InboxHost for Inbox {
     fn owns_completion_turns(&self) -> bool {
         self.owns.load(Ordering::Acquire)
+    }
+
+    fn place(&self, _session_id: &str, _hand: Option<&str>) {
+        if self.answer.read(Option::is_some) {
+            self.placed_after_close.fetch_add(1, Ordering::AcqRel);
+        }
     }
 
     fn finishing(&self, request_id: &str) -> HostFuture<'_, serde_json::Map<String, Value>> {
@@ -358,15 +397,22 @@ impl InboxHost for Inbox {
                     && event.event.get().contains("\"type\":\"result\"")
             });
             for event in &events {
-                if event.request_id.as_deref() == Some(REQUEST)
-                    && let Ok(body) = serde_json::from_str::<Value>(event.event.get())
-                    && body["type"] == "result"
-                {
-                    let message = body
-                        .pointer("/ok/message")
-                        .and_then(Value::as_str)
-                        .map(str::to_owned);
-                    self.answer.set(message);
+                if let Ok(body) = serde_json::from_str::<Value>(event.event.get()) {
+                    if body
+                        .pointer("/event/payload/replayed")
+                        .and_then(Value::as_bool)
+                        == Some(true)
+                        && let Some(id) = &event.request_id
+                    {
+                        self.replayed.update(|seen| seen.push(id.clone()));
+                    }
+                    if event.request_id.as_deref() == Some(REQUEST) && body["type"] == "result" {
+                        let message = body
+                            .pointer("/ok/message")
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        self.answer.set(message);
+                    }
                 }
             }
             if closing && self.hang_result.swap(false, Ordering::AcqRel) {
@@ -432,7 +478,6 @@ fn epoch<T>(
     (ended, result.into_inner())
 }
 
-
 struct NoEffects;
 
 impl nanocode_gates::Tools for NoEffects {
@@ -441,17 +486,77 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-struct Process {
-    inbox: TurnInbox<GateLog>,
+struct Process<L: TurnLog + ?Sized = GateLog> {
+    inbox: TurnInbox<L>,
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
+}
+
+struct SessionMedia {
+    kv: SimSql,
+    sql: Arc<crate::writeset::Lite>,
+}
+
+async fn open_session_log(
+    media: &SessionMedia,
+    wire: &Arc<Wire>,
+    inbox_host: &Arc<Inbox>,
+) -> Result<Process<SessionLog<crate::writeset::Lite>>, String> {
+    let migrated = SessionLog::migrate(&*media.sql)
+        .await
+        .map_err(|error| format!("migrate session log: {error}"))?;
+    let log = Arc::new(SessionLog::new(Arc::clone(&media.sql), SESSION, &migrated));
+    let store = nanocode::session_store(media.kv.store())
+        .map_err(|error| format!("session store: {error}"))?;
+    let claude = ClaudeClient::messages_api(
+        "http://model.sim/v1",
+        "sk-sim",
+        Duration::from_secs(10),
+        Duration::from_secs(120),
+    )
+    .map_err(|error| format!("claude client: {error}"))?
+    .with_transport(WireTransport(Arc::clone(wire)));
+    let tools = Tools::builder()
+        .without_defaults()
+        .build()
+        .map_err(|error| format!("tools: {error}"))?;
+    let runtime = Nanocode::builder()
+        .claude(nanocode::ClaudeHarness::new(claude))
+        .tools(tools)
+        .runner_management(false)
+        .thinking(Thinking::Low)
+        .workspace(std::path::PathBuf::from("/nonexistent/nanocode-sim"))
+        .durability(store.clone())
+        .build()
+        .map_err(|error| format!("runtime build: {error}"))?;
+    let record = SessionRecord::root(
+        SESSION,
+        ModelSelection::new(HarnessFamily::Claude, MODEL),
+        None,
+    );
+    let host: Arc<dyn InboxHost> = Arc::clone(inbox_host) as Arc<dyn InboxHost>;
+    let (inbox, pump) = TurnInbox::open(
+        (*runtime).clone(),
+        &store,
+        record,
+        log,
+        host,
+        Duration::from_millis(5),
+    )
+    .await
+    .map_err(|error| format!("open inbox: {error}"))?;
+    Ok(Process {
+        inbox,
+        pump,
+        runtime,
+    })
 }
 
 async fn open(
     gates: &Arc<MemoryGates>,
     wire: &Arc<Wire>,
     inbox_host: &Arc<Inbox>,
-) -> Result<Process, String> {
+) -> Result<Process<GateLog>, String> {
     let facts = Arc::new(
         GateFacts::new(GateConfig {
             store: Arc::clone(gates) as SharedGates,
@@ -524,22 +629,57 @@ async fn open(
     })
 }
 
-async fn submit(process: &Process, request_id: &str, prompt: &str) -> Result<(), String> {
+trait Submittable: TurnLog {
+    fn submit_turn<'a>(&'a self, submission: &'a Submission) -> HostFuture<'a, Result<(), String>>;
+}
+
+impl Submittable for GateLog {
+    fn submit_turn<'a>(&'a self, submission: &'a Submission) -> HostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.submit(submission)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+impl Submittable for SessionLog<crate::writeset::Lite> {
+    fn submit_turn<'a>(&'a self, submission: &'a Submission) -> HostFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            self.submit(submission)
+                .await
+                .map(drop)
+                .map_err(|error| error.to_string())
+        })
+    }
+}
+
+async fn submit<L: Submittable + ?Sized>(
+    process: &Process<L>,
+    request_id: &str,
+    prompt: &str,
+) -> Result<(), String> {
+    let submission = Submission {
+        request_id: request_id.to_owned(),
+        prompt: nanocode::backend::Prompt::new(prompt),
+        hand: None,
+        metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
+    };
     process
         .inbox
         .log()
-        .submit(&Submission {
-            request_id: request_id.to_owned(),
-            prompt: nanocode::backend::Prompt::new(prompt),
-            hand: None,
-            metadata: serde_json::value::to_raw_value(&json!({})).expect("an empty object encodes"),
-        })
+        .submit_turn(&submission)
         .await
-        .map(drop)
         .map_err(|error| format!("submit {request_id}: {error}"))
 }
 
-async fn serve(process: &Process, wire: &Wire, first: bool, case: Case) -> Result<(), String> {
+async fn serve<L: Submittable + ?Sized>(
+    process: &Process<L>,
+    wire: &Wire,
+    first: bool,
+    case: Case,
+) -> Result<(), String> {
     if first {
         submit(process, REQUEST, PROMPT).await?;
     }
@@ -559,13 +699,22 @@ async fn serve(process: &Process, wire: &Wire, first: bool, case: Case) -> Resul
     Ok(())
 }
 
-async fn watch(process: &Process, wire: &Wire, case: Case) -> Result<(), String> {
+async fn watch<L: Submittable + ?Sized>(
+    process: &Process<L>,
+    wire: &Wire,
+    case: Case,
+) -> Result<(), String> {
     let inbox = &process.inbox;
     let cancels = matches!(
         case,
         Case::CancelWhileAwaitingChild | Case::HostOwnedCancel | Case::HostOwnedCancelLate
     );
-    if !cancels && case != Case::HostOwned {
+    if !cancels
+        && !matches!(
+            case,
+            Case::HostOwned | Case::HostOwnedJoinActive | Case::HostOwnedCancelCompletion
+        )
+    {
         return Ok(());
     }
     loop {
@@ -595,11 +744,34 @@ async fn watch(process: &Process, wire: &Wire, case: Case) -> Result<(), String>
             return submit(process, NEXT_REQUEST, NEXT_PROMPT).await;
         }
         wire.released.store(true, Ordering::Release);
+        if case == Case::HostOwnedCancelCompletion {
+            loop {
+                nanocode_platform::sleep(Duration::from_millis(25)).await;
+                if !wire.completion_held.load(Ordering::Acquire) {
+                    continue;
+                }
+                let completions: Vec<String> = inbox
+                    .agent()
+                    .turn_controls()
+                    .into_iter()
+                    .map(|(id, _)| id)
+                    .filter(|id| id.starts_with("subagent-completion:"))
+                    .collect();
+                if completions.is_empty() {
+                    continue;
+                }
+                for id in completions {
+                    drop(inbox.cancel_guarded(&id, &serde_json::Map::new()).await);
+                }
+                wire.hold_completion.store(false, Ordering::Release);
+                break;
+            }
+        }
         return Ok(());
     }
 }
 
-async fn settle(process: &Process) -> Result<(), String> {
+async fn settle<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<(), String> {
     for _ in 0..DRIVES_MAX {
         let driven = process
             .inbox
@@ -623,7 +795,7 @@ async fn settle(process: &Process) -> Result<(), String> {
     ))
 }
 
-async fn inspect(process: &Process) -> Result<Option<TurnRecord>, String> {
+async fn inspect<L: TurnLog + ?Sized>(process: &Process<L>) -> Result<Option<TurnRecord>, String> {
     process
         .inbox
         .log()
@@ -636,6 +808,28 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let gates = Arc::new(MemoryGates::new());
+    let session_backed = matches!(
+        case,
+        Case::HostOwnedJoinActive | Case::HostOwnedCancelCompletion
+    );
+    let media = match session_backed {
+        true => match crate::writeset::Lite::open() {
+            Ok(sql) => Some(SessionMedia {
+                kv: SimSql::open(seed, &clock),
+                sql,
+            }),
+            Err(error) => {
+                return (
+                    Run {
+                        wrong: vec![error],
+                        ..Run::default()
+                    },
+                    0,
+                );
+            }
+        },
+        false => None,
+    };
     let wire = Arc::new(Wire::default());
     let inbox = Arc::new(Inbox::default());
     match case {
@@ -654,6 +848,16 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         Case::HostOwned => {
             inbox.owns.store(true, Ordering::Release);
             wire.held.store(true, Ordering::Release);
+        }
+        Case::HostOwnedJoinActive => {
+            inbox.owns.store(true, Ordering::Release);
+            wire.held.store(true, Ordering::Release);
+            wire.slow_completion.store(true, Ordering::Release);
+        }
+        Case::HostOwnedCancelCompletion => {
+            inbox.owns.store(true, Ordering::Release);
+            wire.held.store(true, Ordering::Release);
+            wire.hold_completion.store(true, Ordering::Release);
         }
         Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
             inbox.owns.store(true, Ordering::Release);
@@ -674,9 +878,15 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             &clock,
             &format!("request_close {case:?} {number}"),
             async {
-                let mut process = open(&gates, &wire, &inbox).await?;
-                let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
-                pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
+                if let Some(media) = &media {
+                    let mut process = open_session_log(media, &wire, &inbox).await?;
+                    let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+                    pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
+                } else {
+                    let mut process = open(&gates, &wire, &inbox).await?;
+                    let mut pump = std::mem::replace(&mut process.pump, Box::pin(async {}));
+                    pumped(&mut pump, serve(&process, &wire, number == 0, case)).await
+                }
             },
         );
         match (ended, result) {
@@ -719,8 +929,13 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         &clock,
         &format!("request_close verify {case:?}"),
         async {
-            let process = open(&gates, &wire, &inbox).await?;
-            inspect(&process).await
+            if let Some(media) = &media {
+                let process = open_session_log(media, &wire, &inbox).await?;
+                inspect(&process).await
+            } else {
+                let process = open(&gates, &wire, &inbox).await?;
+                inspect(&process).await
+            }
         },
     );
     let record = match seen {
@@ -758,8 +973,11 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 ));
             }
         }
-        Case::HostOwned | Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
-            let expected = if case == Case::HostOwned {
+        Case::HostOwned
+        | Case::HostOwnedJoinActive
+        | Case::HostOwnedCancel
+        | Case::HostOwnedCancelLate => {
+            let expected = if matches!(case, Case::HostOwned | Case::HostOwnedJoinActive) {
                 TurnState::Completed
             } else {
                 TurnState::Cancelled
@@ -769,7 +987,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                     "a request whose host owns completion turns ended {state:?}"
                 ));
             }
-            if case == Case::HostOwned && (message.is_empty() || message.contains(RESULT_B)) {
+            if matches!(case, Case::HostOwned | Case::HostOwnedJoinActive)
+                && (message.is_empty() || message.contains(RESULT_B))
+            {
                 run.wrong.push(format!(
                     "the request closed with {message:?} instead of its first pass's answer while child B ran"
                 ));
@@ -778,6 +998,33 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             if woke != 1 {
                 run.wrong.push(format!(
                     "child B result reached the root {woke} times after the request closed instead of once"
+                ));
+            }
+            if case == Case::HostOwnedJoinActive {
+                let replayed = inbox.replayed.read(Clone::clone);
+                if !replayed.is_empty() {
+                    run.wrong.push(format!(
+                        "joining an active completion turn replayed {replayed:?}"
+                    ));
+                }
+                let placed = inbox.placed_after_close.load(Ordering::Acquire);
+                if placed > 0 {
+                    run.wrong.push(format!(
+                        "joining an active completion turn called place {placed} times"
+                    ));
+                }
+            }
+        }
+        Case::HostOwnedCancelCompletion => {
+            if state != Some(TurnState::Completed) {
+                run.wrong.push(format!(
+                    "the closed parent request ended {state:?} instead of Completed"
+                ));
+            }
+            let woke = delivered(RESULT_B);
+            if woke > 0 {
+                run.wrong.push(format!(
+                    "a cancelled completion turn still reached the root model in {woke} calls"
                 ));
             }
         }

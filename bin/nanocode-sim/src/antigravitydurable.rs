@@ -120,13 +120,14 @@ pub enum AntigravityMutation {
     ClearingSkipped,
     CompactionAdvancesOnResume,
     CodeModeReminded,
+    CancelAdmissionSkipsAttempt,
     RetryHintKept,
     ModelRetriesKeepsStale,
     NeonAliasUnresolved,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 55] = [
+    const ALL: [Self; 56] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -179,6 +180,7 @@ impl AntigravityMutation {
         Self::ClearingSkipped,
         Self::CompactionAdvancesOnResume,
         Self::CodeModeReminded,
+        Self::CancelAdmissionSkipsAttempt,
         Self::RetryHintKept,
         Self::ModelRetriesKeepsStale,
         Self::NeonAliasUnresolved,
@@ -244,6 +246,7 @@ impl AntigravityMutation {
             Self::ClearingSkipped => "antigravity_clearing_skipped",
             Self::CompactionAdvancesOnResume => "antigravity_compaction_advances_on_resume",
             Self::CodeModeReminded => "antigravity_code_mode_reminded",
+            Self::CancelAdmissionSkipsAttempt => "antigravity_cancel_admission_skips_attempt",
             Self::RetryHintKept => "antigravity_retry_hint_kept",
             Self::ModelRetriesKeepsStale => "antigravity_model_retries_keeps_stale",
             Self::NeonAliasUnresolved => "antigravity_neon_alias_unresolved",
@@ -290,6 +293,7 @@ impl AntigravityMutation {
             Self::ClearingSkipped => Production::ClearingSkipped,
             Self::CompactionAdvancesOnResume => Production::CompactionAdvancesOnResume,
             Self::CodeModeReminded => Production::CodeModeReminded,
+            Self::CancelAdmissionSkipsAttempt => Production::CancelAdmissionSkipsAttempt,
             Self::NeonAliasUnresolved
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
@@ -393,6 +397,7 @@ impl AntigravityMutation {
             | Self::ClearingSkipped
             | Self::CompactionAdvancesOnResume
             | Self::CodeModeReminded
+            | Self::CancelAdmissionSkipsAttempt
             | Self::RetryHintKept
             | Self::ModelRetriesKeepsStale
             | Self::NeonAliasUnresolved => Types::None,
@@ -1431,8 +1436,8 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);
     let (calls, errors) = cancel::simulate(seed);
-    stats.cases += 2;
-    stats.epochs += 2;
+    stats.cases += 4;
+    stats.epochs += 6;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());
     wrong.extend(errors);

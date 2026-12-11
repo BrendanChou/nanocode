@@ -68,6 +68,7 @@ pub enum Mutation {
     ClearingSkipped,
     CompactionAdvancesOnResume,
     CodeModeReminded,
+    CancelAdmissionSkipsAttempt,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

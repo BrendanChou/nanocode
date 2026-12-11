@@ -48,6 +48,7 @@ pub enum PiParityMutation {
     GoogleWireDrift,
     CompactionDrift,
     FoldReasoningDrift,
+    CancelAdmissionCorruptsState,
 }
 
 impl PiParityMutation {
@@ -61,6 +62,7 @@ impl PiParityMutation {
         Self::GoogleWireDrift,
         Self::CompactionDrift,
         Self::FoldReasoningDrift,
+        Self::CancelAdmissionCorruptsState,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -75,6 +77,7 @@ impl PiParityMutation {
             Self::GoogleWireDrift => "google_wire_drift",
             Self::CompactionDrift => "compaction_drift",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
+            Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
         }
     }
 
@@ -1519,7 +1522,570 @@ src/a.rs",
         digest = fnv(digest, b"pi_fold_reasoning_default_thinking_ok");
     }
 
+    {
+        check_pi_cancel_on_admission(seed, clock, mutation)?;
+        stats.durability_checks += 5;
+        digest = fnv(digest, b"pi_cancel_on_admission_ok");
+    }
+
     Ok((digest, stats))
+}
+
+struct PiNoTools;
+
+impl nanocode_gates::Tools for PiNoTools {
+    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
+        nanocode_turnlog::EffectClass::External
+    }
+}
+
+struct GatedOpenAiSender {
+    entered: Arc<nanocode_sync::Signal>,
+    release: Arc<nanocode_sync::Signal>,
+    reply: String,
+    calls: std::sync::atomic::AtomicU64,
+}
+
+impl Sender for GatedOpenAiSender {
+    fn send(&self, _request: Request) -> BoxFuture<'_, Result<Response, HttpError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            self.entered.fire();
+            self.release.wait().await;
+            let mut headers = HeaderMap::new();
+            headers.insert(
+                nanocode_http::header::CONTENT_TYPE,
+                nanocode_http::header::HeaderValue::from_static("text/event-stream"),
+            );
+            let body = self.reply.clone();
+            Ok(Response::new(
+                StatusCode::OK,
+                headers,
+                Box::pin(nanocode_sync::stream::once(
+                    async move { Ok(body.into_bytes()) },
+                )),
+            ))
+        })
+    }
+}
+
+fn check_pi_cancel_on_admission(
+    seed: u64,
+    clock: &Arc<Clock>,
+    mutation: PiParityMutation,
+) -> Result<(), String> {
+    use nanocode::pi::PiBuilder;
+    use nanocode_agent_core::events::AgentEventKind;
+    use nanocode_agent_core::{NanocodeError, PromptRequest};
+    use nanocode_backend_pi::{PiDecision, PiFold};
+    use nanocode_durability::facts::{
+        BlockRef, Decision, Fact, FactLogs, Folded, Intent, IntentTarget, ModelOut, commit_fact,
+        fold_facts,
+    };
+    use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
+    use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
+
+    nanocode_backend_pi::sim::mutate(
+        if mutation == PiParityMutation::CancelAdmissionCorruptsState {
+            nanocode_backend_pi::sim::Mutation::CancelAdmissionCorruptsState
+        } else {
+            nanocode_backend_pi::sim::Mutation::None
+        },
+    );
+
+    let sse_done = concat!(
+        r#"data: {"type":"response.output_text.delta","delta":"All done!"}"#,
+        "\n\n",
+        r#"data: {"type":"response.output_item.done","item":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"All done!"}]}}"#,
+        "\n\n",
+        r#"data: {"type":"response.completed","response":{"model":"gpt-6.2-astra","status":"completed","usage":{"input_tokens":40,"input_tokens_details":{"cached_tokens":0},"output_tokens":5,"output_tokens_details":{"reasoning_tokens":0}}}}"#,
+        "\n\n",
+    )
+    .to_owned();
+
+    let result_cell = std::cell::RefCell::new(None);
+    let mut executor = Executor::new(
+        Arc::clone(clock),
+        Rng::derive(seed, "pi_cancel_on_admission"),
+    );
+    let task: Task<'_> = Box::pin(async {
+        let res: Result<(), String> = async {
+            let openai_endpoint = OpenAiEndpoint {
+                base_url: "https://api.openai.com/v1".to_owned(),
+                api_key: Some("test-key".to_owned()),
+                subscription: false,
+                model_prefix: None,
+            };
+
+            let gates = Arc::new(MemoryGates::new());
+            let facts = Arc::new(GateFacts::new(GateConfig {
+                store: Arc::clone(&gates) as SharedGates,
+                policy: Policy {
+                    codec: Codec::Plain,
+                    at_risk: Default::default(),
+                    seen: Window::Turns(8),
+                    thinking: ThinkingRetention::Session,
+                },
+                extract: Arc::new(PiExtract::new(
+                    HAND_TOOLS.iter().map(|s| (*s).to_owned()).collect(),
+                )),
+                tools: Arc::new(PiNoTools),
+                workspace: None,
+            }));
+            let store = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                .map_err(|e| e.to_string())?;
+            let files = Arc::new(MemFiles::new());
+            let sender = Arc::new(ScriptedOpenAiSender::new(vec![sse_done.clone()]));
+            let tools = host_tools(PathBuf::from("/workspace"), files, Arc::new(MockShell))
+                .map_err(|e| e.to_string())?;
+            let harness = PiHarness::new()
+                .openai(openai_endpoint.clone())
+                .sender(sender.clone())
+                .workspace("/workspace")
+                .tools(tools);
+            let runtime = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store)
+                .pi(harness)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent, mut turn_events) = runtime
+                .spawn()
+                .session_id("pi-fresh-session")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let turn = agent
+                .prompt(
+                    PromptRequest::new("never run")
+                        .request_id("pi-fresh-cancel")
+                        .cancel_on_admission(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            match turn.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "fresh Pi cancel_on_admission ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            let mut saw_started = false;
+            let mut saw_failed_cancelled = false;
+            while let Some(ev) = turn_events.try_recv() {
+                if ev.kind == AgentEventKind::RunStarted {
+                    saw_started = true;
+                }
+                if ev.kind == AgentEventKind::RunFailed
+                    && serde_json::from_str::<Value>(ev.payload.get())
+                        .ok()
+                        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+                        .as_deref()
+                        == Some("cancelled")
+                {
+                    saw_failed_cancelled = true;
+                }
+            }
+            if saw_started || !saw_failed_cancelled {
+                return Err(format!(
+                    "fresh Pi cancel_on_admission events wrong: started={saw_started} failed_cancelled={saw_failed_cancelled}"
+                ));
+            }
+            if !sender.captured().is_empty() {
+                return Err("fresh Pi cancel_on_admission called the model".to_owned());
+            }
+            let fresh_log = facts.scoped("pi-fresh-session", true);
+            let folded = fold_facts::<PiFold>(fresh_log.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if folded.state().active_turn.is_some() || !folded.state().messages.is_empty() {
+                return Err(format!(
+                    "fresh Pi cancel_on_admission mutated FactLog: active={:?} msgs={}",
+                    folded.state().active_turn,
+                    folded.state().messages.len()
+                ));
+            }
+            let _ = agent.shutdown().await;
+
+            let resume_session = "pi-resume-session";
+            let resume_req = "pi-resumed-cancel";
+            let resume_log = facts.scoped(resume_session, true);
+            let pending_reply = PiModelResponse {
+                content: vec![PiContent::ToolCall {
+                    id: "call_pending".to_owned(),
+                    name: "bash".to_owned(),
+                    arguments: json!({ "command": "echo hi" }),
+                }],
+                usage: PiUsage::default(),
+                stop_reason: Some("tool_use".to_owned()),
+                reported_model: Some("gpt-6.2-astra".to_owned()),
+            };
+            let raw_pending =
+                serde_json::value::to_raw_value(&pending_reply).map_err(|e| e.to_string())?;
+            let (folded, _) = commit_fact(
+                resume_log.as_ref(),
+                Folded::<PiFold>::default(),
+                Fact::Decision(Decision::Backend(PiDecision::TurnStarted {
+                    request_id: resume_req.to_owned(),
+                    prompt: vec![PiContent::Text {
+                        text: "run tool".to_owned(),
+                    }],
+                    steers: Vec::new(),
+                })),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let (folded, model_seq) = commit_fact(
+                resume_log.as_ref(),
+                folded,
+                Fact::ModelOut(ModelOut {
+                    turn: resume_req.to_owned(),
+                    response: raw_pending,
+                    content: None,
+                    duration_ns: Some(100),
+                    attempt: None,
+                    time_to_first_event_ns: None,
+                    time_to_first_output_ns: None,
+                    replayed: false,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+            let _ = commit_fact(
+                resume_log.as_ref(),
+                folded,
+                Fact::Intent(Intent {
+                    turn: Some(resume_req.to_owned()),
+                    call_id: "call_pending".to_owned(),
+                    tool: "bash".to_owned(),
+                    target: IntentTarget::ToolUse(BlockRef {
+                        model_out: model_seq,
+                        block: 0,
+                    }),
+                    cell: false,
+                }),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+
+            let store2 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                .map_err(|e| e.to_string())?;
+            let sender2 = Arc::new(ScriptedOpenAiSender::new(vec![sse_done.clone()]));
+            let tools2 = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let harness2 = PiHarness::new()
+                .openai(openai_endpoint.clone())
+                .sender(sender2.clone())
+                .workspace("/workspace")
+                .tools(tools2);
+            let runtime2 = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store2)
+                .pi(harness2)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent2, _events2) = runtime2
+                .spawn()
+                .session_id(resume_session)
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let resumed_turn = agent2
+                .prompt(
+                    PromptRequest::new("run tool")
+                        .request_id(resume_req)
+                        .cancel_on_admission(),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            match resumed_turn.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "resumed Pi cancel_on_admission ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            if !sender2.captured().is_empty() {
+                return Err("resumed Pi cancel_on_admission called the model".to_owned());
+            }
+            let folded_after = fold_facts::<PiFold>(resume_log.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if folded_after.state().active_turn.is_some()
+                || !folded_after.state().pending_tool_calls().is_empty()
+            {
+                return Err(format!(
+                    "resumed Pi cancel_on_admission left FactLog open: active={:?} pending={:?}",
+                    folded_after.state().active_turn,
+                    folded_after.state().pending_tool_calls()
+                ));
+            }
+            let next_result = agent2
+                .prompt(PromptRequest::new("follow up").request_id("pi-after-cancel"))
+                .await
+                .map_err(|e| e.to_string())?
+                .result()
+                .await
+                .map_err(|e| e.to_string())?;
+            if next_result.final_message != "All done!" {
+                return Err(format!(
+                    "Pi turn after resumed cancel returned {:?}",
+                    next_result.final_message
+                ));
+            }
+            let _ = agent2.shutdown().await;
+
+            let entered = Arc::new(nanocode_sync::Signal::new());
+            let release = Arc::new(nanocode_sync::Signal::new());
+            let gated_sender = Arc::new(GatedOpenAiSender {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+                reply: sse_done.clone(),
+                calls: std::sync::atomic::AtomicU64::new(0),
+            });
+            let tools3 = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let harness3 = PiHarness::new()
+                .openai(openai_endpoint.clone())
+                .sender(gated_sender.clone())
+                .workspace("/workspace")
+                .tools(tools3);
+            let kv3 = SimSql::open(seed, clock);
+            let store3 = nanocode::session_store(kv3.store()).map_err(|e| e.to_string())?;
+            let runtime3 = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store3)
+                .pi(harness3)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent3, mut busy_events) = runtime3
+                .spawn()
+                .session_id("pi-busy-session")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let running = agent3
+                .prompt(PromptRequest::new("first").request_id("pi-running"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let running_control = running.control();
+            entered.wait().await;
+            let busy_cancel = agent3
+                .prompt(
+                    PromptRequest::new("second")
+                        .request_id("pi-busy-cancel")
+                        .cancel_on_admission(),
+                )
+                .await
+                .map_err(|e| format!("busy Pi cancel_on_admission rejected: {e}"))?;
+            match busy_cancel.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "busy Pi cancel_on_admission ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            let mut saw_busy_failed = false;
+            while let Some(ev) = busy_events.try_recv() {
+                if ev.kind == AgentEventKind::RunFailed
+                    && serde_json::from_str::<Value>(ev.payload.get())
+                        .ok()
+                        .and_then(|v| v.get("status").and_then(Value::as_str).map(str::to_owned))
+                        .as_deref()
+                        == Some("cancelled")
+                {
+                    saw_busy_failed = true;
+                }
+            }
+            if !saw_busy_failed {
+                return Err("busy Pi cancel_on_admission emitted no RunFailed cancelled".to_owned());
+            }
+            release.fire();
+            let first_done = running
+                .result()
+                .await
+                .map_err(|e| format!("running turn failed: {e}"))?;
+            if first_done.final_message != "All done!" {
+                return Err(format!(
+                    "running Pi turn ended with {:?}",
+                    first_done.final_message
+                ));
+            }
+            if gated_sender.calls.load(std::sync::atomic::Ordering::Acquire) != 1 {
+                return Err("busy Pi cancel_on_admission made an extra model call".to_owned());
+            }
+            match running_control.steer("too late").await {
+                Err(NanocodeError::TurnNotSteerable) => {}
+                other => {
+                    return Err(format!(
+                        "idle Pi steer returned {other:?}, expected TurnNotSteerable"
+                    ));
+                }
+            }
+            let _ = agent3.shutdown().await;
+
+            let sd_entered = Arc::new(nanocode_sync::Signal::new());
+            let sd_release = Arc::new(nanocode_sync::Signal::new());
+            let sd_sender = Arc::new(GatedOpenAiSender {
+                entered: Arc::clone(&sd_entered),
+                release: Arc::clone(&sd_release),
+                reply: sse_done.clone(),
+                calls: std::sync::atomic::AtomicU64::new(0),
+            });
+            let tools4 = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let store4 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                .map_err(|e| e.to_string())?;
+            let harness4 = PiHarness::new()
+                .openai(openai_endpoint.clone())
+                .sender(sd_sender)
+                .workspace("/workspace")
+                .tools(tools4);
+            let runtime4 = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store4)
+                .pi(harness4)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent4, _events4) = runtime4
+                .spawn()
+                .session_id("pi-shutdown-session")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let sd_turn = agent4
+                .prompt(PromptRequest::new("interrupted by shutdown").request_id("pi-sd-req"))
+                .await
+                .map_err(|e| e.to_string())?;
+            sd_entered.wait().await;
+            agent4.shutdown().await.map_err(|e| e.to_string())?;
+            match sd_turn.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "Pi shutdown turn ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            let sd_log = facts.scoped("pi-shutdown-session", true);
+            let sd_folded = fold_facts::<PiFold>(sd_log.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if sd_folded.state().active_turn.as_deref() != Some("pi-sd-req") {
+                return Err(format!(
+                    "Pi shutdown closed active_turn in FactLog: {:?}",
+                    sd_folded.state().active_turn
+                ));
+            }
+
+            let mc_entered = Arc::new(nanocode_sync::Signal::new());
+            let mc_release = Arc::new(nanocode_sync::Signal::new());
+            let mc_sender = Arc::new(GatedOpenAiSender {
+                entered: Arc::clone(&mc_entered),
+                release: Arc::clone(&mc_release),
+                reply: sse_done,
+                calls: std::sync::atomic::AtomicU64::new(0),
+            });
+            let tools5 = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let store5 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                .map_err(|e| e.to_string())?;
+            let harness5 = PiHarness::new()
+                .openai(openai_endpoint)
+                .sender(mc_sender)
+                .workspace("/workspace")
+                .tools(tools5);
+            let runtime5 = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .durability(store5)
+                .pi(harness5)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent5, _events5) = runtime5
+                .spawn()
+                .session_id("pi-midcancel-session")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mc_turn = agent5
+                .prompt(PromptRequest::new("cancelled mid-run").request_id("pi-mc-req"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let mc_control = mc_turn.control();
+            mc_entered.wait().await;
+            mc_control.cancel().await.map_err(|e| e.to_string())?;
+            match mc_control.steer("during cancel").await {
+                Err(NanocodeError::TurnNotSteerable) => {}
+                other => {
+                    return Err(format!(
+                        "cancelling Pi steer returned {other:?}, expected TurnNotSteerable"
+                    ));
+                }
+            }
+            match mc_turn.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "Pi mid-run cancel ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            let mc_log = facts.scoped("pi-midcancel-session", true);
+            let mc_folded = fold_facts::<PiFold>(mc_log.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if mc_folded.state().active_turn.is_some() {
+                return Err(format!(
+                    "Pi mid-run cancel left active_turn open in FactLog: {:?}",
+                    mc_folded.state().active_turn
+                ));
+            }
+            let _ = agent5.shutdown().await;
+            Ok(())
+        }
+        .await;
+        result_cell.replace(Some(res));
+    });
+    let ended = executor.run(vec![task], Some(clock.now_ns() + 30_000_000_000));
+    while !host::spawned().is_empty() {}
+    nanocode_backend_pi::sim::mutate(nanocode_backend_pi::sim::Mutation::None);
+    result_cell
+        .into_inner()
+        .ok_or_else(|| format!("Pi cancel_on_admission task did not complete (ended={ended:?})"))?
 }
 
 pub fn judge(

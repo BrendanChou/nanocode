@@ -1318,27 +1318,105 @@ impl Inner {
         })
     }
 
-    async fn run_turn(self: Arc<Self>, prompt: BackendPrompt) -> Result<TurnResult> {
+    async fn close_cancelled_calls(
+        &self,
+        messages: &mut Vec<PiMessage>,
+        calls: &[crate::types::PiToolCall],
+        durable: bool,
+    ) {
+        let content = vec![PiContent::Text {
+            text: "Tool call cancelled before completion.".to_owned(),
+        }];
+        for call in calls {
+            if durable
+                && let Ok(output_raw) = serde_json::value::to_raw_value(&json!({
+                    "tool_name": call.name,
+                    "content": content,
+                    "is_error": true,
+                    "success": false,
+                }))
+            {
+                let _ = self
+                    .commit_pi_fact(Fact::EffectResult(EffectResult {
+                        call_id: call.id.clone(),
+                        output: output_raw,
+                        duration_ns: Some(0),
+                        status: Some("failed".to_owned()),
+                        tool: Some(call.name.clone()),
+                        structured_result: None,
+                    }))
+                    .await;
+            }
+            messages.push(PiMessage::ToolResult {
+                tool_call_id: call.id.clone(),
+                tool_name: call.name.clone(),
+                content: content.clone(),
+                is_error: true,
+            });
+        }
+        self.messages.set(messages.clone());
+    }
+
+    async fn run_turn(
+        self: Arc<Self>,
+        prompt: BackendPrompt,
+        cancel: Arc<Signal>,
+    ) -> Result<TurnResult> {
         let turn_num = self.turn_counter.fetch_add(1, Ordering::Relaxed) + 1;
         let turn_id = format!("pi-turn-{turn_num}");
-        let cancel = Arc::new(Signal::new());
-        self.active.set(Some(ActiveTurn {
-            key: prompt.key.0,
-            cancel: Arc::clone(&cancel),
-        }));
         let started = nanocode_platform::now();
         let events = prompt.events.clone();
         let provider = self.provider_kind();
+
+        let request_id_str = prompt.request_id.clone().unwrap_or_default();
+        let (resuming_turn, resumed_pending_calls, resumed_completed_text) =
+            self.refold_for_turn(prompt.request_id.as_deref()).await;
+
+        if cancel.is_fired() || self.life() != OPEN {
+            if resuming_turn && self.life() == OPEN {
+                let mut messages = (*self.messages.get()).clone();
+                if !resumed_pending_calls.is_empty() {
+                    self.close_cancelled_calls(&mut messages, &resumed_pending_calls, true)
+                        .await;
+                }
+                let _ = self
+                    .commit_pi_fact(Fact::Decision(Decision::Backend(
+                        PiDecision::TurnFinished {
+                            request_id: request_id_str,
+                        },
+                    )))
+                    .await;
+                self.messages.set(messages);
+                let _ = self.persist_checkpoint().await;
+            }
+            self.active.set(None);
+            self.busy.store(false, Ordering::Release);
+            let elapsed_ns =
+                u64::try_from(nanocode_platform::elapsed(started).as_nanos()).unwrap_or(u64::MAX);
+            emit_event(
+                &events,
+                AgentEventKind::RunError,
+                json!({ "message": NanocodeError::TurnCancelled.to_string() }),
+            );
+            emit_event(
+                &events,
+                AgentEventKind::RunFailed,
+                json!({
+                    "status": "cancelled",
+                    "model": self.model_name(),
+                    "transport": provider.transport_label(),
+                    "orchestration": FAMILY,
+                    "duration_ns": elapsed_ns,
+                }),
+            );
+            return Err(NanocodeError::TurnCancelled);
+        }
 
         emit_event(
             &events,
             AgentEventKind::RunStarted,
             run_started_payload(self.model_name(), provider, self.thinking()),
         );
-
-        let request_id_str = prompt.request_id.clone().unwrap_or_default();
-        let (resuming_turn, resumed_pending_calls, resumed_completed_text) =
-            self.refold_for_turn(prompt.request_id.as_deref()).await;
 
         let mut messages = (*self.messages.get()).clone();
         if !resuming_turn {
@@ -1530,17 +1608,12 @@ impl Inner {
                     self.messages.set(messages.clone());
                 }
                 if let Some(from_idx) = cancelled_at {
-                    for call in &resumed_pending_calls[from_idx..] {
-                        messages.push(PiMessage::ToolResult {
-                            tool_call_id: call.id.clone(),
-                            tool_name: call.name.clone(),
-                            content: vec![PiContent::Text {
-                                text: "Tool call cancelled before completion.".to_owned(),
-                            }],
-                            is_error: true,
-                        });
-                    }
-                    self.messages.set(messages.clone());
+                    self.close_cancelled_calls(
+                        &mut messages,
+                        &resumed_pending_calls[from_idx..],
+                        self.life() == OPEN,
+                    )
+                    .await;
                 }
             }
         }
@@ -2013,22 +2086,21 @@ impl Inner {
             }
 
             if let Some(from_idx) = cancelled_at {
-                for call in &tool_calls[from_idx..] {
-                    messages.push(PiMessage::ToolResult {
-                        tool_call_id: call.id.clone(),
-                        tool_name: call.name.clone(),
-                        content: vec![PiContent::Text {
-                            text: "Tool call cancelled before completion.".to_owned(),
-                        }],
-                        is_error: true,
-                    });
-                }
-                self.messages.set(messages.clone());
+                self.close_cancelled_calls(
+                    &mut messages,
+                    &tool_calls[from_idx..],
+                    self.life() == OPEN,
+                )
+                .await;
                 break;
             }
         }
 
-        if outcome.is_ok() {
+        if outcome.is_ok()
+            || (matches!(outcome, Err(NanocodeError::TurnCancelled))
+                && cancel.is_fired()
+                && self.life() == OPEN)
+        {
             let _ = self
                 .commit_pi_fact(Fact::Decision(Decision::Backend(
                     PiDecision::TurnFinished {
@@ -2089,17 +2161,60 @@ impl Inner {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
+        if prompt.cancel_on_admission
+            && crate::sim::mutated(crate::sim::Mutation::CancelAdmissionCorruptsState)
+        {
+            return Ok(BackendTurn {
+                request_id: prompt.request_id,
+                result: Box::pin(async { Err(NanocodeError::TurnCancelled) }),
+            });
+        }
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .is_err()
         {
+            if prompt.cancel_on_admission {
+                let events = prompt.events;
+                let model = self.model_name().to_owned();
+                let transport = self.provider_kind().transport_label();
+                return Ok(BackendTurn {
+                    request_id: prompt.request_id,
+                    result: Box::pin(async move {
+                        emit_event(
+                            &events,
+                            AgentEventKind::RunError,
+                            json!({ "message": NanocodeError::TurnCancelled.to_string() }),
+                        );
+                        emit_event(
+                            &events,
+                            AgentEventKind::RunFailed,
+                            json!({
+                                "status": "cancelled",
+                                "model": model,
+                                "transport": transport,
+                                "orchestration": FAMILY,
+                                "duration_ns": 0_u64,
+                            }),
+                        );
+                        Err(NanocodeError::TurnCancelled)
+                    }),
+                });
+            }
             return Err(NanocodeError::InvalidRequest(
                 "another Pi turn is already running".into(),
             ));
         }
+        let cancel = Arc::new(Signal::new());
+        if prompt.cancel_on_admission {
+            cancel.fire();
+        }
+        self.active.set(Some(ActiveTurn {
+            key: prompt.key.0,
+            cancel: Arc::clone(&cancel),
+        }));
         let request_id = prompt.request_id.clone();
-        let fut = self.run_turn(prompt);
+        let fut = self.run_turn(prompt, cancel);
         Ok(BackendTurn {
             request_id,
             result: Box::pin(fut),
@@ -2143,7 +2258,11 @@ impl LifecycleBackend for Driver {
             if inner.life() != OPEN {
                 return Err(NanocodeError::AgentStopped);
             }
-            if inner.busy.load(Ordering::Acquire) {
+            if inner.busy.load(Ordering::Acquire)
+                && (*inner.active.get())
+                    .as_ref()
+                    .is_some_and(|active| !active.cancel.is_fired())
+            {
                 let mut list = (*inner.steers.get()).clone();
                 list.push(PendingSteer {
                     id: prompt.request_id,
@@ -2161,9 +2280,15 @@ impl LifecycleBackend for Driver {
         })
     }
 
-    fn steer(&self, _key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
+    fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            if !(*inner.active.get())
+                .as_ref()
+                .is_some_and(|active| active.key == key.0 && !active.cancel.is_fired())
+            {
+                return Err(NanocodeError::TurnNotSteerable);
+            }
             let mut list = (*inner.steers.get()).clone();
             list.push(PendingSteer { id: None, prompt });
             inner.steers.set(list);
@@ -2173,12 +2298,18 @@ impl LifecycleBackend for Driver {
 
     fn steer_with_id(
         &self,
-        _key: BackendTurnKey,
+        key: BackendTurnKey,
         id: String,
         prompt: Prompt,
     ) -> BackendFuture<Result<()>> {
         let inner = Arc::clone(&self.inner);
         Box::pin(async move {
+            if !(*inner.active.get())
+                .as_ref()
+                .is_some_and(|active| active.key == key.0 && !active.cancel.is_fired())
+            {
+                return Err(NanocodeError::TurnNotSteerable);
+            }
             let mut list = (*inner.steers.get()).clone();
             list.push(PendingSteer {
                 id: Some(id),

@@ -112,7 +112,6 @@ pub(crate) struct Turn {
     pub(crate) host_context: Arc<str>,
     pub(crate) pending: bool,
     pub(crate) automatic: bool,
-    pub(crate) cancel_on_admission: bool,
     pub(crate) cancel: Signal,
     pub(crate) stop: Signal,
     pub(crate) started: AtomicBool,
