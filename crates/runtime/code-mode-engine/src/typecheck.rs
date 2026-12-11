@@ -735,6 +735,8 @@ enum TokKind {
     PipePipe,
     Plus,
     Minus,
+    PlusPlus,
+    MinusMinus,
     Star,
     Slash,
     Percent,
@@ -1160,7 +1162,7 @@ impl<'a> Lexer<'a> {
                     TokKind::AssignOp
                 } else if self.peek() == Some(b'+') {
                     self.bump();
-                    TokKind::Plus
+                    TokKind::PlusPlus
                 } else {
                     TokKind::Plus
                 }
@@ -1171,7 +1173,7 @@ impl<'a> Lexer<'a> {
                     TokKind::AssignOp
                 } else if self.peek() == Some(b'-') {
                     self.bump();
-                    TokKind::Minus
+                    TokKind::MinusMinus
                 } else {
                     TokKind::Minus
                 }
@@ -1866,6 +1868,7 @@ impl<'a> Checker<'a> {
         self.push_scope();
         if self.eat(&TokKind::LParen) {
             let mut loop_var: Option<Box<str>> = None;
+            let mut init_done = false;
             if matches!(self.peek(), TokKind::Ident(k) if matches!(k.as_ref(), "const" | "let" | "var"))
             {
                 self.bump();
@@ -1877,6 +1880,7 @@ impl<'a> Checker<'a> {
                     } else {
                         self.pos = self.pos.saturating_sub(1);
                         self.check_var_decl(depth + 1)?;
+                        init_done = true;
                     }
                 } else {
                     self.skip_until_in_of_or_semi();
@@ -1901,10 +1905,12 @@ impl<'a> Checker<'a> {
                     self.define(&var, Ty::String, false);
                 }
             } else {
-                if !matches!(self.peek(), TokKind::Semi | TokKind::RParen) {
-                    let _ = self.check_expr(depth + 1)?;
+                if !init_done {
+                    if !matches!(self.peek(), TokKind::Semi | TokKind::RParen) {
+                        let _ = self.check_expr(depth + 1)?;
+                    }
+                    self.eat(&TokKind::Semi);
                 }
-                self.eat(&TokKind::Semi);
                 if !matches!(self.peek(), TokKind::Semi | TokKind::RParen) {
                     let _ = self.check_expr(depth + 1)?;
                 }
@@ -2159,7 +2165,7 @@ impl<'a> Checker<'a> {
                 let _ = self.check_unary(depth + 1)?;
                 Ok(Ty::Bool)
             }
-            TokKind::Plus | TokKind::Minus => {
+            TokKind::Plus | TokKind::Minus | TokKind::PlusPlus | TokKind::MinusMinus => {
                 self.bump();
                 let t = self.check_unary(depth + 1)?;
                 Ok(if matches!(t, Ty::Int) {
@@ -2400,6 +2406,14 @@ impl<'a> Checker<'a> {
                 TokKind::Bang if !matches!(self.peek_at(1), TokKind::Eq | TokKind::EqEq) => {
                     self.bump();
                     ty = ty.strip_nullish();
+                }
+                TokKind::PlusPlus | TokKind::MinusMinus => {
+                    self.bump();
+                    ty = if matches!(ty, Ty::Int) {
+                        Ty::Int
+                    } else {
+                        Ty::Number
+                    };
                 }
                 _ => break,
             }
@@ -2773,6 +2787,9 @@ impl<'a> Checker<'a> {
             }
         }
         self.eat(&TokKind::RBrace);
+        if props.is_empty() {
+            closed = false;
+        }
         Ok(Ty::Object(ObjTy {
             props,
             additional: if closed {
@@ -3189,5 +3206,35 @@ bag["b"] = "ok";
 const b = bag.b;
 "#;
         assert_eq!(typecheck_source(src, &tools), Ok(()));
+    }
+
+    #[test]
+    fn for_loop_with_increment_and_if_body_does_not_misparse_block() {
+        let code = r#"
+const lines = ["a", "slate", "b"];
+const hits = [];
+for (let i = 0; i < lines.length; i++) {
+  if (/slate/i.test(lines[i])) {
+    hits.push(lines[i]);
+  }
+}
+text(hits.join(","));
+"#;
+        let tools = CellTools::encode(&[]).unwrap();
+        assert_eq!(typecheck_source(code, &tools), Ok(()));
+    }
+
+    #[test]
+    fn empty_object_literal_allows_dynamic_dictionary_access() {
+        let code = r#"
+const data = {};
+for (const k of ["spr", "icl"]) {
+  data[k] = 1;
+}
+text(data.spr);
+text(data["new|fact_card_program_daily|total"]);
+"#;
+        let tools = CellTools::encode(&[]).unwrap();
+        assert_eq!(typecheck_source(code, &tools), Ok(()));
     }
 }
