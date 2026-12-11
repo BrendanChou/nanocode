@@ -4,7 +4,10 @@ pub(crate) use _lzma::module_def;
 
 #[pymodule]
 mod _lzma {
-    use crate::compression::DecompressorArgs;
+    use crate::compression::{
+        DECOMPRESS_INIT_CHUNK, DECOMPRESS_MAX_CHUNK, DecompressorArgs, charge_decompress_bytes,
+        reserve_decompress_chunk,
+    };
     use alloc::fmt;
     use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
     use rustpython_common::{compression::lzma as backend, lock::PyMutex};
@@ -339,10 +342,48 @@ mod _lzma {
             args: DecompressorArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            let max_length = args.max_length();
+            let mut remaining = args.max_length();
             let data = &*args.data();
             let mut state = zelf.state.lock();
-            let result = state.backend.decompress(data, max_length);
+            let mut out = Vec::new();
+            let mut chunk_size = DECOMPRESS_INIT_CHUNK;
+            let mut first = true;
+            let outcome: PyResult<()> = loop {
+                let step = remaining.map_or(chunk_size, |left| left.min(chunk_size));
+                if step > 0 {
+                    if let Err(err) = reserve_decompress_chunk(vm, &out, out.capacity(), step) {
+                        break Err(err);
+                    }
+                } else if let Err(err) = vm.step() {
+                    break Err(err);
+                }
+                let input = if first {
+                    first = false;
+                    data
+                } else {
+                    &[]
+                };
+                let chunk = match state.backend.decompress(input, Some(step)) {
+                    Ok(chunk) => chunk,
+                    Err(error) => break Err(map_backend_error(error, vm)),
+                };
+                let produced = chunk.len();
+                if let Some(left) = remaining.as_mut() {
+                    *left = left.saturating_sub(produced);
+                }
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if let Err(err) = charge_decompress_bytes(vm, produced) {
+                    break Err(err);
+                }
+                if state.backend.eof() || state.backend.needs_input() || remaining == Some(0) {
+                    break Ok(());
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            };
             zelf.check.store(state.backend.check(), Ordering::Relaxed);
             zelf.eof.store(state.backend.eof(), Ordering::Relaxed);
             zelf.needs_input
@@ -355,7 +396,8 @@ mod _lzma {
                 let bytes = vm.ctx.new_bytes(state.backend.unused_data().to_vec());
                 let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
             }
-            result.map_err(|error| map_backend_error(error, vm))
+            outcome?;
+            Ok(out)
         }
     }
 

@@ -224,7 +224,7 @@ fn count(delta: isize) {
 /// The bytes this thread may still take before it crosses the ceiling of
 /// [`VirtualMachine::with_memory_ceiling`]: `usize::MAX` without one.
 #[inline]
-fn room() -> usize {
+pub fn room() -> usize {
     METER
         .try_with(|meter| {
             let ceiling = meter.ceiling.get();

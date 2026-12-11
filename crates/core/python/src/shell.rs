@@ -373,7 +373,7 @@ impl Kept {
             {
                 self.reusable.set(false);
             }
-            return Ok(ran);
+            Ok(ran)
         }
         #[cfg(target_family = "wasm")]
         {

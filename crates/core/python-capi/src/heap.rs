@@ -38,6 +38,9 @@ pub fn allocate(size: usize, zeroed: bool) -> *mut c_void {
     let Some(layout) = layout(size) else {
         return null_mut();
     };
+    if layout.size() > rustpython_vm::vm::limit::room() {
+        return null_mut();
+    }
     let base = unsafe {
         if zeroed {
             alloc_zeroed(layout)
@@ -226,6 +229,9 @@ pub unsafe fn resize(pointer: *mut c_void, size: usize) -> *mut c_void {
     let (Some(from), Some(to)) = (layout(old), layout(size)) else {
         return null_mut();
     };
+    if to.size().saturating_sub(from.size()) > rustpython_vm::vm::limit::room() {
+        return null_mut();
+    }
     let moved = unsafe { realloc(base, from, to.size()) };
     if moved.is_null() {
         return null_mut();

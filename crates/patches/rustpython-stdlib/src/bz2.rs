@@ -4,7 +4,10 @@ pub(crate) use _bz2::module_def;
 
 #[pymodule]
 mod _bz2 {
-    use crate::compression::DecompressorArgs;
+    use crate::compression::{
+        DECOMPRESS_INIT_CHUNK, DECOMPRESS_MAX_CHUNK, DecompressorArgs, charge_decompress_bytes,
+        reserve_decompress_chunk,
+    };
     use crate::vm::{
         Py, PyObject, VirtualMachine,
         builtins::{PyBaseExceptionRef, PyBytes, PyType},
@@ -79,7 +82,7 @@ mod _bz2 {
             args: DecompressorArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            let max_length = args.max_length();
+            let mut remaining = args.max_length();
             let data = &*args.data();
 
             let mut inner = zelf.inner.lock();
@@ -89,7 +92,46 @@ mod _bz2 {
             if inner.decompress.failed() {
                 return Err(vm.new_value_error("Decompressor is unusable after a previous error"));
             }
-            let result = inner.decompress.decompress(data, max_length);
+            let mut out = Vec::new();
+            let mut chunk_size = DECOMPRESS_INIT_CHUNK;
+            let mut first = true;
+            let outcome: PyResult<()> = loop {
+                let step = remaining.map_or(chunk_size, |left| left.min(chunk_size));
+                if step > 0 {
+                    if let Err(err) = reserve_decompress_chunk(vm, &out, out.capacity(), step) {
+                        break Err(err);
+                    }
+                } else if let Err(err) = vm.step() {
+                    break Err(err);
+                }
+                let input = if first {
+                    first = false;
+                    data
+                } else {
+                    &[]
+                };
+                let chunk = match inner.decompress.decompress(input, Some(step)) {
+                    Ok(chunk) => chunk,
+                    Err(error) => break Err(map_bz2_error(error, vm)),
+                };
+                let produced = chunk.len();
+                if let Some(left) = remaining.as_mut() {
+                    *left = left.saturating_sub(produced);
+                }
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if let Err(err) = charge_decompress_bytes(vm, produced) {
+                    break Err(err);
+                }
+                if inner.decompress.eof() || inner.decompress.needs_input() || remaining == Some(0)
+                {
+                    break Ok(());
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            };
             zelf.eof.store(inner.decompress.eof(), Ordering::Relaxed);
             zelf.needs_input
                 .store(inner.decompress.needs_input(), Ordering::Relaxed);
@@ -99,10 +141,10 @@ mod _bz2 {
             });
             if stale {
                 let bytes = vm.ctx.new_bytes(inner.decompress.unused_data().to_vec());
-                // The previous bytes object is dropped after the slot is replaced.
                 let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
             }
-            result.map_err(|error| map_bz2_error(error, vm))
+            outcome?;
+            Ok(out)
         }
 
         #[pymethod(name = "__reduce__")]

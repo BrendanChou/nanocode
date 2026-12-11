@@ -1,6 +1,27 @@
 //! internal shared module for compression libraries
 
-use crate::vm::function::{ArgBytesLike, OptionalArg, PySsize};
+use crate::vm::{
+    PyResult, VirtualMachine,
+    function::{ArgBytesLike, OptionalArg, PySsize},
+};
+
+pub(crate) const DECOMPRESS_INIT_CHUNK: usize = 16 * 1024;
+pub(crate) const DECOMPRESS_MAX_CHUNK: usize = 256 * 1024;
+
+pub(crate) fn reserve_decompress_chunk(
+    vm: &VirtualMachine,
+    out: &[u8],
+    capacity: usize,
+    step: usize,
+) -> PyResult<()> {
+    let grow = out.len().saturating_add(step).saturating_sub(capacity);
+    vm.reserve(step.max(grow))?;
+    vm.step()
+}
+
+pub(crate) fn charge_decompress_bytes(vm: &VirtualMachine, produced: usize) -> PyResult<()> {
+    vm.spend_many(((produced / 64) as u64).max(1))
+}
 
 #[derive(FromArgs)]
 pub(crate) struct DecompressArgs {

@@ -403,6 +403,9 @@ pub mod array {
                 fn iadd(&mut self, other: &ArrayContentType, vm: &VirtualMachine) -> PyResult<()> {
                     match self {
                         $(ArrayContentType::$n(v) => if let ArrayContentType::$n(other) = other {
+                            if !other.is_empty() {
+                                vm.reserve(core::mem::size_of_val(other.as_slice()))?;
+                            }
                             v.extend(other);
                             Ok(())
                         } else {
@@ -416,8 +419,12 @@ pub mod array {
                 fn mul(&self, value: isize, vm: &VirtualMachine) -> PyResult<Self> {
                     match self {
                         $(ArrayContentType::$n(v) => {
-                            // MemoryError instead Overflow Error, hard to says it is right
-                            // but it is how cpython doing right now
+                            if value > 0 && !v.is_empty() {
+                                let bytes = core::mem::size_of_val(v.as_slice())
+                                    .checked_mul(value as usize)
+                                    .ok_or_else(|| vm.no_memory_error())?;
+                                vm.reserve(bytes)?;
+                            }
                             let elements = v.mul(vm, value).map_err(|_| vm.no_memory_error())?;
                             Ok(ArrayContentType::$n(elements))
                         })*
@@ -427,8 +434,12 @@ pub mod array {
                 fn imul(&mut self, value: isize, vm: &VirtualMachine) -> PyResult<()> {
                     match self {
                         $(ArrayContentType::$n(v) => {
-                            // MemoryError instead Overflow Error, hard to says it is right
-                            // but it is how cpython doing right now
+                            if value > 1 && !v.is_empty() {
+                                let extra = core::mem::size_of_val(v.as_slice())
+                                    .checked_mul((value as usize) - 1)
+                                    .ok_or_else(|| vm.no_memory_error())?;
+                                vm.reserve(extra)?;
+                            }
                             v.imul(vm, value).map_err(|_| vm.no_memory_error())
                         })*
                     }

@@ -4,7 +4,10 @@ pub(crate) use zlib::module_def;
 
 #[pymodule]
 mod zlib {
-    use crate::compression::{DecompressArgs, DecompressorArgs};
+    use crate::compression::{
+        DECOMPRESS_INIT_CHUNK, DECOMPRESS_MAX_CHUNK, DecompressArgs, DecompressorArgs,
+        charge_decompress_bytes, reserve_decompress_chunk,
+    };
     use crate::vm::{
         Py, PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
         builtins::{PyBaseExceptionRef, PyBytes, PyBytesRef, PyType, PyTypeRef},
@@ -120,8 +123,48 @@ mod zlib {
             wbits,
             bufsize,
         } = args;
-        data.with_ref(|data| backend::decompress(data, wbits, bufsize))
-            .map_err(|err| new_init_or_zlib_error(err, vm))
+        let mut decoder = backend::Decompressor::new(wbits, None)
+            .map_err(|err| new_init_or_zlib_error(err, vm))?;
+        if bufsize == 0 {
+            return Err(new_zlib_error(
+                "Error -5 while decompressing data: incomplete or truncated stream",
+                vm,
+            ));
+        }
+        data.with_ref(|data| {
+            let mut out = Vec::new();
+            let mut chunk_size = bufsize.clamp(1, DECOMPRESS_MAX_CHUNK);
+            let mut first = true;
+            loop {
+                reserve_decompress_chunk(vm, &out, out.capacity(), chunk_size)?;
+                let chunk = if first {
+                    first = false;
+                    decoder.decompress(data, Some(chunk_size))
+                } else {
+                    let tail = decoder.unconsumed_tail().to_vec();
+                    decoder.decompress(&tail, Some(chunk_size))
+                }
+                .map_err(|err| new_zlib_error(err, vm))?;
+                let produced = chunk.len();
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                charge_decompress_bytes(vm, produced)?;
+                if decoder.eof() || decoder.unconsumed_tail().is_empty() {
+                    break;
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            }
+            if !decoder.eof() {
+                return Err(new_zlib_error(
+                    "Error -5 while decompressing data: incomplete or truncated stream",
+                    vm,
+                ));
+            }
+            Ok(out)
+        })
     }
 
     #[derive(FromArgs)]
@@ -226,13 +269,52 @@ mod zlib {
                 .unwrap_or(0)
                 .try_into()
                 .map_err(|_| vm.new_value_error("max_length must be non-negative"))?;
-            let max_length = (max_length != 0).then_some(max_length);
+            let mut remaining = (max_length != 0).then_some(max_length);
             let data = &*args.data();
 
             let mut inner = zelf.inner.lock();
-            let result = inner.decompress.decompress(data, max_length);
+            let mut out = Vec::new();
+            let mut chunk_size = DECOMPRESS_INIT_CHUNK;
+            let mut first = true;
+            let outcome: PyResult<()> = loop {
+                let step = remaining.map_or(chunk_size, |left| left.min(chunk_size));
+                if let Err(err) = reserve_decompress_chunk(vm, &out, out.capacity(), step) {
+                    break Err(err);
+                }
+                let chunk = if first {
+                    first = false;
+                    inner.decompress.decompress(data, Some(step))
+                } else {
+                    let tail = inner.decompress.unconsumed_tail().to_vec();
+                    inner.decompress.decompress(&tail, Some(step))
+                };
+                let chunk = match chunk {
+                    Ok(chunk) => chunk,
+                    Err(err) => break Err(new_zlib_error(err, vm)),
+                };
+                let produced = chunk.len();
+                if let Some(left) = remaining.as_mut() {
+                    *left = left.saturating_sub(produced);
+                }
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if let Err(err) = charge_decompress_bytes(vm, produced) {
+                    break Err(err);
+                }
+                if inner.decompress.eof()
+                    || inner.decompress.unconsumed_tail().is_empty()
+                    || remaining == Some(0)
+                {
+                    break Ok(());
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            };
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            outcome?;
+            Ok(out)
         }
 
         #[pymethod]
@@ -250,9 +332,47 @@ mod zlib {
             };
 
             let mut inner = zelf.inner.lock();
-            let result = inner.decompress.flush(length);
+            let mut out = Vec::new();
+            let mut chunk_size = length.clamp(1, DECOMPRESS_MAX_CHUNK);
+            let outcome: PyResult<()> = loop {
+                if inner.decompress.is_finished()
+                    || inner.decompress.eof()
+                    || inner.decompress.unconsumed_tail().is_empty()
+                {
+                    break Ok(());
+                }
+                if let Err(err) = reserve_decompress_chunk(vm, &out, out.capacity(), chunk_size) {
+                    break Err(err);
+                }
+                let tail = inner.decompress.unconsumed_tail().to_vec();
+                let chunk = match inner.decompress.decompress(&tail, Some(chunk_size)) {
+                    Ok(chunk) => chunk,
+                    Err(err) => break Err(new_zlib_error(err, vm)),
+                };
+                let produced = chunk.len();
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if let Err(err) = charge_decompress_bytes(vm, produced) {
+                    break Err(err);
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            };
+            if let Err(err) = outcome {
+                inner.sync_visible_state(vm);
+                return Err(err);
+            }
+            let result = inner.decompress.flush(length.min(DECOMPRESS_MAX_CHUNK));
             inner.sync_visible_state(vm);
-            result.map_err(|err| new_zlib_error(err, vm))
+            let flushed = result.map_err(|err| new_zlib_error(err, vm))?;
+            if out.is_empty() {
+                Ok(flushed)
+            } else {
+                out.extend_from_slice(&flushed);
+                Ok(out)
+            }
         }
 
         #[pymethod]
@@ -484,11 +604,57 @@ mod zlib {
             args: DecompressorArgs,
             vm: &VirtualMachine,
         ) -> PyResult<Vec<u8>> {
-            let max_length = args.max_length();
+            let mut remaining = args.max_length();
             let data = &*args.data();
 
             let mut inner = zelf.inner.lock();
-            let result = inner.decompress.decompress(data, max_length);
+            let mut out = Vec::new();
+            let mut chunk_size = DECOMPRESS_INIT_CHUNK;
+            let mut first = true;
+            let outcome: PyResult<()> = loop {
+                let step = remaining.map_or(chunk_size, |left| left.min(chunk_size));
+                if step > 0 {
+                    if let Err(err) = reserve_decompress_chunk(vm, &out, out.capacity(), step) {
+                        break Err(err);
+                    }
+                } else if let Err(err) = vm.step() {
+                    break Err(err);
+                }
+                let input = if first {
+                    first = false;
+                    data
+                } else {
+                    &[]
+                };
+                let chunk = match inner.decompress.decompress(input, Some(step)) {
+                    Ok(chunk) => chunk,
+                    Err(err) => {
+                        break Err(match err {
+                            backend::DecompressError::Zlib(err) => new_zlib_error(err, vm),
+                            backend::DecompressError::Eof => {
+                                vm.new_eof_error("End of stream already reached")
+                            }
+                        });
+                    }
+                };
+                let produced = chunk.len();
+                if let Some(left) = remaining.as_mut() {
+                    *left = left.saturating_sub(produced);
+                }
+                if out.is_empty() {
+                    out = chunk;
+                } else {
+                    out.extend_from_slice(&chunk);
+                }
+                if let Err(err) = charge_decompress_bytes(vm, produced) {
+                    break Err(err);
+                }
+                if inner.decompress.eof() || inner.decompress.needs_input() || remaining == Some(0)
+                {
+                    break Ok(());
+                }
+                chunk_size = chunk_size.saturating_mul(2).min(DECOMPRESS_MAX_CHUNK);
+            };
             zelf.eof.store(inner.decompress.eof(), Ordering::Relaxed);
             zelf.needs_input
                 .store(inner.decompress.needs_input(), Ordering::Relaxed);
@@ -500,10 +666,8 @@ mod zlib {
                 let bytes = vm.ctx.new_bytes(inner.decompress.unused_data().to_vec());
                 let _previous = unsafe { zelf.unused_data.swap(Some(bytes.into())) };
             }
-            result.map_err(|err| match err {
-                backend::DecompressError::Zlib(err) => new_zlib_error(err, vm),
-                backend::DecompressError::Eof => vm.new_eof_error("End of stream already reached"),
-            })
+            outcome?;
+            Ok(out)
         }
     }
 }
