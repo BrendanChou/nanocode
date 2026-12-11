@@ -32,6 +32,9 @@ pub enum Model {
 
     Luna,
 
+    #[serde(rename = "gpt-6.3-astra")]
+    Astra63,
+
     #[default]
     #[serde(rename = "gpt-6.2-astra")]
     Astra62,
@@ -129,7 +132,8 @@ impl<'de> Deserialize<'de> for CustomModel {
 }
 
 impl Model {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
+        Self::Astra63,
         Self::Astra62,
         Self::Sol62,
         Self::Astra,
@@ -141,7 +145,8 @@ impl Model {
     #[must_use]
     pub const fn default_thinking(self) -> Thinking {
         match self {
-            Self::Astra62
+            Self::Astra63
+            | Self::Astra62
             | Self::Sol62
             | Self::Astra
             | Self::Sol
@@ -162,6 +167,7 @@ impl Model {
             Self::Sol => "gpt-6.1-sol",
             Self::Terra => "gpt-6.1-terra",
             Self::Luna => "gpt-6-luna",
+            Self::Astra63 => "gpt-6.3-astra",
             Self::Astra62 => "gpt-6.2-astra",
             Self::Astra => "gpt-6-astra",
             Self::Glm53 => "@cf/zai-org/glm-5.3",
@@ -186,16 +192,19 @@ impl Model {
             }
             Self::Luna | Self::Custom(_) => !matches!(thinking, Thinking::Ultra),
             Self::Terra => true,
-            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::DaybreakBlue => {
-                !matches!(thinking, Thinking::None)
-            }
+            Self::Astra63
+            | Self::Astra62
+            | Self::Sol62
+            | Self::Astra
+            | Self::Sol
+            | Self::DaybreakBlue => !matches!(thinking, Thinking::None),
         }
     }
 
     #[must_use]
     pub const fn multi_agent_thinking(self) -> Option<Thinking> {
         match self {
-            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::Terra => {
+            Self::Astra63 | Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::Terra => {
                 Some(Thinking::Xhigh)
             }
             _ => None,
@@ -250,7 +259,8 @@ impl Model {
     pub const fn requests_reasoning_summary(self) -> bool {
         !matches!(
             self,
-            Self::Astra62
+            Self::Astra63
+                | Self::Astra62
                 | Self::Sol62
                 | Self::Astra
                 | Self::Sol
@@ -264,7 +274,8 @@ impl Model {
     pub const fn supports_reasoning_effort_updates(self) -> bool {
         matches!(
             self,
-            Self::Astra62
+            Self::Astra63
+                | Self::Astra62
                 | Self::Sol62
                 | Self::Astra
                 | Self::Sol
@@ -297,7 +308,7 @@ impl Model {
     #[must_use]
     pub const fn default_context_window_tokens(self) -> u64 {
         match self {
-            Self::Sol62 | Self::Sol | Self::Terra | Self::Astra62 | Self::Astra => {
+            Self::Sol62 | Self::Sol | Self::Terra | Self::Astra63 | Self::Astra62 | Self::Astra => {
                 SOL_CONTEXT_WINDOW_TOKENS
             }
             Self::Custom(model) => custom_context_window_tokens(model.as_str().as_bytes()),
@@ -328,6 +339,7 @@ impl Model {
             "gpt-6.1-sol" => Some(Self::Sol),
             "gpt-6.1-terra" | "terra" => Some(Self::Terra),
             "gpt-6-luna" | "luna" => Some(Self::Luna),
+            "gpt-6.3-astra" => Some(Self::Astra63),
             "gpt-6.2-astra" | "astra" => Some(Self::Astra62),
             "gpt-6-astra" => Some(Self::Astra),
             "@cf/zai-org/glm-5.3" | "glm-5.3" | "glm53" => Some(Self::Glm53),

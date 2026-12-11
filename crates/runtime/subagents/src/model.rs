@@ -37,7 +37,7 @@ impl AgentContext {
             Some(Model::Luna) => "luna",
             Some(Model::Sol62) => "sol",
             Some(Model::Terra) => "terra",
-            Some(Model::Astra62) => "astra",
+            Some(Model::Astra63 | Model::Astra62) => "astra",
             _ => self.model.as_str(),
         };
         let context = format!(

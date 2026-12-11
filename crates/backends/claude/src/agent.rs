@@ -1037,9 +1037,8 @@ pub fn default_context_window_tokens(model: &str) -> u64 {
         let normalized = model.trim().to_ascii_lowercase();
         let stripped = normalized.strip_prefix("openai/").unwrap_or(&normalized);
         return match stripped {
-            "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-6.1-terra" => {
-                500_000
-            }
+            "gpt-6.3-astra" | "gpt-6.2-sol" | "gpt-6.2-astra" | "gpt-6-astra" | "gpt-6.1-sol"
+            | "gpt-6.1-terra" => 500_000,
             _ => 272_000,
         };
     }
@@ -6298,7 +6297,13 @@ impl State {
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
-        Box::pin(self.compact_in_turn_inner(events, after_model_call_index, compaction, cursor, step))
+        Box::pin(self.compact_in_turn_inner(
+            events,
+            after_model_call_index,
+            compaction,
+            cursor,
+            step,
+        ))
     }
 
     async fn compact_in_turn_inner(
@@ -7350,7 +7355,9 @@ impl State {
         cursor: &'a Cursor,
         step: &'a str,
     ) -> AgentFuture<'a, Result<Usage>> {
-        Box::pin(turn::summarize_locked(self, context, cancel, mode, cursor, step))
+        Box::pin(turn::summarize_locked(
+            self, context, cancel, mode, cursor, step,
+        ))
     }
     #[allow(clippy::too_many_arguments)]
     async fn summarized_by_server(
@@ -7838,7 +7845,9 @@ impl State {
         events: &'a AgentEventPublisher,
         control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>, bool),
     ) -> AgentFuture<'a, Result<ContentBlock>> {
-        Box::pin(turn::call_tool(self, id, name, input, handler, events, control))
+        Box::pin(turn::call_tool(
+            self, id, name, input, handler, events, control,
+        ))
     }
 
     #[inline(never)]

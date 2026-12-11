@@ -208,6 +208,7 @@ impl ChatGateway {
         matches!(
             model,
             Model::Glm53
+                | Model::Astra63
                 | Model::Astra62
                 | Model::Astra
                 | Model::Kimi
@@ -231,7 +232,7 @@ impl ChatGateway {
     const fn served_models(&self) -> &'static str {
         match self.provider {
             Provider::OpenRouter => {
-                "this gateway serves GLM-5.3, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only"
+                "this gateway serves GLM-5.3, GPT-6.3 Astra, GPT-6.2 Astra, GPT-6 Astra, Kimi K3 and MiMo only"
             }
             Provider::WorkersAi => "Workers AI serves GLM-5.3 only",
             Provider::OpenCodeGo => {
@@ -251,6 +252,7 @@ impl ChatGateway {
             (Provider::OpenCodeGo, _) => "glm-5.3",
             (Provider::OpenRouter, Model::Kimi) => "moonshotai/kimi-k3",
             (Provider::OpenRouter, Model::Mimo) => "xiaomi/mimo-v2.6-pro",
+            (Provider::OpenRouter, Model::Astra63) => "openai/gpt-6.3-astra",
             (Provider::OpenRouter, Model::Astra62) => "openai/gpt-6.2-astra",
             (Provider::OpenRouter, Model::Astra) => "openai/gpt-6-astra",
             (Provider::OpenRouter, _) => "z-ai/glm-5.3",

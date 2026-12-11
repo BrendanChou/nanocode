@@ -91,7 +91,8 @@ pub fn auto_compact_token_limit(model: &str, context_window_tokens: u64) -> Opti
 pub fn remote_compaction(model: &str) -> bool {
     matches!(
         model,
-        "gpt-6.2-astra"
+        "gpt-6.3-astra"
+            | "gpt-6.2-astra"
             | "gpt-6.2-sol"
             | "gpt-6-astra"
             | "gpt-6.1-sol"
@@ -949,7 +950,9 @@ mod tests {
             &authored,
         );
 
-        assert!(is_summary_message(installed.last().expect("compaction last")));
+        assert!(is_summary_message(
+            installed.last().expect("compaction last")
+        ));
         for item in &installed {
             if let ResponseItem::Message { content, .. } = item {
                 for part in content {
@@ -1028,7 +1031,9 @@ mod tests {
         );
 
         assert!(
-            !installed.iter().any(|item| json_vec(&[item.clone()]) == json_vec(&[older_user.clone()])),
+            !installed
+                .iter()
+                .any(|item| json_vec(&[item.clone()]) == json_vec(&[older_user.clone()])),
             "overflowing newer agent message must stop recency walk rather than retaining older messages out of order"
         );
         assert!(

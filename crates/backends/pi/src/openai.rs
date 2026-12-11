@@ -158,7 +158,8 @@ fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
         Thinking::Xhigh => Some("xhigh"),
         Thinking::Max => Some("max"),
         Thinking::Ultra => {
-            if model.to_ascii_lowercase().contains("gpt-6.2") {
+            let lower = model.to_ascii_lowercase();
+            if lower.contains("gpt-6.3") || lower.contains("gpt-6.2") {
                 Some("max")
             } else {
                 Some("xhigh")
