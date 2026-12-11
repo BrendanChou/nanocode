@@ -1848,16 +1848,125 @@ impl<'a> Checker<'a> {
 
     fn check_if(&mut self, depth: u32) -> Result<(), String> {
         self.bump();
+        let mut guards = (Vec::new(), Vec::new());
         if self.eat(&TokKind::LParen) {
+            let cond_start = self.pos;
             self.check_expr(depth + 1)?;
+            let cond_end = self.pos;
+            guards = self.extract_type_guards(cond_start, cond_end);
             self.eat(&TokKind::RParen);
         }
-        self.check_stmt(depth + 1)?;
-        if self.is_ident("else") {
-            self.bump();
+        if !guards.0.is_empty() {
+            self.push_scope();
+            for (name, ty) in &guards.0 {
+                self.define(name, ty.clone(), true);
+            }
+            let res = self.check_stmt(depth + 1);
+            self.pop_scope();
+            res?;
+        } else {
             self.check_stmt(depth + 1)?;
         }
+        if self.is_ident("else") {
+            self.bump();
+            if !guards.1.is_empty() {
+                self.push_scope();
+                for (name, ty) in &guards.1 {
+                    self.define(name, ty.clone(), true);
+                }
+                let res = self.check_stmt(depth + 1);
+                self.pop_scope();
+                res?;
+            } else {
+                self.check_stmt(depth + 1)?;
+            }
+        }
         Ok(())
+    }
+
+    fn extract_type_guards(&self, start: usize, end: usize) -> GuardPair {
+        let slice = self.toks.get(start..end).unwrap_or(&[]);
+        let slice = strip_outer_parens(slice);
+        if slice.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let parts = split_top_level_and(slice);
+        if parts.len() > 1 {
+            let mut then_guards = Vec::new();
+            for part in parts {
+                let (t, _) = self.extract_single_guard(strip_outer_parens(part));
+                then_guards.extend(t);
+            }
+            return (then_guards, Vec::new());
+        }
+        self.extract_single_guard(slice)
+    }
+
+    fn extract_single_guard(&self, slice: &[Tok]) -> GuardPair {
+        if slice.len() == 4 {
+            if matches!(&slice[0].kind, TokKind::Ident(s) if s.as_ref() == "typeof")
+                && let TokKind::Ident(name) = &slice[1].kind
+                && let TokKind::Str(tag) = &slice[3].kind
+            {
+                if matches!(slice[2].kind, TokKind::EqEqEq | TokKind::EqEq) {
+                    return self.build_typeof_guard(name, tag, false);
+                }
+                if matches!(slice[2].kind, TokKind::BangEqEq | TokKind::BangEq) {
+                    return self.build_typeof_guard(name, tag, true);
+                }
+            }
+            if let TokKind::Str(tag) = &slice[0].kind
+                && matches!(&slice[2].kind, TokKind::Ident(s) if s.as_ref() == "typeof")
+                && let TokKind::Ident(name) = &slice[3].kind
+            {
+                if matches!(slice[1].kind, TokKind::EqEqEq | TokKind::EqEq) {
+                    return self.build_typeof_guard(name, tag, false);
+                }
+                if matches!(slice[1].kind, TokKind::BangEqEq | TokKind::BangEq) {
+                    return self.build_typeof_guard(name, tag, true);
+                }
+            }
+        }
+        let (negated, rest) = if matches!(slice.first().map(|t| &t.kind), Some(TokKind::Bang)) {
+            (true, strip_outer_parens(&slice[1..]))
+        } else {
+            (false, slice)
+        };
+        if rest.len() == 6
+            && matches!(&rest[0].kind, TokKind::Ident(s) if s.as_ref() == "Array")
+            && matches!(rest[1].kind, TokKind::Dot)
+            && matches!(&rest[2].kind, TokKind::Ident(s) if s.as_ref() == "isArray")
+            && matches!(rest[3].kind, TokKind::LParen)
+            && let TokKind::Ident(name) = &rest[4].kind
+            && matches!(rest[5].kind, TokKind::RParen)
+        {
+            let existing = self.lookup(name).map(|b| &b.ty);
+            let narrowed = narrow_is_array(existing);
+            let mut then_g = vec![(Box::<str>::from(name.as_ref()), narrowed)];
+            let mut else_g = exclude_array(existing)
+                .map(|t| vec![(name.clone(), t)])
+                .unwrap_or_default();
+            if negated {
+                std::mem::swap(&mut then_g, &mut else_g);
+            }
+            return (then_g, else_g);
+        }
+        (Vec::new(), Vec::new())
+    }
+
+    fn build_typeof_guard(&self, name: &str, tag: &str, negated: bool) -> GuardPair {
+        let existing = self.lookup(name).map(|b| &b.ty);
+        let Some(narrowed) = narrow_typeof(tag, existing) else {
+            return (Vec::new(), Vec::new());
+        };
+        let mut then_g = vec![(Box::<str>::from(name.as_ref()), narrowed)];
+        let mut else_g = exclude_typeof(tag, existing)
+            .map(|t| vec![(Box::<str>::from(name.as_ref()), t)])
+            .unwrap_or_default();
+        if negated {
+            std::mem::swap(&mut then_g, &mut else_g);
+        }
+        (then_g, else_g)
     }
 
     fn check_for(&mut self, depth: u32) -> Result<(), String> {
@@ -2056,11 +2165,34 @@ impl<'a> Checker<'a> {
     }
 
     fn check_ternary(&mut self, depth: u32) -> Result<Ty, String> {
+        let cond_start = self.pos;
         let cond = self.check_binary(depth + 1, 0)?;
+        let cond_end = self.pos;
         if self.eat(&TokKind::Question) {
-            let then_ty = self.check_expr(depth + 1)?;
+            let (then_guards, else_guards) = self.extract_type_guards(cond_start, cond_end);
+            let then_ty = if !then_guards.is_empty() {
+                self.push_scope();
+                for (name, ty) in &then_guards {
+                    self.define(name, ty.clone(), true);
+                }
+                let res = self.check_expr(depth + 1);
+                self.pop_scope();
+                res?
+            } else {
+                self.check_expr(depth + 1)?
+            };
             if self.eat(&TokKind::Colon) {
-                let else_ty = self.check_expr(depth + 1)?;
+                let else_ty = if !else_guards.is_empty() {
+                    self.push_scope();
+                    for (name, ty) in &else_guards {
+                        self.define(name, ty.clone(), true);
+                    }
+                    let res = self.check_expr(depth + 1);
+                    self.pop_scope();
+                    res?
+                } else {
+                    self.check_expr(depth + 1)?
+                };
                 return Ok(Ty::union(vec![then_ty, else_ty]));
             }
             return Ok(then_ty);
@@ -2072,6 +2204,7 @@ impl<'a> Checker<'a> {
         if depth >= MAX_DEPTH {
             return Ok(Ty::Any);
         }
+        let lhs_start = self.pos;
         let mut lhs = self.check_unary(depth + 1)?;
         loop {
             if self.is_ident("as") && min_prec <= 12 {
@@ -2102,8 +2235,24 @@ impl<'a> Checker<'a> {
             if prec < min_prec {
                 break;
             }
+            let op_pos = self.pos;
             self.bump();
-            let rhs = self.check_binary(depth + 1, prec + 1)?;
+            let rhs = if matches!(kind, BinOp::LogicalAnd) {
+                let (then_guards, _) = self.extract_type_guards(lhs_start, op_pos);
+                if !then_guards.is_empty() {
+                    self.push_scope();
+                    for (name, ty) in &then_guards {
+                        self.define(name, ty.clone(), true);
+                    }
+                    let res = self.check_binary(depth + 1, prec + 1);
+                    self.pop_scope();
+                    res?
+                } else {
+                    self.check_binary(depth + 1, prec + 1)?
+                }
+            } else {
+                self.check_binary(depth + 1, prec + 1)?
+            };
             lhs = match kind {
                 BinOp::LogicalOr => Ty::union(vec![lhs.strip_nullish(), rhs]),
                 BinOp::Nullish => Ty::union(vec![lhs.strip_nullish(), rhs]),
@@ -3165,6 +3314,152 @@ pub fn typecheck_source(source: &str, tools: &CellTools) -> Result<(), String> {
     checker.check_program()
 }
 
+type GuardPair = (Vec<(Box<str>, Ty)>, Vec<(Box<str>, Ty)>);
+
+fn strip_outer_parens(mut slice: &[Tok]) -> &[Tok] {
+    while slice.len() >= 2
+        && matches!(slice.first().map(|t| &t.kind), Some(TokKind::LParen))
+        && matches!(slice.last().map(|t| &t.kind), Some(TokKind::RParen))
+    {
+        let mut depth = 0i32;
+        let mut wraps_all = true;
+        for (i, tok) in slice.iter().enumerate() {
+            match tok.kind {
+                TokKind::LParen => depth += 1,
+                TokKind::RParen => {
+                    depth -= 1;
+                    if depth == 0 && i + 1 < slice.len() {
+                        wraps_all = false;
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if wraps_all && depth == 0 {
+            slice = &slice[1..slice.len() - 1];
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
+fn split_top_level_and(slice: &[Tok]) -> Vec<&[Tok]> {
+    let mut parts = Vec::new();
+    let mut paren = 0i32;
+    let mut bracket = 0i32;
+    let mut brace = 0i32;
+    let mut start = 0usize;
+    for (i, tok) in slice.iter().enumerate() {
+        match tok.kind {
+            TokKind::LParen => paren += 1,
+            TokKind::RParen => paren -= 1,
+            TokKind::LBracket => bracket += 1,
+            TokKind::RBracket => bracket -= 1,
+            TokKind::LBrace => brace += 1,
+            TokKind::RBrace => brace -= 1,
+            TokKind::AmpAmp if paren == 0 && bracket == 0 && brace == 0 => {
+                parts.push(&slice[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&slice[start..]);
+    parts
+}
+
+fn matches_typeof_tag(ty: &Ty, tag: &str) -> bool {
+    match tag {
+        "string" => matches!(ty, Ty::String | Ty::StrLit(_)),
+        "number" => matches!(ty, Ty::Number | Ty::Int),
+        "boolean" => matches!(ty, Ty::Bool),
+        "undefined" => matches!(ty, Ty::Undefined),
+        "function" => matches!(ty, Ty::Func(_)),
+        "object" => matches!(ty, Ty::Object(_) | Ty::Array(_) | Ty::Tuple(_) | Ty::Null),
+        _ => false,
+    }
+}
+
+fn narrow_typeof(tag: &str, existing: Option<&Ty>) -> Option<Ty> {
+    match tag {
+        "string" => Some(Ty::String),
+        "number" => Some(Ty::Number),
+        "boolean" => Some(Ty::Bool),
+        "undefined" => Some(Ty::Undefined),
+        "function" | "symbol" | "bigint" => Some(Ty::Any),
+        "object" => match existing {
+            Some(Ty::Object(_) | Ty::Array(_) | Ty::Tuple(_)) => existing.cloned(),
+            Some(Ty::Union(arms)) => {
+                let kept: Vec<Ty> = arms
+                    .iter()
+                    .filter(|t| matches_typeof_tag(t, "object"))
+                    .cloned()
+                    .collect();
+                Some(if kept.is_empty() {
+                    Ty::Any
+                } else {
+                    Ty::union(kept)
+                })
+            }
+            _ => Some(Ty::Any),
+        },
+        _ => None,
+    }
+}
+
+fn exclude_typeof(tag: &str, existing: Option<&Ty>) -> Option<Ty> {
+    let Some(Ty::Union(arms)) = existing else {
+        return None;
+    };
+    let kept: Vec<Ty> = arms
+        .iter()
+        .filter(|t| !matches_typeof_tag(t, tag))
+        .cloned()
+        .collect();
+    if kept.is_empty() || kept.len() == arms.len() {
+        None
+    } else {
+        Some(Ty::union(kept))
+    }
+}
+
+fn narrow_is_array(existing: Option<&Ty>) -> Ty {
+    match existing {
+        Some(Ty::Array(_) | Ty::Tuple(_)) => existing.cloned().unwrap(),
+        Some(Ty::Union(arms)) => {
+            let kept: Vec<Ty> = arms
+                .iter()
+                .filter(|t| matches!(t, Ty::Array(_) | Ty::Tuple(_)))
+                .cloned()
+                .collect();
+            if kept.is_empty() {
+                Ty::Array(Box::new(Ty::Any))
+            } else {
+                Ty::union(kept)
+            }
+        }
+        _ => Ty::Array(Box::new(Ty::Any)),
+    }
+}
+
+fn exclude_array(existing: Option<&Ty>) -> Option<Ty> {
+    let Some(Ty::Union(arms)) = existing else {
+        return None;
+    };
+    let kept: Vec<Ty> = arms
+        .iter()
+        .filter(|t| !matches!(t, Ty::Array(_) | Ty::Tuple(_)))
+        .cloned()
+        .collect();
+    if kept.is_empty() || kept.len() == arms.len() {
+        None
+    } else {
+        Some(Ty::union(kept))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3233,6 +3528,26 @@ for (const k of ["spr", "icl"]) {
 }
 text(data.spr);
 text(data["new|fact_card_program_daily|total"]);
+"#;
+        let tools = CellTools::encode(&[]).unwrap();
+        assert_eq!(typecheck_source(code, &tools), Ok(()));
+    }
+
+    #[test]
+    fn typeof_narrowing_in_ternary_if_and_and() {
+        let code = r#"
+const r = { answer: "ok", model: "x" };
+const a = typeof r === "string" ? r.slice(0, 4000) : JSON.stringify(r).slice(0, 4000);
+const b = typeof r !== "string" ? r.answer : r.slice(0, 10);
+const c = "string" === typeof r ? r.toUpperCase() : r.model;
+const d = typeof r === "string" && r.startsWith("a");
+if (typeof r === "string") {
+  text(r.slice(0, 5));
+} else {
+  text(r.answer);
+}
+const e = Array.isArray(r) ? r.map(x => x) : [r.answer];
+text(a, b, c, d, e);
 "#;
         let tools = CellTools::encode(&[]).unwrap();
         assert_eq!(typecheck_source(code, &tools), Ok(()));
