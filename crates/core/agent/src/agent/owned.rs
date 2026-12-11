@@ -2,7 +2,7 @@ use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
     ContinuationAhead, LifecycleBackend, Prefetched, SteerReceiptStatus,
 };
-use super::handle::{Interrupted, OwnershipProbe, Signal};
+use super::handle::{Interrupted, OwnershipProbe, Requests, Signal, is_terminal_outcome};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicU8;
@@ -67,6 +67,7 @@ pub async fn adopt(agent: Agent, owner: &Arc<dyn AgentOwner>) -> Result<Agent> {
         session_id: Arc::from(agent.session_id()),
         events: agent.events.downgrade(),
         interrupted: Arc::clone(&agent.interrupted),
+        requests: Arc::clone(&agent.requests),
         next_turn: Arc::clone(&agent.next_turn),
         healing: SwapOption::empty(),
         life: Lifecycle::new(),
@@ -123,6 +124,7 @@ struct Shared {
     session_id: Arc<str>,
     events: nanocode_types::events::WeakAgentEventPublisher,
     interrupted: Arc<Interrupted>,
+    requests: Arc<Requests>,
     next_turn: Arc<AtomicU64>,
     healing: SwapOption<Signal>,
     life: Lifecycle,
@@ -257,19 +259,36 @@ impl Shared {
             }
             None => Vec::new(),
         };
+        if retry
+            .request_id
+            .as_deref()
+            .is_some_and(|id| self.requests.is_cancelled(id))
+        {
+            retry.cancel_on_admission = true;
+        }
         for ((id, _), prompt) in turns.into_iter().zip(prompts) {
             let (turn_events, _turn) = events.mirrored_channel();
-            backend
+            let cancelled = self.requests.is_cancelled(&id);
+            let turn = backend
                 .submit(BackendPrompt {
                     key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
                     prompt,
                     request_id: Some(id.clone()),
                     carried_steers: Vec::new(),
-                    cancel_on_admission: false,
-                    events: turn_events.with_turn_id(id),
+                    cancel_on_admission: cancelled,
+                    events: turn_events.with_turn_id(id.clone()),
                     begun: None,
                 })
                 .await?;
+            if cancelled {
+                let requests = Arc::clone(&self.requests);
+                spawn_detached(async move {
+                    let outcome = turn.result.await;
+                    if is_terminal_outcome(&outcome) {
+                        requests.clear_cancelled(&id);
+                    }
+                });
+            }
         }
         self.interrupted.replace(later);
         Ok(backend)

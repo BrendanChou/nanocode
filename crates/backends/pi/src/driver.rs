@@ -2089,6 +2089,12 @@ impl Inner {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
+        if prompt.cancel_on_admission {
+            return Ok(BackendTurn {
+                request_id: prompt.request_id,
+                result: Box::pin(async { Err(NanocodeError::TurnCancelled) }),
+            });
+        }
         if self
             .busy
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)

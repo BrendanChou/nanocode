@@ -44,6 +44,8 @@ pub mod sim {
         LatePassReplacesAnswer,
         BlindRestart,
         RejectedTurnRetries,
+        UnloggedCancelIgnored,
+        ResumeReplaysActive,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -507,6 +509,7 @@ impl<L: ?Sized> Shared<L> {
         for (request_id, control) in agent.turn_controls() {
             if target.is_some_and(|target| target != request_id)
                 || self.state.read(|state| state.cancelled(&request_id))
+                || agent.is_request_cancelled(&request_id)
             {
                 continue;
             }
@@ -1591,6 +1594,24 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             }))
             .await?;
         let Some((record, event)) = cancelled else {
+            if !sim::mutated(sim::Mutation::UnloggedCancelIgnored)
+                && (self.agent.active_request_settled(request_id).is_some()
+                    || self
+                        .runtime
+                        .request_pending(self.session_id(), request_id)
+                        .await?)
+            {
+                let cancelled_active = self.agent.cancel_request(request_id).await?;
+                if !cancelled_active
+                    && self.agent.active_request_settled(request_id).is_none()
+                    && !self
+                        .runtime
+                        .request_pending(self.session_id(), request_id)
+                        .await?
+                {
+                    self.agent.clear_request_cancelled(request_id);
+                }
+            }
             return Ok(Guarded::Ready(None));
         };
         let dequeued = event.is_some();
@@ -1995,17 +2016,58 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             .collect()
     }
 
+    async fn join_active(
+        &self,
+        id: String,
+        cancel: bool,
+        settled: impl std::future::Future<Output = nanocode_agent_core::RequestOutcome>,
+    ) -> Result<Driven, InboxError> {
+        if cancel && self.agent.cancel_request(&id).await.is_err() {
+            return Ok(Driven::Interrupted(id));
+        }
+        let outcome = settled.await;
+        if self.events.drained().await.is_err() {
+            return Ok(Driven::Interrupted(id));
+        }
+        self.shared.state.update(|state| state.finished(&id));
+        Ok(
+            if self.runtime.request_pending(self.session_id(), &id).await? {
+                match outcome {
+                    nanocode_agent_core::RequestOutcome::Retry => Driven::Waiting(id),
+                    nanocode_agent_core::RequestOutcome::Settled => Driven::Interrupted(id),
+                }
+            } else {
+                Driven::Resumed(id)
+            },
+        )
+    }
+
     async fn resume(
         &self,
         id: String,
         hand: Option<String>,
         abandoned: bool,
     ) -> Result<Driven, InboxError> {
+        let cancel = abandoned
+            || self.shared.state.read(|state| state.cancelled(&id))
+            || self.agent.is_request_cancelled(&id);
+        let join = !sim::mutated(sim::Mutation::ResumeReplaysActive);
+        if join {
+            if let Some(settled) = self.agent.active_request_settled(&id) {
+                return self.join_active(id, cancel, settled).await;
+            }
+            if !self.runtime.request_pending(self.session_id(), &id).await? {
+                self.shared.state.update(|state| state.finished(&id));
+                return Ok(Driven::Resumed(id));
+            }
+        }
         let Some(prompt) = self.runtime.durable_prompt(&self.agent, &id).await? else {
             return Ok(Driven::Resumed(id));
         };
+        if join && let Some(settled) = self.agent.active_request_settled(&id) {
+            return self.join_active(id, cancel, settled).await;
+        }
         self.shared.host.place(self.session_id(), hand.as_deref());
-        let cancel = abandoned || self.shared.state.read(|state| state.cancelled(&id));
         let outcome = self.execute(&id, prompt, cancel, Run::Resumed).await;
         self.shared.state.update(|state| state.finished(&id));
         Ok(match outcome {

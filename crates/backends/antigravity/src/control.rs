@@ -297,6 +297,10 @@ impl Inner {
                 carried = request.carried_steers.clone();
             }
         }
+        let cancel = Signal::new();
+        if request.cancel_on_admission {
+            cancel.fire();
+        }
         let turn = Arc::new(Turn {
             key: request.key.0,
             id: id.clone(),
@@ -307,11 +311,10 @@ impl Inner {
                 .unwrap_or_else(|| Arc::from(id.as_str())),
             pending,
             automatic,
-            cancel_on_admission: request.cancel_on_admission,
-            cancel: Signal::new(),
+            cancel,
             stop: Signal::new(),
             started: AtomicBool::new(false),
-            accepting: AtomicBool::new(true),
+            accepting: AtomicBool::new(!request.cancel_on_admission),
             calls: AtomicU32::new(0),
             steered: AtomicU32::new(0),
             steers: Atom::default(),
@@ -405,11 +408,6 @@ impl Inner {
         }
         if let Err(error) = owner.begin_attempt(turn.id.clone()).await {
             let error = agent_error(error);
-            let blocked =
-                error.execution_policy_disposition() == Some(ExecutionPolicyDisposition::Retry);
-            if blocked && turn.cancel_on_admission && self.cancel_unstarted(owner, &turn.id).await {
-                return Err(NanocodeError::TurnCancelled);
-            }
             match turn.automatic {
                 true => self.retire(owner, &turn.id).await,
                 false => {

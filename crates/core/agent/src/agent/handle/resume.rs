@@ -20,10 +20,14 @@ pub(super) fn resume_turn<'a>(
             }
             Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
                 super::Begun::Run(turns, id) => Some((turns, id)),
-                super::Begun::AlreadyFinished(_) => return Ok(()),
+                super::Begun::AlreadyFinished(_) => {
+                    this.requests.clear_cancelled(&id);
+                    return Ok(());
+                }
             },
             None => None,
         };
+        let cancel_on_admission = this.is_request_cancelled(&id);
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
         let submitted = this
@@ -31,18 +35,24 @@ pub(super) fn resume_turn<'a>(
             .submit(BackendPrompt {
                 key,
                 prompt,
-                request_id: Some(id),
+                request_id: Some(id.clone()),
                 carried_steers: Vec::new(),
-                cancel_on_admission: false,
+                cancel_on_admission,
                 events,
                 begun: None,
             })
             .await;
         let turn = match submitted {
             Ok(turn) => turn,
-            Err(error) => return Err(super::refused(durable.as_ref(), error).await),
+            Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
         };
-        drop(this.finishing(durable, None, Some(claim), turn.result));
+        let late_cancel = (!cancel_on_admission && this.is_request_cancelled(&id)).then(|| {
+            TurnControl {
+                key,
+                backend: Arc::clone(&this.backend),
+            }
+        });
+        drop(this.finishing(durable, None, Some(claim), late_cancel, turn.result));
         Ok(())
     })
 }
@@ -173,8 +183,9 @@ pub(super) fn claim_request<'a>(this: &'a Agent, id: &'a str) -> HandleFuture<'a
             let admitted = Arc::new(Admitted {
                 key: this.next_key(),
                 settled: Signal::new(),
+                settlement: std::sync::atomic::AtomicU8::new(Settlement::Interrupted as u8),
             });
-            let previous = this.requests.0.rcu(|requests| {
+            let previous = this.requests.active.rcu(|requests| {
                 let mut requests = std::collections::HashMap::clone(requests);
                 requests
                     .entry(id.to_owned())
