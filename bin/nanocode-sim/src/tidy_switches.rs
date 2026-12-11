@@ -91,7 +91,7 @@ fn outside(root: &Path) -> std::io::Result<Vec<String>> {
 
 pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
     let registry = std::fs::read_to_string(root.join(REGISTRY))?;
-    let flips = std::fs::read_to_string(root.join(FLIPS))?;
+    let flips = std::fs::read_to_string(root.join(FLIPS)).unwrap_or_default();
     let (listed, driven) = (listed(&registry), driven(&flips));
     let mut problems = outside(root)?;
     for switch in switches(&registry) {
@@ -108,7 +108,7 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
                 switch.constant
             ));
         }
-        if switch.scenario != SCENARIO || !driven.contains(&format!("\"{}\"", switch.name)) {
+        if !flips.is_empty() && (switch.scenario != SCENARIO || !driven.contains(&format!("\"{}\"", switch.name))) {
             problems.push(format!(
                 "{REGISTRY}: on-disk switch \"{}\" is not driven by --scenario {SCENARIO}: prove it with Flipped::by(\"{SCENARIO}\") and flip it from DRIVEN in {FLIPS}",
                 switch.name

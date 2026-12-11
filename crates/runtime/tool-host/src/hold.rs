@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_tools::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolOutput, ToolResult,
 };
-pub use nanocode_turnlog::{Answer, Answered, Hold, HoldError, Resumption};
+pub use nanocode_types_core::turn_types::{Answer, Answered, Hold, HoldError, Resumption};
 use serde_json::value::RawValue;
 
 use crate::embedded::HostFuture;

@@ -1,32 +1,18 @@
 [package]
-name = "nanocode-log-query-pg"
-version.workspace = true
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
-repository.workspace = true
-publish = false
-description = "Postgres 18 demo and scale benchmark for read-only SQL and multitenant RLS over Nanocode turn logs"
-autotests = false
-autobenches = false
-
-[[bin]]
 name = "log-query-pg"
-path = "src/main.rs"
-test = false
-bench = false
+version = "0.1.0"
+edition.workspace = true
+publish = false
 
 [dependencies]
-nanocode-durability-core.workspace = true
-nanocode-executor.workspace = true
-nanocode-log-query.workspace = true
-nanocode-log-query-runtime.workspace = true
-nanocode-partitions.workspace = true
-nanocode-platform.workspace = true
+nanocode-durability-core = { path = "../../crates/core/durability" }
+nanocode-executor = { path = "../../crates/core/executor" }
+nanocode-gatelog = { path = "../../crates/core/gatelog" }
+nanocode-log-query = { path = "../../crates/core/log-query" }
+nanocode-log-query-runtime = { path = "../../crates/runtime/log-query" }
 nanocode-store-sql = { path = "../../crates/integrations/store-sql" }
-nanocode-sync.workspace = true
-nanocode-tool-host.workspace = true
-nanocode-turnlog.workspace = true
+nanocode-sync = { path = "../../crates/core/sync" }
+nanocode-tool-host = { path = "../../crates/runtime/tool-host" }
 serde_json.workspace = true
 
 [lints]

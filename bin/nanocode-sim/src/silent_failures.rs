@@ -917,8 +917,8 @@ fn check_claude_truncated_thinking() -> Result<(), String> {
 struct NoGateTools;
 
 impl nanocode_gates::Tools for NoGateTools {
-    fn effect(&self, _name: &str) -> nanocode_turnlog::EffectClass {
-        nanocode_turnlog::EffectClass::None
+    fn effect(&self, _name: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::None
     }
 }
 

@@ -41,7 +41,7 @@ use nanocode_gatelog::{AtRisk, Codec, SqlGates, ThinkingRetention};
 use nanocode_gates::{GateConfig, GateFacts, Policy, SharedGates, Window};
 use nanocode_http::types::{HeaderMap, HeaderValue, StatusCode};
 use nanocode_sync::{Atom, StreamExt};
-use nanocode_turnlog::EffectClass;
+use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Value, json};
 
 use crate::{

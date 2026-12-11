@@ -7,10 +7,7 @@ const OPENS_ROOTS: &[&str] = &["crates", "bin", "examples"];
 const OPENS_SKIPPED: &[&str] = &[
     "crates/patches",
     "crates/runtime/scope",
-    "crates/core/turnlog/src/adopt.rs",
-    "crates/core/turnlog/src/legacy.rs",
     "crates/core/turnlog/src/sim.rs",
-    "crates/runtime/agent/src/one_log/legacy.rs",
     "crates/core/turnlog/src/parted",
     "crates/integrations/store-sql/examples/plog.rs",
     "bin/nanocode-sim",

@@ -20,7 +20,6 @@ nanocode-subagents = { workspace = true, optional = true }
 nanocode-tool-host.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-process-contracts.workspace = true
-nanocode-turnlog.workspace = true
 nanocode-sync.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
@@ -33,7 +32,6 @@ full = ["dep:nanocode-subagents"]
 
 [target.'cfg(not(nanocode_gates_only))'.dependencies]
 nanocode-durability.workspace = true
-nanocode-scope.workspace = true
 
 [target.'cfg(all(target_family = "wasm", not(nanocode_gates_only)))'.dependencies]
 nanocode-code-mode = { workspace = true, features = ["local-cells"] }
@@ -53,7 +51,6 @@ bench = false
 nanocode-executor.workspace = true
 nanocode-gatelog.workspace = true
 nanocode-gates.workspace = true
-nanocode-turnlog.workspace = true
 nanocode-durability-core.workspace = true
 serde_json.workspace = true
 

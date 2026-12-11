@@ -308,8 +308,8 @@ async fn session_log(media: &Media, wire: &Arc<Wire>, host: &Arc<Host>) -> Resul
 struct NoEffects;
 
 impl nanocode_gates::Tools for NoEffects {
-    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
-        nanocode_turnlog::EffectClass::External
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
     }
 }
 

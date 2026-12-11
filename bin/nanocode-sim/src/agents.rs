@@ -2640,8 +2640,8 @@ impl StateStore for Watched {
 struct Untooled;
 
 impl nanocode_gates::Tools for Untooled {
-    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
-        nanocode_turnlog::EffectClass::None
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::None
     }
 }
 

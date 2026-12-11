@@ -1,24 +1,22 @@
-use std::{num::NonZeroU32, ops::Range, process::ExitCode, sync::Arc};
+use std::{ops::Range, process::ExitCode, sync::Arc};
 
 use nanocode_durability_core::{Sql, SqlAccess, SqlStatement, StoreError};
+use nanocode_gatelog::{
+    AtRisk, Block, Codec, GateStore, InputClass, LiveContext, MemoryGates, NotifyingGates, Outcome,
+    Session, SqlGates, Status, ValueKind, Writer,
+};
 use nanocode_log_query::{
-    DefaultClassifier, LogIndexWriter, LogQueryError, MemoryLogIndex, PrefixClassifier, ProjectedBatch,
-    QueryBounds, QueryContext, ReadOnlySql, ReadPolicy, ScopeMeta, TenantContext, TenantPolicy,
-    fold_stored_rows, sim as log_sim, validate_readonly_sql,
+    EventRow, LogIndexWriter, LogQueryError, MemoryLogIndex, PrefixClassifier, ProjectedBatch,
+    QueryBounds, QueryContext, ReadOnlySql, ReadPolicy, ScopeMeta, ScopeRow, SessionDelta,
+    TenantContext, TenantPolicy, TurnDelta, sim as log_sim, validate_readonly_sql,
 };
 use nanocode_log_query_runtime::{
-    GateLogProjector, LogCatchUp, LogProjector, LogQueryTools,
-    LogSink, MemoryLogSink, SqlLogSink,
+    GateLogProjector, LogCatchUp, LogQueryTools, LogSink, MemoryLogSink, SqlLogSink,
     gate_sim::{self, GateMutation},
 };
 use nanocode_partitions::Partition;
 use nanocode_sync::block_on;
 use nanocode_tool_host::{Tool, ToolContext, ToolInput};
-use nanocode_turnlog::{
-    EffectClass, LogHost, Outcome, Record, Status,
-    parted::{ModelParts, PartStore, PartedLog, SqlParts},
-    standalone_row,
-};
 use serde_json::{json, value::RawValue};
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
@@ -61,18 +59,17 @@ fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     log_sim::set_mutation(mutation);
     gate_sim::set_mutation(to_gate_mutation(mutation));
     let mut rng = Rng::derive(seed, "log_query");
-    let parts = u32::try_from(rng.range(2, 9)).unwrap_or(4);
     let scopes_n = usize::try_from(rng.range(4, 13)).unwrap_or(6);
     let turns_n = usize::try_from(rng.range(8, 25)).unwrap_or(12);
-    let batch_size = usize::try_from(rng.range(1, 7)).unwrap_or(4);
-    let shape = format!("parts={parts} scopes={scopes_n} turns={turns_n} batch={batch_size}");
+    let batch_size = rng.range(1, 7);
+    let shape = format!("scopes={scopes_n} turns={turns_n} batch={batch_size}");
     let mut stats = LogQueryStats {
         seeds: 1,
         ..LogQueryStats::default()
     };
 
     let result = block_on(run_seed_async(
-        seed, mutation, &mut rng, parts, scopes_n, turns_n, batch_size, &mut stats,
+        seed, mutation, &mut rng, scopes_n, turns_n, batch_size, &mut stats,
     ));
     let result = result.and_then(|digest| {
         crate::loggates::check(seed).map(|gates| fnv(digest, &gates.to_le_bytes()))
@@ -91,92 +88,169 @@ fn simulate(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn append_sim_gate_turn<S: GateStore>(
+    store: &S,
+    scope: &str,
+    head: &mut nanocode_gatelog::Head,
+    writer: &mut Writer,
+    seq: u64,
+    at_ms: u64,
+    turn_id: &str,
+    token: &str,
+) -> Result<(), String> {
+    let prompt = format!("prompt {token} investigate");
+    let answer = format!("answer {token}");
+    let session = Session::new(scope);
+    writer
+        .value(ValueKind::Time, at_ms.to_le_bytes().to_vec())
+        .map_err(|err| format!("value failed: {err:?}"))?;
+    writer
+        .input(
+            InputClass::Prompt,
+            u128::from(seq).to_le_bytes(),
+            &encode_gate_input_frame(turn_id, "user", &prompt),
+        )
+        .map_err(|err| format!("input failed: {err:?}"))?;
+    let _ = writer
+        .output(
+            seq,
+            vec![
+                Block::ToolUse {
+                    id: format!("c-{seq}"),
+                    tool: 0,
+                    input: json!({ "text": format!("call {token}") })
+                        .to_string()
+                        .into_bytes(),
+                },
+                Block::Text(answer),
+            ],
+            500,
+            true,
+        )
+        .map_err(|err| format!("output failed: {err:?}"))?;
+    writer
+        .result(seq, 0, Status::Ok, format!("result {token}").as_bytes())
+        .map_err(|err| format!("result failed: {err:?}"))?;
+    let encoded = writer
+        .reply(Outcome::Completed)
+        .map_err(|err| format!("reply failed: {err:?}"))?;
+    let new_head = store
+        .append(&session, *head, encoded)
+        .await
+        .map_err(|err| format!("append failed: {err:?}"))?;
+    *head = new_head;
+    writer
+        .committed(new_head)
+        .map_err(|err| format!("committed failed: {err:?}"))?;
+    writer
+        .published()
+        .map_err(|err| format!("published failed: {err:?}"))?;
+    Ok(())
+}
+
+async fn open_sim_writer<S: GateStore>(
+    store: &S,
+    scope: &str,
+) -> Result<(nanocode_gatelog::Head, Writer), String> {
+    let session = Session::new(scope);
+    let head = store
+        .claim(&session)
+        .await
+        .map_err(|err| format!("claim failed: {err}"))?;
+    let mut writer = Writer::new(
+        session,
+        LiveContext::new(head),
+        Codec::Plain,
+        AtRisk::STANDARD,
+    );
+    writer
+        .retable(&["bash".to_owned()], |_, _, _| Err("unused".to_owned()))
+        .map_err(|err| format!("retable failed: {err:?}"))?;
+    Ok((head, writer))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_seed_async(
     seed: u64,
     mutation: LogQueryMutation,
     rng: &mut Rng,
-    parts: u32,
     scopes_n: usize,
     turns_n: usize,
-    batch_size: usize,
+    batch_size: u64,
     stats: &mut LogQueryStats,
 ) -> Result<u64, String> {
-    let count = NonZeroU32::new(parts).ok_or_else(|| "zero partitions".to_owned())?;
-    let model = Arc::new(ModelParts::new());
-    model
-        .migrate(count)
-        .await
-        .map_err(|err| format!("model migrate failed: {err}"))?;
-    model
-        .prepare(count)
-        .await
-        .map_err(|err| format!("model prepare failed: {err}"))?;
-    let plog = Arc::new(PartedLog::new(model, count));
+    let store = Arc::new(NotifyingGates::new(MemoryGates::new()));
+    let index = MemoryLogIndex::new();
     let classifier = Arc::new(
         PrefixClassifier::new(ScopeMeta::included("acme", "thread"))
             .rule("globex/", ScopeMeta::included("globex", "thread"))
             .rule("assistant/", ScopeMeta::excluded("acme", "assistant")),
     );
-    let index = MemoryLogIndex::new();
-    let projector = LogProjector::memory(Arc::clone(&plog), index.clone())
-        .with_classifier(classifier)
+    let projector = GateLogProjector::memory(Arc::clone(&store), index.clone())
+        .with_classifier(Arc::clone(&classifier))
+        .with_dirty(store.clone())
         .with_batch_size(batch_size);
 
     let mut scopes = Vec::with_capacity(scopes_n);
+    let mut writers = Vec::with_capacity(scopes_n);
     for idx in 0..scopes_n {
-        let name = if idx.is_multiple_of(3) {
-            format!("assistant/s{idx}")
-        } else if idx % 3 == 1 {
-            format!("globex/s{idx}")
-        } else {
-            format!("acme/s{idx}")
+        let name = match idx % 3 {
+            0 => format!("acme/s-{idx}"),
+            1 => format!("globex/s-{idx}"),
+            _ => format!("assistant/s-{idx}"),
         };
+        let (head, writer) = open_sim_writer(store.as_ref(), &name).await?;
         scopes.push(name);
+        writers.push((head, writer, 0u64));
     }
 
-    let mut seqs = vec![0u64; scopes_n];
     let mut expected_acme_events = 0usize;
+    let mut expected_acme_turns = 0usize;
     let mut first_acme_scope: Option<String> = None;
 
     for turn_idx in 0..turns_n {
-        let slot =
-            usize::try_from(rng.range(0, u64::try_from(scopes_n.saturating_sub(1)).unwrap_or(0)))
-                .unwrap_or(0);
-        let scope = scopes
-            .get(slot)
-            .ok_or_else(|| "missing scope slot".to_owned())?;
-        let seq = seqs
-            .get_mut(slot)
-            .ok_or_else(|| "missing seq slot".to_owned())?;
-        *seq += 1;
-        let current_seq = *seq;
-        let at = 1_764_700_000_000_u64 + u64::try_from(turn_idx).unwrap_or(0) * 1000;
-        let marker = format!("needle_{turn_idx}");
-        let row = encode_records(current_seq, at, &format!("t{turn_idx}"), &marker)?;
-        plog.append(scope, &[(current_seq, row)])
-            .await
-            .map_err(|err| format!("append failed: {err}"))?;
+        let s_idx = usize::try_from(rng.below(scopes.len() as u64)).unwrap_or(0);
+        let scope = scopes[s_idx].clone();
+        let (head, writer, seq_counter) = &mut writers[s_idx];
+        *seq_counter += 1;
+        let seq = *seq_counter;
+        let at_ms = 1_764_700_000_000_u64 + u64::try_from(turn_idx).unwrap_or(0) * 1000;
+        let turn_id = format!("t-{turn_idx}");
+        let token = format!("needle_{turn_idx}");
+        append_sim_gate_turn(
+            store.as_ref(),
+            &scope,
+            head,
+            writer,
+            seq,
+            at_ms,
+            &turn_id,
+            &token,
+        )
+        .await?;
         stats.appended += 1;
         if scope.starts_with("acme/") {
-            expected_acme_events += 5;
+            expected_acme_turns += 1;
+            expected_acme_events += 2;
             if first_acme_scope.is_none() {
-                first_acme_scope = Some(scope.to_owned());
+                first_acme_scope = Some(scope.clone());
             }
         }
-        if turn_idx.is_multiple_of(3) {
-            let p = projector
-                .project_all_once()
+        if rng.below(3) == 0 {
+            let drained = projector
+                .drain_dirty()
                 .await
-                .map_err(|err| format!("project_all_once failed: {err}"))?;
-            stats.projected += p.events;
+                .map_err(|err| format!("project failed: {err}"))?;
+            stats.projected += drained.entries;
         }
     }
 
     let drained = projector
-        .drain_all()
+        .drain_dirty()
         .await
-        .map_err(|err| format!("drain_all failed: {err}"))?;
-    stats.projected += drained.events;
+        .map_err(|err| format!("final drain failed: {err}"))?;
+    stats.projected += drained.entries;
 
     let policy = TenantPolicy::new(|_ctx| {
         Ok(TenantContext {
@@ -188,60 +262,54 @@ async fn run_seed_async(
     let setup = policy
         .session(&QueryContext::default())
         .map_err(|err| format!("policy session failed: {err}"))?;
-    let bounds = QueryBounds::default();
+    let bounds = QueryBounds {
+        max_rows: 500,
+        max_bytes: 512 * 1024,
+        ..QueryBounds::default()
+    };
 
-    let events_res = index
+    let visible_events = index
         .query(
             &setup,
             bounds,
-            "SELECT scope, seq, kind, text FROM nanocode_log_events ORDER BY seq ASC",
+            "SELECT scope, seq, ordinal, kind, text FROM nanocode_log_events ORDER BY at_ms DESC",
             &[],
         )
         .await
-        .map_err(|err| format!("query events failed: {err}"))?;
+        .map_err(|err| format!("events query failed: {err}"))?;
     stats.queries += 1;
-
-    for row in &events_res.rows {
+    for row in &visible_events.rows {
         let scope = row.first().and_then(Option::as_deref).unwrap_or_default();
-        if scope.starts_with("assistant/") {
-            return Err(format!("excluded assistant scope leaked: {scope}"));
-        }
-        if scope.starts_with("globex/") {
-            return Err(format!("other tenant scope leaked: {scope}"));
+        if !scope.starts_with("acme/") {
+            return Err(format!(
+                "tenant/exclusion leak in events: saw scope {scope}"
+            ));
         }
     }
-
-    let count_res = index
-        .query(
-            &setup,
-            bounds,
-            "SELECT COUNT(*) FROM nanocode_log_events",
-            &[],
-        )
-        .await
-        .map_err(|err| format!("count events failed: {err}"))?;
-    stats.queries += 1;
-    let actual_events = count_res
-        .rows
-        .first()
-        .and_then(|row| row.first())
-        .and_then(Option::as_deref)
-        .and_then(|text| text.parse::<usize>().ok())
-        .unwrap_or(0);
+    let actual_events = visible_events.rows.len();
     if actual_events != expected_acme_events {
         return Err(format!(
-            "projected event count mismatch: expected {expected_acme_events}, got {actual_events}"
+            "event count mismatch: expected {expected_acme_events}, got {actual_events}"
         ));
     }
 
-    let search = index.search(&setup, "needle", None, None, 50);
+    let visible_turns = index
+        .query(
+            &setup,
+            bounds,
+            "SELECT scope, turn_id FROM nanocode_log_turns ORDER BY started_at_ms DESC",
+            &[],
+        )
+        .await
+        .map_err(|err| format!("turns query failed: {err}"))?;
     stats.queries += 1;
-    for row in &search.rows {
-        let scope = row.first().and_then(Option::as_deref).unwrap_or_default();
-        if !scope.starts_with("acme/") {
-            return Err(format!("search leaked non-acme scope: {scope}"));
-        }
+    if visible_turns.rows.len() != expected_acme_turns {
+        return Err(format!(
+            "turn count mismatch: expected {expected_acme_turns}, got {}",
+            visible_turns.rows.len()
+        ));
     }
+
     let search_digest = check_search_functions(&index, &setup, bounds, stats).await?;
 
     if let Some(target) = first_acme_scope {
@@ -318,8 +386,7 @@ fn check_readonly_guard() -> Result<(), String> {
         "SELECT $$DELETE FROM nanocode_log_turns; DROP TABLE x$$ AS literal",
         "SELECT 'set_config' AS literal",
         "SELECT E'\\'' AS quote",
-        "-- leading comment
-SELECT COUNT(*) FROM nanocode_log_turns;",
+        "-- leading comment\nSELECT COUNT(*) FROM nanocode_log_turns;",
     ];
     for sql in allowed {
         validate_readonly_sql(sql)
@@ -349,50 +416,125 @@ SELECT COUNT(*) FROM nanocode_log_turns;",
     Ok(())
 }
 
+fn replay_batch(scope: &str, turn_id: &str, seq: i64, at_ms: i64, token: &str) -> ProjectedBatch {
+    let mut batch = ProjectedBatch::default();
+    batch.scopes.insert(
+        scope.to_owned(),
+        ScopeRow {
+            scope: scope.to_owned(),
+            tenant: String::new(),
+            kind: String::new(),
+            excluded: false,
+            updated_at_ms: at_ms,
+        },
+    );
+    batch.sessions.insert(
+        scope.to_owned(),
+        SessionDelta {
+            scope: scope.to_owned(),
+            first_at_ms: at_ms,
+            updated_at_ms: at_ms,
+            turn_count: 1,
+            event_count: 2,
+            ..SessionDelta::default()
+        },
+    );
+    batch.turns.insert(
+        (scope.to_owned(), turn_id.to_owned()),
+        TurnDelta {
+            scope: scope.to_owned(),
+            turn_id: turn_id.to_owned(),
+            seq,
+            actor: "user".to_owned(),
+            status: "finished".to_owned(),
+            outcome: "completed".to_owned(),
+            prompt: format!("prompt {token} investigate"),
+            response: format!("answer {token}"),
+            started_at_ms: at_ms,
+            ended_at_ms: at_ms,
+            ..TurnDelta::default()
+        },
+    );
+    batch.events.push(EventRow {
+        scope: scope.to_owned(),
+        seq,
+        ordinal: 0,
+        turn_id: turn_id.to_owned(),
+        kind: "tool_call".to_owned(),
+        tool: "bash".to_owned(),
+        call_id: format!("c-{seq}"),
+        text: format!("{{\"text\":\"call {token}\"}}"),
+        at_ms,
+        ..EventRow::default()
+    });
+    batch.events.push(EventRow {
+        scope: scope.to_owned(),
+        seq,
+        ordinal: 1,
+        turn_id: turn_id.to_owned(),
+        kind: "tool_result".to_owned(),
+        tool: "bash".to_owned(),
+        call_id: format!("c-{seq}"),
+        status: "ok".to_owned(),
+        text: format!("result {token}"),
+        at_ms,
+        ..EventRow::default()
+    });
+    batch
+}
+
 async fn check_sql_replay_and_catchup() -> Result<(), String> {
     let lite: Arc<dyn Sql> =
         crate::writeset::Lite::open().map_err(|err| format!("open sqlite failed: {err}"))?;
     LogIndexWriter::migrate(lite.as_ref())
         .await
         .map_err(|err| format!("migrate log_query failed: {err}"))?;
-    let parts = Arc::new(SqlParts::new(Arc::clone(&lite)).with_notify(false));
-    let count = NonZeroU32::new(4).expect("non-zero partitions");
-    let log = Arc::new(PartedLog::new(parts, count));
-    log.migrate()
+    let raw_gates = SqlGates::sole(Arc::clone(&lite))
         .await
-        .map_err(|err| format!("migrate parted failed: {err}"))?;
-    let projector = Arc::new(LogProjector::sql(Arc::clone(&log), Arc::clone(&lite)));
+        .map_err(|err| format!("open sql gates failed: {err}"))?;
+    let gates = Arc::new(NotifyingGates::new(raw_gates));
+    let projector = Arc::new(
+        GateLogProjector::sql(Arc::clone(&gates), Arc::clone(&lite)).with_dirty(gates.clone()),
+    );
     let scope = "acme/replay".to_owned();
-    let row1 = encode_records(1, 1_764_800_000_000, "r-turn-1", "replay_one")?;
-    let row2 = encode_records(2, 1_764_800_001_000, "r-turn-2", "replay_two")?;
-    log.append(&scope, &[(1, row1.clone()), (2, row2.clone())])
-        .await
-        .map_err(|err| format!("sqlite append failed: {err}"))?;
+    let (mut head, mut writer) = open_sim_writer(gates.as_ref(), &scope).await?;
+    append_sim_gate_turn(
+        gates.as_ref(),
+        &scope,
+        &mut head,
+        &mut writer,
+        1,
+        1_764_800_000_000,
+        "r-turn-1",
+        "replay_one",
+    )
+    .await?;
+    append_sim_gate_turn(
+        gates.as_ref(),
+        &scope,
+        &mut head,
+        &mut writer,
+        2,
+        1_764_800_001_000,
+        "r-turn-2",
+        "replay_two",
+    )
+    .await?;
     let drained = projector
-        .drain_all()
+        .drain_dirty()
         .await
         .map_err(|err| format!("sqlite drain failed: {err}"))?;
     if drained.entries < 2 {
-        return Err(format!("expected >=2 projected entries, got {}", drained.entries));
+        return Err(format!(
+            "expected >=2 projected entries, got {}",
+            drained.entries
+        ));
     }
-    let part = log.partition(&scope);
-    let mut batch = ProjectedBatch::default();
-    fold_stored_rows(
-        &scope,
-        &[(1, row1), (2, row2)],
-        &DefaultClassifier,
-        &mut batch,
-    )
-    .map_err(|err| format!("fold replay batch failed: {err}"))?;
-    LogIndexWriter::flush_batch_at(
-        lite.as_ref(),
-        &batch,
-        part.0,
-        "nanocode/log_query",
-        drained.last_pos,
-    )
-    .await
-    .map_err(|err| format!("replay flush_batch_at failed: {err}"))?;
+    let reader = format!("gate:{scope}");
+    let batch = replay_batch(&scope, "r-turn-1", 1, 1_764_800_000_000, "replay_one");
+    LogIndexWriter::flush_batch_at(lite.as_ref(), &batch, 0, &reader, drained.last_pos)
+        .await
+        .map_err(|err| format!("replay flush_batch_at failed: {err}"))?;
 
     let stmt = SqlStatement {
         sql: "SELECT CAST(turn_count AS TEXT), CAST(event_count AS TEXT) FROM nanocode_log_sessions WHERE scope = ?1",
@@ -408,10 +550,9 @@ async fn check_sql_replay_and_catchup() -> Result<(), String> {
         .ok_or_else(|| "missing replayed session row".to_owned())?;
     let turn_count = first_row.first().and_then(Option::as_deref).unwrap_or("");
     let event_count = first_row.get(1).and_then(Option::as_deref).unwrap_or("");
-    let expected_events = batch.events.len().to_string();
-    if turn_count != "2" || event_count != expected_events {
+    if turn_count != "2" || event_count != "4" {
         return Err(format!(
-            "SQLite crash-replay inflated counts: turn_count={turn_count} (expected 2), event_count={event_count} (expected {expected_events})"
+            "SQLite crash-replay inflated counts: turn_count={turn_count} (expected 2), event_count={event_count} (expected 4)"
         ));
     }
     let rstmt = SqlStatement {
@@ -434,28 +575,31 @@ async fn check_sql_replay_and_catchup() -> Result<(), String> {
         ));
     }
 
-    // Verify MemoryLogSink replay idempotency and LogQueryTools::with_catch_up freshness.
-    let mem_parts = Arc::new(ModelParts::new());
-    let mem_log = Arc::new(PartedLog::new(
-        mem_parts,
-        NonZeroU32::new(4).expect("non-zero partitions"),
-    ));
-    mem_log
-        .migrate()
-        .await
-        .map_err(|err| format!("mem migrate failed: {err}"))?;
+    let mem_gates = Arc::new(NotifyingGates::new(MemoryGates::new()));
     let mem_index = MemoryLogIndex::new();
     let mem_sink = Arc::new(MemoryLogSink::new(mem_index.clone()));
-    let mem_proj = Arc::new(LogProjector::memory(
-        Arc::clone(&mem_log),
-        mem_index.clone(),
-    ));
+    let mem_proj = Arc::new(
+        GateLogProjector::with_sink(
+            Arc::clone(&mem_gates),
+            Arc::clone(&mem_sink),
+            Arc::new(nanocode_log_query::DefaultClassifier),
+        )
+        .with_dirty(mem_gates.clone()),
+    );
     let fresh_scope = "acme/fresh".to_owned();
-    let fresh_row = encode_records(1, 1_764_800_002_000, "fresh-turn-1", "catchup_needle")?;
-    mem_log
-        .append(&fresh_scope, &[(1, fresh_row.clone())])
-        .await
-        .map_err(|err| format!("mem append failed: {err}"))?;
+    let (mut fresh_head, mut fresh_writer) =
+        open_sim_writer(mem_gates.as_ref(), &fresh_scope).await?;
+    append_sim_gate_turn(
+        mem_gates.as_ref(),
+        &fresh_scope,
+        &mut fresh_head,
+        &mut fresh_writer,
+        1,
+        1_764_800_002_000,
+        "fresh-turn-1",
+        "catchup_needle",
+    )
+    .await?;
     let tools = LogQueryTools::memory(mem_index.clone())
         .with_catch_up(Arc::clone(&mem_proj) as Arc<dyn LogCatchUp>)
         .into_tool();
@@ -482,17 +626,16 @@ async fn check_sql_replay_and_catchup() -> Result<(), String> {
             "LogQueryTools::with_catch_up missed newly committed turn: row_count={count}"
         ));
     }
-    let mut mem_batch = ProjectedBatch::default();
-    fold_stored_rows(
+    let mem_batch = replay_batch(
         &fresh_scope,
-        &[(1, fresh_row)],
-        &DefaultClassifier,
-        &mut mem_batch,
-    )
-    .map_err(|err| format!("fold mem batch failed: {err}"))?;
-    let mem_part = mem_log.partition(&fresh_scope);
+        "fresh-turn-1",
+        1,
+        1_764_800_002_000,
+        "catchup_needle",
+    );
+    let mem_reader = format!("gate:{fresh_scope}");
     mem_sink
-        .commit(mem_part, "nanocode/log_query", 1, &mem_batch)
+        .commit(Partition(0), &mem_reader, 1, &mem_batch)
         .await
         .map_err(|err| format!("mem sink replay commit failed: {err}"))?;
     let check = mem_index
@@ -957,7 +1100,10 @@ async fn check_gate_log_projector_dst(
             .await
             .map_err(|e| format!("claim session: {e}"))?;
         let codec = if (s_idx as u64 + seed).is_multiple_of(2) {
-            nanocode_gatelog::Codec::Zstd { level: nanocode_gatelog::Level::new(3).expect("zstd level"), dictionary: nanocode_gatelog::Dictionary::GATELOG_V1 }
+            nanocode_gatelog::Codec::Zstd {
+                level: nanocode_gatelog::Level::new(3).expect("zstd level"),
+                dictionary: nanocode_gatelog::Dictionary::GATELOG_V1,
+            }
         } else {
             nanocode_gatelog::Codec::Plain
         };
@@ -998,7 +1144,7 @@ async fn check_gate_log_projector_dst(
             let (writer, head, call_seq) = &mut writers[s_idx];
             let turn_id = format!("gt-{seed}-{s_idx}-{turn_round}");
             let tool_idx = ((rng.below(100) as usize) + turn_round) % tools.len();
-            let tool_name = format!("tool_{tool_idx}");
+            let tool_name = tools[tool_idx].clone();
             let call_id = format!("call-{s_idx}-{turn_round}");
             let prompt_text = format!("gate prompt {s_idx}-{turn_round}");
             let reply_text = format!("reply {s_idx}-{turn_round}");
@@ -1031,7 +1177,10 @@ async fn check_gate_log_projector_dst(
 
             now_ms += 100;
             writer
-                .value(nanocode_gatelog::ValueKind::Time, now_ms.to_le_bytes().to_vec())
+                .value(
+                    nanocode_gatelog::ValueKind::Time,
+                    now_ms.to_le_bytes().to_vec(),
+                )
                 .map_err(|e| format!("value A: {e:?}"))?;
             id_counter += 1;
             writer
@@ -1060,14 +1209,10 @@ async fn check_gate_log_projector_dst(
             let encoded_a = writer
                 .at_risk()
                 .map_err(|err| format!("encode gate A failed: {err:?}"))?;
-            let head_a = nanocode_gatelog::GateStore::append(
-                notifying.as_ref(),
-                &session,
-                *head,
-                encoded_a,
-            )
-            .await
-            .map_err(|err| format!("append gate A failed: {err:?}"))?;
+            let head_a =
+                nanocode_gatelog::GateStore::append(notifying.as_ref(), &session, *head, encoded_a)
+                    .await
+                    .map_err(|err| format!("append gate A failed: {err:?}"))?;
             *head = head_a;
             writer
                 .committed(head_a)
@@ -1089,7 +1234,10 @@ async fn check_gate_log_projector_dst(
 
             now_ms += 50;
             writer
-                .value(nanocode_gatelog::ValueKind::Time, now_ms.to_le_bytes().to_vec())
+                .value(
+                    nanocode_gatelog::ValueKind::Time,
+                    now_ms.to_le_bytes().to_vec(),
+                )
                 .map_err(|e| format!("value B: {e:?}"))?;
             let is_large = turn_round == 1;
             let result_bytes = if is_large {
@@ -1117,14 +1265,10 @@ async fn check_gate_log_projector_dst(
             let encoded_b = writer
                 .reply(nanocode_gatelog::Outcome::Completed)
                 .map_err(|err| format!("encode gate B failed: {err:?}"))?;
-            let head_b = nanocode_gatelog::GateStore::append(
-                notifying.as_ref(),
-                &session,
-                *head,
-                encoded_b,
-            )
-            .await
-            .map_err(|err| format!("append gate B failed: {err:?}"))?;
+            let head_b =
+                nanocode_gatelog::GateStore::append(notifying.as_ref(), &session, *head, encoded_b)
+                    .await
+                    .map_err(|err| format!("append gate B failed: {err:?}"))?;
             *head = head_b;
             writer
                 .committed(head_b)
@@ -1137,7 +1281,13 @@ async fn check_gate_log_projector_dst(
                 now_ms += 25;
                 let summary = format!("compacted summary {s_idx} after turn {turn_round}");
                 let encoded_c = writer
-                    .compact([0u8; 32], summary.as_bytes(), Vec::new(), (Vec::new(), Vec::new()), &[])
+                    .compact(
+                        [0u8; 32],
+                        summary.as_bytes(),
+                        Vec::new(),
+                        (Vec::new(), Vec::new()),
+                        &[],
+                    )
                     .map_err(|err| format!("encode compact failed: {err:?}"))?;
                 let head_c = nanocode_gatelog::GateStore::append(
                     notifying.as_ref(),
@@ -1345,8 +1495,18 @@ async fn check_gate_log_projector_dst(
         *actual_event_counts.entry(key).or_insert(0) += 1;
     }
     if actual_event_counts != expected_events {
+        let extra: Vec<_> = actual_event_counts
+            .iter()
+            .filter(|(k, v)| expected_events.get(*k) != Some(*v))
+            .take(3)
+            .collect();
+        let missing: Vec<_> = expected_events
+            .iter()
+            .filter(|(k, v)| actual_event_counts.get(*k) != Some(*v))
+            .take(3)
+            .collect();
         return Err(format!(
-            "gate_projector_truth: event multiset mismatch: got {} rows ({} distinct), expected {} distinct (missing or duplicated event)",
+            "gate_projector_truth: event multiset mismatch: got {} rows ({} distinct), expected {} distinct extra={extra:?} missing={missing:?}",
             event_rows.len(),
             actual_event_counts.len(),
             expected_events.len()
@@ -1441,48 +1601,6 @@ async fn dump_sql_rows(sql: &dyn Sql, query: &'static str) -> Result<Vec<Vec<Str
         .map(|cols| cols.into_iter().map(|c| c.unwrap_or_default()).collect())
         .collect())
 }
-fn encode_records(seq: u64, at: u64, turn: &str, marker: &str) -> Result<String, String> {
-    let raw = |value: serde_json::Value| -> Result<Box<RawValue>, String> {
-        RawValue::from_string(value.to_string()).map_err(|err| err.to_string())
-    };
-    let records = vec![
-        Record::Event {
-            at,
-            event: raw(json!({ "text": format!("event {marker}") }))?,
-            seq,
-            turn: Some(turn.to_owned()),
-        },
-        Record::Admitted {
-            digest: format!("d{seq}"),
-            first: seq,
-            hand: None,
-            metadata: raw(json!({ "actor": "sim" }))?,
-            prompt: raw(json!({ "text": format!("prompt {marker}") }))?,
-            turn: turn.to_owned(),
-        },
-        Record::Call {
-            call_id: format!("c{seq}"),
-            effect: EffectClass::None,
-            input: raw(json!({ "text": format!("call {marker}") }))?,
-            tool: "sim_tool".to_owned(),
-            turn: Some(turn.to_owned()),
-        },
-        Record::Model {
-            response: raw(json!({ "text": format!("answer {marker}") }))?,
-            turn: turn.to_owned(),
-        },
-        Record::Status {
-            status: Status::Finished {
-                last: seq,
-                outcome: Outcome::Completed,
-                result: raw(json!({ "text": format!("done {marker}") }))?,
-            },
-            turn: turn.to_owned(),
-        },
-    ];
-    standalone_row(&records).map_err(|err| format!("encode row failed: {err}"))
-}
-
 pub fn run_seed(seed: u64, mutation: LogQueryMutation) -> LogQueryOutcome {
     std::panic::catch_unwind(|| simulate(seed, mutation)).unwrap_or_else(|panic| {
         log_sim::set_mutation(LogQueryMutation::None);

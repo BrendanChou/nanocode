@@ -9,41 +9,45 @@ mod staged;
 mod state;
 mod store;
 mod text;
+mod wake;
 
 pub use blob::{BlobKey, BlobStore, BlobUrl, SharedBlobStore, base64_data_url, get_blob};
 pub use fact::{
-    AgentMessageInput, Base, COMPLETION_REQUEST_PREFIX, BlobRef, BlockRef, ContentRef, DIGEST_BYTES, Decision, Digest,
-    Divergence, DurableFold, EffectResult, Fact, FactSink, FoldError, Folded, Input, InputKind,
-    Intent, IntentTarget, MARKER_FORMATS, MOVED, Marker, MarkerFormat, ModelOut, Outcome, OwnedFact,
-    PENDING_AFTER, PackRead, PackSource, Packed, SectionSource, Seen, Snapshot, Split, Start, StoredFact,
-    TurnStatus,
-    VALUE_INLINE_BYTES, Value, Values, moved_after, pending_after, referenced,
+    AgentMessageInput, Base, BlobRef, BlockRef, COMPLETION_REQUEST_PREFIX, ContentRef,
+    DIGEST_BYTES, Decision, Digest, Divergence, DurableFold, EffectResult, Fact, FactSink,
+    FoldError, Folded, Input, InputKind, Intent, IntentTarget, MARKER_FORMATS, MOVED, Marker,
+    MarkerFormat, ModelOut, Outcome, OwnedFact, PENDING_AFTER, PackRead, PackSource, Packed,
+    SectionSource, Seen, Snapshot, Split, Start, StoredFact, TurnStatus, VALUE_INLINE_BYTES, Value,
+    Values, moved_after, pending_after, referenced,
 };
 pub use fact_log::{
     Append, FactLog, FactLogs, Opening, Replay, commit_fact, commit_fact_with, fold_facts,
 };
-pub use payload::EncodedPayload;
-pub use text::Text;
 pub use migrated::Migrated;
+pub use payload::EncodedPayload;
 pub use sql::{
-    Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Sql, SqlAccess, SqlDialect, SqlParam,
-    Schema, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable, build_index_concurrently, drop_index_concurrently, migrate_format, migrate_format_after_miss,
+    Collected, ConcurrentIndex, Migration, MissingColumn, Purged, Schema, Sql, SqlAccess,
+    SqlDialect, SqlParam, SqlQuery, SqlRow, SqlSink, SqlStatement, SqlStore, Unreachable,
+    build_index_concurrently, drop_index_concurrently, migrate_format, migrate_format_after_miss,
     migrate_format_then,
 };
 pub use staged::{StagedStore, StagedWrites};
 pub use state::{
-    CoveredPage, DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState, OperationState,
-    OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState, StepState, StepStatus,
-    Transition,
+    CoveredPage, DurableCheckpoint, FirstReceipt, IdentifiedSteerReceipt, JournalState,
+    OperationState, OperationStatus, Operations, RetainedCheckpoint, SteerScan, SteerState,
+    StepState, StepStatus, Transition,
 };
 pub use store::{
-    BriefFilter, BriefState, ChildPlace, preview_text, prompt_preview, prompt_text, ChildScopes, Colocation, Committed, EventCursor, EventHit, EventHits, EventOrder,
-    EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease, ListedState,
-    ListedSummary, Loading, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StateCursor,
-    StatePage, StateQuery, StateReader, StateStore, StateSummary, StoreError, StoreEvent,
-    StoreFuture, StoreHandles, StoreRecord, StoreReplacement, StoreUpdate, StoredEvent,
-    StoredState, SummaryFilter, SummaryUpdate,
+    BriefFilter, BriefState, ChildPlace, ChildScopes, Colocation, Committed, EventCursor, EventHit,
+    EventHits, EventOrder, EventPage, EventQuery, EventRange, IndexedState, KnownSummary, Lease,
+    ListedState, ListedSummary, Loading, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId,
+    OwnerToken, Settle, StateCommit, StateCursor, StatePage, StateQuery, StateReader, StateStore,
+    StateSummary, StoreError, StoreEvent, StoreFuture, StoreHandles, StoreRecord, StoreReplacement,
+    StoreUpdate, StoredEvent, StoredState, SummaryFilter, SummaryUpdate, preview_text,
+    prompt_preview, prompt_text,
 };
+pub use text::Text;
+pub use wake::{Statements, WakeRider, WakeSummary};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -245,7 +249,10 @@ impl std::fmt::Display for Error {
                 write!(formatter, "durability payload is invalid JSON: {value}")
             }
             Self::MissingPayload { part, key, of } => {
-                write!(formatter, "invalid durability state: missing payload {part} {key}")?;
+                write!(
+                    formatter,
+                    "invalid durability state: missing payload {part} {key}"
+                )?;
                 match of {
                     Some(of) => write!(formatter, " of {of}"),
                     None => Ok(()),

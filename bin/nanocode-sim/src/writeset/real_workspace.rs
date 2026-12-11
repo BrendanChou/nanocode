@@ -754,7 +754,7 @@ fn submission(turn: u64) -> Submission {
         request_id: request_id(turn),
         prompt: nanocode::backend::Prompt::new(prompt(turn)),
         hand: None,
-        metadata: crate::threadscope::raw(&json!({})),
+        metadata: serde_json::value::to_raw_value(&json!({})).expect("json"),
     }
 }
 

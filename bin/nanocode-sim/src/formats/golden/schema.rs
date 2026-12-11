@@ -9,7 +9,7 @@ use nanocode_durability_core::{
 use nanocode_mcp_events::SqlMcpStore;
 use nanocode_sync::block_on;
 use nanocode_tool_runtime::remote::accept::SqlRequests;
-use nanocode_turnlog::{SqlLog, WakeIndex, parted::SqlParts};
+use nanocode_turnlog::{SqlLog, parted::SqlParts};
 
 use super::Family;
 
@@ -33,7 +33,6 @@ fn schemas() -> Vec<Schema> {
         SqlStore::<dyn Sql>::SCHEMA,
         SqlLog::<dyn Sql>::SCHEMA,
         SqlParts::<dyn Sql>::SCHEMA,
-        WakeIndex::<dyn Sql>::SCHEMA,
         nanocode_workspace_fs::SqlStore::SCHEMA,
         nanocode_scope::SqlCheckpoints::<dyn Sql>::SCHEMA,
         SqlRequests::SCHEMA,

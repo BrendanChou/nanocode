@@ -28,7 +28,7 @@ use nanocode::{
 use nanocode_agent::GateLog;
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_turnlog::EffectClass;
+use nanocode_tool_host::effects::EffectClass;
 use nanocode_backend_codex::{client, sim::Mutation as CodexMutation};
 use nanocode_http::sim::Mutation as HttpMutation;
 use nanocode_subagents::sim::Mutation as SubagentsMutation;

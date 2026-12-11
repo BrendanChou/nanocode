@@ -26,7 +26,6 @@ use nanocode_durability_core::{
     StoreError, StoreFuture,
 };
 use nanocode_sync::{Atom, Budget, StreamExt};
-use nanocode_turnlog::sim::Mutation as LogMutation;
 use serde_json::{Value, json};
 
 use crate::{
@@ -441,7 +440,6 @@ struct Options {
     step_transient: bool,
     budget_overrun: bool,
     claude: ClaudeMutation,
-    turnlog: LogMutation,
     stop_on_breach: bool,
     watched: &'static [&'static str],
     verbose: bool,
@@ -477,7 +475,6 @@ impl Options {
             step_transient: false,
             budget_overrun: false,
             claude: ClaudeMutation::None,
-            turnlog: LogMutation::None,
             stop_on_breach: false,
             watched: &[],
             verbose: false,
@@ -538,7 +535,6 @@ impl Options {
         self.step_transient = mutation == MemoryMutation::StepTransientAlloc;
         self.budget_overrun = mutation == MemoryMutation::BudgetOverrun;
         self.claude = mutation.claude();
-        self.turnlog = mutation.turnlog();
         self.gemini_copies = mutation == MemoryMutation::ContentsCopied;
         self.mutation = mutation;
         assert!(
@@ -741,15 +737,11 @@ pub enum MemoryMutation {
     None,
     StepTransientAlloc,
     BudgetOverrun,
-    FactsResident,
     FirstTurnRehydrates,
     BufferRequestBody,
     ContentsCopied,
     ResumableReadsHistory,
     CommittedKeysOwned,
-    ShelvedKeysWhole,
-    EstimatePerCommitPages,
-    DeclineKeepsCommitSize,
     AdmittedRunsUnjoined,
     GatesInputCopied,
     WireTypedKept,
@@ -757,19 +749,15 @@ pub enum MemoryMutation {
 }
 
 impl MemoryMutation {
-    const ALL: [Self; 16] = [
+    const ALL: [Self; 12] = [
         Self::None,
         Self::StepTransientAlloc,
         Self::BudgetOverrun,
-        Self::FactsResident,
         Self::FirstTurnRehydrates,
         Self::BufferRequestBody,
         Self::ContentsCopied,
         Self::ResumableReadsHistory,
         Self::CommittedKeysOwned,
-        Self::ShelvedKeysWhole,
-        Self::EstimatePerCommitPages,
-        Self::DeclineKeepsCommitSize,
         Self::AdmittedRunsUnjoined,
         Self::GatesInputCopied,
         Self::WireTypedKept,
@@ -787,15 +775,11 @@ impl MemoryMutation {
             Self::None => "none",
             Self::StepTransientAlloc => STEP_TRANSIENT_ALLOC,
             Self::BudgetOverrun => "budget_overrun",
-            Self::FactsResident => "facts_resident",
             Self::FirstTurnRehydrates => "first_turn_rehydrates",
             Self::BufferRequestBody => "buffer_request_body",
             Self::ContentsCopied => CONTENTS_COPIED,
             Self::ResumableReadsHistory => "resumable_reads_history",
             Self::CommittedKeysOwned => "committed_keys_owned",
-            Self::ShelvedKeysWhole => "shelved_keys_whole",
-            Self::EstimatePerCommitPages => "estimate_per_commit_pages",
-            Self::DeclineKeepsCommitSize => "decline_keeps_commit_size",
             Self::AdmittedRunsUnjoined => "admitted_runs_unjoined",
             Self::GatesInputCopied => "gates_input_copied",
             Self::WireTypedKept => "wire_typed_kept",
@@ -816,13 +800,10 @@ impl MemoryMutation {
             Self::None => peaked || referring || gates_reopen,
             Self::StepTransientAlloc => peaked,
             Self::BudgetOverrun => entry.case.budget.is_some() && entry.gated(),
-            Self::FactsResident | Self::FirstTurnRehydrates => {
+            Self::FirstTurnRehydrates => {
                 entry.case.reopen.is_some() && entry.gated() && entry.combo != "claude/cold"
             }
-            Self::CommittedKeysOwned | Self::ShelvedKeysWhole => entry.case.slope.is_some(),
-            Self::EstimatePerCommitPages | Self::DeclineKeepsCommitSize => {
-                entry.case.reopen.is_some() && entry.gated()
-            }
+            Self::CommittedKeysOwned => entry.case.slope.is_some(),
             Self::BufferRequestBody => {
                 entry.case.budget.is_some() && entry.peak.is_some() && entry.gated()
             }
@@ -857,12 +838,9 @@ impl MemoryMutation {
     const fn longest(self) -> bool {
         matches!(
             self,
-            Self::FactsResident
-                | Self::FirstTurnRehydrates
+            Self::FirstTurnRehydrates
                 | Self::AdmittedRunsUnjoined
-                | Self::EstimatePerCommitPages
-                | Self::DeclineKeepsCommitSize
-        )
+                )
     }
 
     const fn watched(self) -> &'static [&'static str] {
@@ -872,16 +850,13 @@ impl MemoryMutation {
             | Self::ContentsCopied => &[],
             Self::WireTypedKept => &["PEAK", "REOPEN", "RETAINED"],
             Self::BudgetOverrun => &["BUDGET"],
-            Self::FactsResident
-            | Self::FirstTurnRehydrates => {
+            Self::FirstTurnRehydrates => {
                 &["REOPEN", "FLAT", "BUDGET"]
             }
-            Self::EstimatePerCommitPages
-            | Self::DeclineKeepsCommitSize => &["TAIL"],
             Self::BufferRequestBody
             | Self::AdmittedRunsUnjoined
             | Self::GatesInputCopied => &["PEAK"],
-            Self::CommittedKeysOwned | Self::ShelvedKeysWhole => &["SLOPE"],
+            Self::CommittedKeysOwned => &["SLOPE"],
             Self::ResumableReadsHistory => &["TRANSIENT", "PEAK"],
             Self::SharedPrefixCacheKey => &["CACHE_KEY"],
         }
@@ -892,13 +867,9 @@ impl MemoryMutation {
             Self::None
             | Self::StepTransientAlloc
             | Self::BudgetOverrun
-            | Self::FactsResident
             | Self::ContentsCopied
             | Self::ResumableReadsHistory
             | Self::CommittedKeysOwned
-            | Self::ShelvedKeysWhole
-            | Self::EstimatePerCommitPages
-            | Self::DeclineKeepsCommitSize
             | Self::GatesInputCopied => ClaudeMutation::None,
             Self::FirstTurnRehydrates => {
                 ClaudeMutation::FirstTurnRehydratesConversation
@@ -907,26 +878,6 @@ impl MemoryMutation {
             Self::AdmittedRunsUnjoined => ClaudeMutation::AdmittedRunsUnjoined,
             Self::WireTypedKept => ClaudeMutation::WireTypedKept,
             Self::SharedPrefixCacheKey => ClaudeMutation::None,
-        }
-    }
-
-    const fn turnlog(self) -> LogMutation {
-        match self {
-            Self::FactsResident => LogMutation::FactsResident,
-            Self::EstimatePerCommitPages => LogMutation::EstimatePerCommitPages,
-            Self::DeclineKeepsCommitSize => LogMutation::DeclineKeepsCommitSize,
-            Self::None
-            | Self::FirstTurnRehydrates
-            | Self::StepTransientAlloc
-            | Self::BudgetOverrun
-            | Self::BufferRequestBody
-            | Self::ContentsCopied
-            | Self::ResumableReadsHistory
-            | Self::AdmittedRunsUnjoined
-            | Self::CommittedKeysOwned
-            | Self::GatesInputCopied => LogMutation::None,
-            Self::ShelvedKeysWhole => LogMutation::ShelvedKeysWhole,
-            Self::WireTypedKept | Self::SharedPrefixCacheKey => LogMutation::None,
         }
     }
 
@@ -1437,7 +1388,6 @@ async fn session(
             && options.reopen == Some(33_554_432)
             && !options.released,
     );
-    nanocode_turnlog::sim::mutate(options.turnlog);
     nanocode_durability::sim::mutate(options.mutation.durability());
     nanocode_durability_core::sim::mutate(options.mutation.durability_core());
     nanocode_gates::sim::mutate(options.mutation.gates());
@@ -1448,17 +1398,14 @@ async fn session(
     if options.gemini_copies {
         nanocode_backend_antigravity::sim::mutate(GeminiMutation::ContentsCopied);
     }
-    nanocode_turnlog::sim::release_blob_runs(options.blob_runs);
     let disk = Disk::create(backend.name, mode.name)?;
     let outcome = run(backend, mode, options, &disk, peak).await;
     let written = disk.digest();
     disk.remove();
     release_formats(false, false);
-    nanocode_turnlog::sim::release_blob_runs(false);
     nanocode::claude::sim::mutate(ClaudeMutation::None);
     nanocode_backend_codex::sim::mutate(nanocode_backend_codex::sim::Mutation::None);
     nanocode::claude::sim::verify_request_bodies(false);
-    nanocode_turnlog::sim::mutate(LogMutation::None);
     nanocode_durability::sim::mutate(DurabilityMutation::None);
     nanocode_durability_core::sim::mutate(nanocode_durability_core::sim::Mutation::None);
     nanocode_gates::sim::mutate(nanocode_gates::sim::Mutation::None);
@@ -1470,8 +1417,6 @@ async fn session(
 
 fn release_formats(released: bool, budgeted: bool) {
     nanocode::claude::sim::release_formats(released || budgeted);
-    nanocode_turnlog::sim::release_model_out_refs(released || budgeted);
-    nanocode_turnlog::sim::release_paged_root(released);
 }
 
 struct Stores {
@@ -1584,7 +1529,6 @@ async fn run(
             Reopen::Marks
         ));
     let mut agent = Some((backend.spawn)(&runtime, mode.durable).await?);
-    let _ = nanocode_turnlog::sim::tail_past();
     for turn in 0..total {
         let start = Heap::reset_peak();
         let held = if marks.contains(&turn) {
@@ -1600,7 +1544,6 @@ async fn run(
         report.keep_tasks_max = report
             .keep_tasks_max
             .max(nanocode::claude::sim::keep_tasks().saturating_sub(keep_tasks));
-        report.tail_past = report.tail_past.max(nanocode_turnlog::sim::tail_past());
         let end = Heap::count();
         let retained = end.live.saturating_sub(baseline);
         let transient = end.peak.saturating_sub(start.max(end.live).max(held));

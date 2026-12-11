@@ -3,7 +3,7 @@ use std::sync::Arc;
 use nanocode_durability::StoreError;
 use nanocode_gatelog::{AtRisk, Codec, Dictionary, LEVEL_MIN, Level, Session, ThinkingRetention};
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
-use nanocode_turnlog::{EffectClass, Effects};
+use nanocode_tool_host::effects::{EffectClass, Effects};
 
 const RESENT_TURNS: u64 = 1;
 

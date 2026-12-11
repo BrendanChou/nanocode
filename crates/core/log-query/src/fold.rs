@@ -1,10 +1,5 @@
-use crate::{LogQueryError, sim};
-use nanocode_durability_core::{
-    Fact, Marker, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
-};
-use nanocode_turnlog::{Outcome, PartKind, Record, Status};
+use crate::sim;
 use serde::{Deserialize, Serialize};
-use serde_json::value::RawValue;
 use std::collections::BTreeMap;
 
 pub const MAX_TEXT_BYTES: usize = 65_536;
@@ -306,409 +301,6 @@ impl ProjectedBatch {
     }
 }
 
-pub fn fold_stored_rows(
-    scope: &str,
-    stored: &[(u64, String)],
-    classifier: &dyn ScopeClassifier,
-    batch: &mut ProjectedBatch,
-) -> Result<(), LogQueryError> {
-    let decoded = nanocode_turnlog::legacy_read::rows(stored)?;
-    for row in &decoded {
-        let records = row.records()?;
-        fold_records(scope, row.seq, &records, classifier, batch);
-    }
-    Ok(())
-}
-
-pub fn fold_records(
-    scope: &str,
-    seq: u64,
-    records: &[Record],
-    classifier: &dyn ScopeClassifier,
-    batch: &mut ProjectedBatch,
-) {
-    let seq_i64 = i64::try_from(seq).unwrap_or(i64::MAX);
-    let mut ordinal = 0i32;
-    let mut latest_at = 0i64;
-    for record in records {
-        if let Record::Event { at, .. } = record {
-            latest_at = latest_at.max(i64::try_from(*at).unwrap_or(i64::MAX));
-        }
-        if let Record::Fact {
-            fact: Fact::Decision(nanocode_durability_core::Decision::Time { unix_millis }),
-            ..
-        } = record
-        {
-            latest_at = latest_at.max(i64::try_from(*unix_millis).unwrap_or(i64::MAX));
-        }
-    }
-    batch.record_scope(scope, classifier.classify(scope), latest_at);
-    batch.touch_session(scope, latest_at);
-    for record in records {
-        if fold_one(scope, seq_i64, ordinal, latest_at, record, batch) {
-            ordinal = ordinal.saturating_add(1);
-        }
-    }
-}
-
-fn fold_one(
-    scope: &str,
-    seq: i64,
-    ordinal: i32,
-    at_ms: i64,
-    record: &Record,
-    batch: &mut ProjectedBatch,
-) -> bool {
-    match record {
-        Record::Admitted {
-            prompt,
-            metadata,
-            turn,
-            ..
-        } => {
-            let text = extract_text(prompt);
-            let actor = extract_field(metadata, "actor");
-            let t = batch.touch_turn(scope, turn, seq, at_ms);
-            if !text.is_empty() {
-                t.prompt = text.clone();
-            }
-            if !actor.is_empty() {
-                t.actor = actor;
-            }
-            if t.status.is_empty() {
-                t.status = "admitted".to_owned();
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: turn.clone(),
-                kind: "admitted".to_owned(),
-                text,
-                payload: bounded(prompt.get(), MAX_PAYLOAD_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Status { status, turn } => {
-            fold_status(scope, seq, ordinal, at_ms, turn, status, batch)
-        }
-        Record::Call {
-            call_id,
-            input,
-            tool,
-            turn,
-            ..
-        }
-        | Record::Intended {
-            call_id,
-            input,
-            tool,
-            turn,
-            ..
-        } => {
-            let turn_id = turn.clone().unwrap_or_default();
-            if !turn_id.is_empty() {
-                batch.touch_turn(scope, &turn_id, seq, at_ms);
-            }
-            let text = extract_text(input);
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id,
-                kind: "tool_call".to_owned(),
-                tool: tool.clone(),
-                call_id: call_id.clone(),
-                text,
-                payload: bounded(input.get(), MAX_PAYLOAD_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Result { call_id, output } => {
-            let text = extract_text(output);
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                kind: "tool_result".to_owned(),
-                call_id: call_id.clone(),
-                text,
-                payload: bounded(output.get(), MAX_PAYLOAD_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Model { response, turn } => {
-            let text = extract_text(response);
-            let t = batch.touch_turn(scope, turn, seq, at_ms);
-            if !text.is_empty() {
-                append_bounded(&mut t.response, &text, MAX_TEXT_BYTES);
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: turn.clone(),
-                kind: "model".to_owned(),
-                text,
-                payload: bounded(response.get(), MAX_PAYLOAD_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Part {
-            kind, text, turn, ..
-        } => {
-            if matches!(kind, PartKind::Text) && !text.is_empty() {
-                let t = batch.touch_turn(scope, turn, seq, at_ms);
-                append_bounded(&mut t.response, text, MAX_TEXT_BYTES);
-            }
-            let kind_label = match kind {
-                PartKind::Input => "part_input",
-                PartKind::Signature => "part_signature",
-                PartKind::Text => "part_text",
-                PartKind::Thinking => "part_thinking",
-            };
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: turn.clone(),
-                kind: kind_label.to_owned(),
-                text: bounded(text, MAX_TEXT_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Event {
-            at, event, turn, ..
-        } => {
-            let event_at = i64::try_from(*at).unwrap_or(i64::MAX);
-            let turn_id = turn.clone().unwrap_or_default();
-            if !turn_id.is_empty() {
-                batch.touch_turn(scope, &turn_id, seq, event_at);
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id,
-                kind: "event".to_owned(),
-                text: extract_text(event),
-                payload: bounded(event.get(), MAX_PAYLOAD_BYTES),
-                at_ms: event_at,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Cell { update, .. } => {
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                kind: "cell".to_owned(),
-                text: extract_text(update),
-                payload: bounded(update.get(), MAX_PAYLOAD_BYTES),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Record::Fact { fact, .. } => fold_fact(scope, seq, ordinal, at_ms, fact, batch),
-        _ => false,
-    }
-}
-
-fn fold_status(
-    scope: &str,
-    seq: i64,
-    ordinal: i32,
-    at_ms: i64,
-    turn: &str,
-    status: &Status,
-    batch: &mut ProjectedBatch,
-) -> bool {
-    let (label, outcome, text) = match status {
-        Status::Running => ("running", "", String::new()),
-        Status::Cancelling => ("cancelling", "", String::new()),
-        Status::Interrupted { note } => ("interrupted", "", bounded(note, MAX_TEXT_BYTES)),
-        Status::Retrying { error, .. } => ("retrying", "", bounded(error, MAX_TEXT_BYTES)),
-        Status::Replaced { prompt, .. } => ("replaced", "", extract_text(prompt)),
-        Status::Finished {
-            outcome, result, ..
-        } => {
-            let out = match outcome {
-                Outcome::Completed => "completed",
-                Outcome::Cancelled => "cancelled",
-                Outcome::Failed => "failed",
-            };
-            ("finished", out, extract_text(result))
-        }
-    };
-    let t = batch.touch_turn(scope, turn, seq, at_ms);
-    t.status = label.to_owned();
-    if !outcome.is_empty() {
-        t.outcome = outcome.to_owned();
-        if at_ms > 0 {
-            t.ended_at_ms = at_ms;
-        }
-        if !text.is_empty() && t.response.is_empty() {
-            t.response = text.clone();
-        }
-    }
-    batch.push_event(EventRow {
-        scope: scope.to_owned(),
-        seq,
-        ordinal,
-        turn_id: turn.to_owned(),
-        kind: "status".to_owned(),
-        status: label.to_owned(),
-        text,
-        at_ms,
-        ..EventRow::default()
-    });
-    true
-}
-
-fn fold_fact(
-    scope: &str,
-    seq: i64,
-    ordinal: i32,
-    at_ms: i64,
-    fact: &StoredFact,
-    batch: &mut ProjectedBatch,
-) -> bool {
-    match fact {
-        Fact::Input(input) => {
-            let (text, payload) = value_parts(&input.value);
-            let t = batch.touch_turn(scope, &input.turn, seq, at_ms);
-            if !text.is_empty() {
-                t.prompt = text.clone();
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: input.turn.clone(),
-                kind: "fact_input".to_owned(),
-                text,
-                payload,
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Fact::ModelOut(out) => {
-            let (text, payload) = value_parts(&out.response);
-            let t = batch.touch_turn(scope, &out.turn, seq, at_ms);
-            if !text.is_empty() {
-                append_bounded(&mut t.response, &text, MAX_TEXT_BYTES);
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: out.turn.clone(),
-                kind: "fact_model".to_owned(),
-                text,
-                payload,
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Fact::Intent(intent) => {
-            let turn_id = intent.turn.clone().unwrap_or_default();
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id,
-                kind: "tool_call".to_owned(),
-                tool: intent.tool.clone(),
-                call_id: intent.call_id.clone(),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Fact::EffectResult(result) => {
-            let (text, payload) = value_parts(&result.output);
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                kind: "tool_result".to_owned(),
-                call_id: result.call_id.clone(),
-                text,
-                payload,
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        Fact::Decision(nanocode_durability_core::Decision::Route { model }) => {
-            let session = batch.touch_session(scope, at_ms);
-            session.model = model.clone();
-            false
-        }
-        Fact::Marker(Marker::Status { turn, status }) => {
-            let (label, outcome) = match status {
-                TurnStatus::Running => ("running", ""),
-                TurnStatus::Cancelling => ("cancelling", ""),
-                TurnStatus::Interrupted { .. } => ("interrupted", ""),
-                TurnStatus::Retrying { .. } => ("retrying", ""),
-                TurnStatus::Finished { outcome, .. } => (
-                    "finished",
-                    match outcome {
-                        FactOutcome::Completed => "completed",
-                        FactOutcome::Cancelled => "cancelled",
-                        FactOutcome::Failed => "failed",
-                    },
-                ),
-            };
-            let t = batch.touch_turn(scope, turn, seq, at_ms);
-            t.status = label.to_owned();
-            if !outcome.is_empty() {
-                t.outcome = outcome.to_owned();
-                if at_ms > 0 {
-                    t.ended_at_ms = at_ms;
-                }
-            }
-            batch.push_event(EventRow {
-                scope: scope.to_owned(),
-                seq,
-                ordinal,
-                turn_id: turn.clone(),
-                kind: "status".to_owned(),
-                status: label.to_owned(),
-                at_ms,
-                ..EventRow::default()
-            });
-            true
-        }
-        _ => false,
-    }
-}
-
-fn value_parts(value: &Value) -> (String, String) {
-    match value {
-        Value::Inline(raw) => (extract_text(raw), bounded(raw.get(), MAX_PAYLOAD_BYTES)),
-        Value::Blob(_) => (String::new(), String::new()),
-    }
-}
-
-fn extract_text(raw: &RawValue) -> String {
-    text_of(raw.get())
-}
-
 const TEXT_KEYS: [&str; 7] = [
     "text",
     "content",
@@ -789,7 +381,10 @@ impl<'de> serde::de::Visitor<'de> for TextVisitor<'_> {
     fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
         let mut slots: [Option<String>; 7] = Default::default();
         while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if let Some(pos) = TEXT_KEYS.iter().position(|candidate| *candidate == key.as_ref()) {
+            if let Some(pos) = TEXT_KEYS
+                .iter()
+                .position(|candidate| *candidate == key.as_ref())
+            {
                 let mut piece = String::new();
                 map.next_value_seed(TextSeed { out: &mut piece })?;
                 slots[pos] = Some(piece);
@@ -815,16 +410,13 @@ pub fn text_of(json: &str) -> String {
     }
     let mut out = String::new();
     let mut deserializer = serde_json::Deserializer::from_str(trimmed);
-    if serde::de::DeserializeSeed::deserialize(TextSeed { out: &mut out }, &mut deserializer).is_ok()
+    if serde::de::DeserializeSeed::deserialize(TextSeed { out: &mut out }, &mut deserializer)
+        .is_ok()
         && deserializer.end().is_ok()
     {
         return out;
     }
     bounded(json, MAX_TEXT_BYTES)
-}
-
-fn extract_field(raw: &RawValue, field: &str) -> String {
-    field_of(raw.get(), field)
 }
 
 struct FieldVisitor<'a> {
@@ -850,7 +442,10 @@ impl<'de> serde::de::Visitor<'de> for FieldVisitor<'_> {
                         f.write_str("string or ignored")
                     }
 
-                    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Option<String>, E> {
+                    fn visit_str<E: serde::de::Error>(
+                        self,
+                        value: &str,
+                    ) -> Result<Option<String>, E> {
                         Ok(Some(bounded(value, 256)))
                     }
 
@@ -878,20 +473,32 @@ impl<'de> serde::de::Visitor<'de> for FieldVisitor<'_> {
                         Ok(None)
                     }
 
-                    fn visit_seq<S: serde::de::SeqAccess<'de>>(self, mut seq: S) -> Result<Option<String>, S::Error> {
+                    fn visit_seq<S: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut seq: S,
+                    ) -> Result<Option<String>, S::Error> {
                         while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
                         Ok(None)
                     }
 
-                    fn visit_map<M: serde::de::MapAccess<'de>>(self, mut m: M) -> Result<Option<String>, M::Error> {
-                        while m.next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?.is_some() {}
+                    fn visit_map<M: serde::de::MapAccess<'de>>(
+                        self,
+                        mut m: M,
+                    ) -> Result<Option<String>, M::Error> {
+                        while m
+                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                            .is_some()
+                        {}
                         Ok(None)
                     }
                 }
                 struct Seed;
                 impl<'de> serde::de::DeserializeSeed<'de> for Seed {
                     type Value = Option<String>;
-                    fn deserialize<D: serde::de::Deserializer<'de>>(self, d: D) -> Result<Option<String>, D::Error> {
+                    fn deserialize<D: serde::de::Deserializer<'de>>(
+                        self,
+                        d: D,
+                    ) -> Result<Option<String>, D::Error> {
                         d.deserialize_any(StrOrIgnore)
                     }
                 }

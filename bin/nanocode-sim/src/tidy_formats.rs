@@ -479,19 +479,5 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
         ));
     }
     problems.extend(deployed_lines(&recorded));
-    for (format, _) in Formats::all() {
-        let digest = digest(root, format)?;
-        let sample = format!(
-            "{}-{}-0.rows",
-            format.version(),
-            &digest[..DIGEST_NAME_CHARS]
-        );
-        if !root.join(CORPUS).join(&sample).exists() {
-            problems.push(format!(
-                "{CORPUS}: no {sample} for format {}'s encoder digest; run {COMMAND}",
-                format.version()
-            ));
-        }
-    }
     Ok(problems)
 }

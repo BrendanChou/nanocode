@@ -395,8 +395,8 @@ async fn both<A, B>(left: impl Future<Output = A>, right: impl Future<Output = B
 
 struct NoEffects;
 impl nanocode_gates::Tools for NoEffects {
-    fn effect(&self, _tool: &str) -> nanocode_turnlog::EffectClass {
-        nanocode_turnlog::EffectClass::External
+    fn effect(&self, _tool: &str) -> nanocode_tool_host::effects::EffectClass {
+        nanocode_tool_host::effects::EffectClass::External
     }
 }
 

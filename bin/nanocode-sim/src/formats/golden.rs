@@ -1,11 +1,8 @@
 mod antigravity;
-mod claude;
-mod code_calls;
 mod fold_cold;
 mod gatelog;
 
 pub(crate) use gatelog::{log_gates, shard_gates};
-mod layouts;
 mod schema;
 mod session;
 mod state;
@@ -37,17 +34,12 @@ pub(super) struct Family {
     pub read: fn(&str, &[u8]) -> Result<String, String>,
 }
 
-const FAMILIES: [Family; 13] = [
+const FAMILIES: [Family; 8] = [
     state::FAMILY,
-    layouts::FAMILY,
     session::FAMILY,
     antigravity::FAMILY,
     schema::FAMILY,
-    claude::FAMILY,
-    claude::REFS,
     fold_cold::FAMILY,
-    code_calls::FAMILY,
-    code_calls::REOPENED,
     gatelog::FAMILY,
     gatelog::LOG,
     gatelog::SHARD,
@@ -96,7 +88,6 @@ fn frozen(directory: &Path, stem: &str, suffix: &str) -> Result<Vec<u8>, String>
 }
 
 pub(super) fn check(root: &Path, stats: &mut FormatsStats) -> Result<(), String> {
-    code_calls::same_build()?;
     let directory = directory(root);
     let mut listed = BTreeSet::new();
     for family in &FAMILIES {

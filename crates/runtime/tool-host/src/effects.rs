@@ -4,7 +4,7 @@ pub use nanocode_code_mode::remote::{Carried, RemoteBarrier};
 use nanocode_sync::OnceCell;
 use nanocode_tool_contracts::{CellGate, ToolCallFuture};
 use nanocode_tools::{EffectKey, ToolContext, ToolInput, ToolOutput};
-pub use nanocode_turnlog::EffectClass;
+pub use nanocode_types_core::turn_types::{EffectClass, Effects};
 
 use crate::embedded::HostFuture;
 
@@ -135,8 +135,7 @@ impl Deferred {
         context: ToolContext<'_>,
         source: &str,
     ) -> Option<Arc<Self>> {
-        if context.cell_gate().is_some()
-            || crate::sim::mutated(crate::sim::Mutation::CellsUngated)
+        if context.cell_gate().is_some() || crate::sim::mutated(crate::sim::Mutation::CellsUngated)
         {
             return None;
         }

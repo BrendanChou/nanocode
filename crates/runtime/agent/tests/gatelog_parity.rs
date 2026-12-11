@@ -19,7 +19,7 @@ use nanocode_gates::{
     Extract, Extracted, GateConfig, GateFactLog, GateFacts, Intended, Policy, SharedGates,
     Tools, Window,
 };
-use nanocode_turnlog::EffectClass;
+use nanocode_tool_host::effects::EffectClass;
 use serde_json::{Map, json, value::RawValue};
 
 // ─── Minimal implementations ────────────────────────────────────

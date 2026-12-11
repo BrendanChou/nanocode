@@ -21,7 +21,6 @@ nanocode-platform.workspace = true
 nanocode-sync.workspace = true
 nanocode-tool-host.workspace = true
 nanocode-tools.workspace = true
-nanocode-turnlog.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 

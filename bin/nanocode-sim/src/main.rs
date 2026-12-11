@@ -1,12 +1,7 @@
-mod admission;
-mod admitbackfill;
-mod admitturns;
 mod agents;
 #[cfg(unix)]
 mod alloc;
 mod antigravitydurable;
-mod append;
-mod backendfacts;
 mod board;
 mod board_brief;
 mod board_shards;
@@ -16,10 +11,8 @@ mod boardagents;
 #[cfg(unix)]
 mod capture;
 mod cellcalls;
-mod cells;
 mod children;
 mod claudefacts;
-mod codexfacts;
 mod controlplane;
 mod cost;
 mod credential_pool;
@@ -34,11 +27,7 @@ mod durable;
 mod egress;
 mod executor;
 mod external;
-mod facts;
-mod factscopes;
-mod factsreads;
 mod faults;
-mod flips;
 mod formats;
 mod gatecells;
 mod gatelog_sim;
@@ -47,17 +36,13 @@ mod gatetools;
 mod gcunwind;
 mod gitremote;
 mod handauto;
-mod handover;
 mod handrouter;
-mod hands;
 mod harness_bisect;
 mod heldawait;
-mod holds;
 mod host;
 mod hostinterrupt;
 mod httpd;
 mod httpserver;
-mod imports;
 mod inboxstress;
 mod interpdrop;
 mod lease;
@@ -71,23 +56,17 @@ mod machines;
 mod maxtokens;
 mod mcp_events;
 mod memory;
-mod migrated;
 mod mpp;
 mod nestedmeta;
 mod network;
-mod onelog;
-mod pageparity;
 mod partitions;
 mod pgpool;
 mod plog;
 mod refusals;
 mod repocache;
 mod requestclose;
-mod resident;
-mod retention;
 mod rng;
 mod scale;
-mod scans;
 mod scope;
 mod scripted;
 mod secrets;
@@ -99,9 +78,7 @@ mod shellstop;
 mod silent_failures;
 mod slog;
 mod socket;
-mod spawnburst;
 mod sqlstore;
-mod stall;
 mod steercarry;
 mod steerorder;
 mod steerpreempt;
@@ -109,23 +86,6 @@ mod steerread;
 mod streams;
 mod sync;
 mod tasks;
-mod threadcompat;
-mod threadexport;
-mod threadgrowth;
-mod threadholds;
-mod threadjournals;
-mod threadlegacy;
-mod threadopens;
-mod threadover;
-mod threadprobes;
-mod threadscope;
-mod threadsessions;
-mod threadstamps;
-mod threadstore;
-mod threadtail;
-mod threadturns;
-mod threadwakes;
-mod threadwarm;
 mod tidy;
 mod tidy_formats;
 mod tidy_meter;
@@ -133,10 +93,7 @@ mod tidy_probes;
 mod tidy_stamps;
 mod tidy_switches;
 mod tidy_wiring;
-mod trials;
-mod turnlog;
 mod turns;
-mod wakes;
 mod websocket;
 mod whole;
 mod audit_parity;
@@ -155,11 +112,8 @@ mod writeset;
 use std::{collections::BTreeMap, ops::Range, process::ExitCode};
 
 use crate::{
-    admission::{AdmissionMutation, AdmissionStats},
     agents::{AgentStats, AgentsMutation},
     antigravitydurable::{AntigravityMutation, AntigravityStats},
-    append::{AppendMutation, AppendStats},
-    backendfacts::BackendFactsMutation,
     board::{BoardMutation, BoardStats},
     board_brief::{BriefMutation as BoardBriefMutation, BriefStats as BoardBriefStats},
     board_shards::{ShardsMutation, ShardsStats},
@@ -173,21 +127,16 @@ use crate::{
     dispatcher::{DispatcherMutation, DispatcherStats},
     dlog::{LiveSeqs, Protections},
     durable::{DurableMutation, DurableStats},
-    facts::FactsMutation,
-    flips::{FlipsMutation, FlipsStats},
     formats::{FormatsMutation, FormatsStats},
     gcunwind::{GcUnwindMutation, GcUnwindStats},
     gitremote::{GitRemoteMutation, GitRemoteStats},
     handauto::{HandAutoMutation, HandAutoStats},
     handrouter::{HandRouterMutation, HandRouterStats},
-    hands::{HandsMutation, HandsStats},
     harness_bisect::{HarnessBisectMutation, HarnessBisectStats},
     heldawait::{HeldAwaitMutation, HeldAwaitStats},
-    holds::{HoldsMutation, HoldsStats},
     hostinterrupt::{HostInterruptMutation, HostInterruptStats},
     httpd::WireMutation,
     httpserver::{HttpServerMutation, HttpServerStats},
-    imports::{ImportsMutation, ImportsStats},
     inboxstress::{InboxStressMutation, InboxStressStats},
     interpdrop::{InterpDropMutation, InterpDropStats},
     lease::{LeaseMutation, LeaseStats},
@@ -196,29 +145,23 @@ use crate::{
     longthread::{LongThreadMutation, LongThreadStats},
     mcp_events::{McpEventsSimMutation, McpEventsStats},
     memory::{MemoryMutation, MemoryStats},
-    migrated::{MigratedMutation, MigratedStats},
     mpp::{MppMutation, MppStats},
     nestedmeta::{NestedMetaMutation, NestedMetaStats},
-    pageparity::{PageParityMutation, PageParityStats},
     partitions::{PartitionsMutation, PartitionsStats},
     pgpool::{PgPoolMutation, PgPoolStats},
     plog::{PlogMutation, PlogStats},
     repocache::{RepoCacheMutation, RepoCacheStats},
     requestclose::{RequestCloseMutation, RequestCloseStats},
-    retention::{RetentionMutation, RetentionStats},
     scale::{ScaleConfig, ScaleLoad, ScaleMutation, ScaleStats},
     scope::{ScopeMutation, ScopeStats},
     secrets::{SecretsMutation, SecretsStats},
     shard_pack::{ShardPackMutation, ShardPackStats},
     slog::{SlogMutation, SlogStats},
-    spawnburst::{SpawnBurstArgs, SpawnBurstStats},
     steercarry::{CarryMutation, CarryStats},
     streams::{StreamsMutation, StreamsStats},
     sync::{SyncMutation, SyncStats},
     tasks::{TasksMutation, TasksStats},
-    threadscope::{ThreadScopeMutation, ThreadScopeStats},
     turns::{Invariant, PolicyKind, TurnMutation, TurnOptions, TurnStats},
-    wakes::{WakesMutation, WakesStats},
     websocket::{WebSocketMutation, WebSocketStats},
     whole::{ChildMode, JournalMutation, StoreKind, WholeOptions, WholeStats, WireKind},
     audit_parity::{AuditParityMutation, AuditParityStats},
@@ -254,13 +197,10 @@ enum Scenario {
     Mpp,
     Sync,
     Streams,
-    Hands,
     CellCalls,
     Live,
     LogQuery,
-    PageParity,
     LongThread,
-    Retention,
     RequestClose,
     HostInterrupt,
     SteerCarry,
@@ -274,10 +214,6 @@ enum Scenario {
     Cost,
     Plog,
     Secrets,
-    Wakes,
-    Imports,
-    Facts,
-    BackendFacts,
     BoardShards,
     HandRouter,
     WorkspaceHost,
@@ -301,17 +237,10 @@ enum Scenario {
     InterpDrop,
     CredentialPool,
     HeldAwait,
-    Holds,
     Slog,
-    Append,
-    SpawnBurst,
-    Migrated,
     WriteSet,
     Scope,
-    ThreadScope,
     PgPool,
-    Flips,
-    Admission,
     AuditParity,
     CrossProviderParity,
     PiParity,
@@ -341,16 +270,13 @@ struct Args {
     mpp: MppMutation,
     sync: SyncMutation,
     streams: StreamsMutation,
-    hands: HandsMutation,
     fleet: usize,
     reopen: bool,
     cancel: bool,
     cell_calls: CellCallsMutation,
     live: LiveMutation,
     log_query: LogQueryMutation,
-    page_parity: PageParityMutation,
     long_thread: LongThreadMutation,
-    retention: RetentionMutation,
     request_close: RequestCloseMutation,
     steer_carry_gatelog: bool,
 
@@ -362,11 +288,7 @@ struct Args {
     cost: CostMutation,
     plog: PlogMutation,
     secrets: SecretsMutation,
-    wakes: WakesMutation,
     mcp_events: McpEventsSimMutation,
-    imports: ImportsMutation,
-    facts: FactsMutation,
-    backend_facts: BackendFactsMutation,
     board_shards: ShardsMutation,
     hand_router: HandRouterMutation,
     workspace_host: WorkspaceHostMutation,
@@ -393,17 +315,10 @@ struct Args {
     interp_drop: InterpDropMutation,
     credential_pool: CredentialPoolMutation,
     held_await: HeldAwaitMutation,
-    holds: HoldsMutation,
     slog: SlogMutation,
-    append: AppendMutation,
-    spawn_burst: SpawnBurstArgs,
-    migrated: MigratedMutation,
     write_set: WriteSetArgs,
     scope: ScopeMutation,
-    thread_scope: ThreadScopeMutation,
     pg_pool: PgPoolMutation,
-    flips: FlipsMutation,
-    admission: AdmissionMutation,
     audit_parity: AuditParityMutation,
     cross_provider_parity: CrossProviderParityMutation,
     pi_parity: PiParityMutation,
@@ -434,11 +349,9 @@ fn usage() -> ExitCode {
        mpp: [--mutation {}]
        sync: [--mutation {}]
        streams: [--mutation {}]
-       hands: [--mutation {}] [--fleet N] [--reopen] [--cancel]
        cell_calls: [--mutation {}]
        live: [--mutation {}] [--trace-dir DIR]
        long_thread: [--mutation {}]
-       retention: [--mutation {}]
        request_close: [--mutation {}]
        host_interrupt: [--mutation {}]
        capture: [--mutation skip_trim|drop_chunk|skip_redact|redact_then_trim]
@@ -448,11 +361,7 @@ fn usage() -> ExitCode {
        cost: [--mutation {}]
        plog: [--mutation {}]
        secrets: [--mutation {}]
-       wakes: [--mutation {}]
        mcp_events: [--mutation {}]
-       imports: [--mutation {}]
-       facts: [--mutation {}]
-       backend_facts: [--mutation {}]
        board_shards: [--mutation {}] | --board-shards-bench [RTT_US [ROW_US [BATCH [PARTITIONS [WRITERS]]]]]
        hand_router: [--mutation {}]
        board_sync: [--mutation {}]
@@ -473,17 +382,10 @@ fn usage() -> ExitCode {
        interp_drop: [--mutation {}]
        credential_pool: [--mutation {}]
        held_await: [--mutation {}]
-       holds: [--mutation {}]
        slog: [--mutation {}]
-       append: [--mutation {}]
-       spawn_burst: [--mutation {}] [--invariant {}] [--known-red] [--wiring served|plain]
-       migrated: [--mutation {}]
        write_set: [--mutation {}] [--store pg|do|do_shard] [--layout mws|current] [--subject model] [--scale TURNS]
        scope: [--mutation {}]
-       thread_scope: [--mutation {}]
        pg_pool: [--mutation {}]
-       flips: [--mutation {}] [--wiring served|routed]
-       admission: [--mutation {}]
        wire_parity: [--mutation {}]
        harness_bisect: [--mutation {}]
        formats: [--mutation {}]
@@ -500,11 +402,9 @@ fn usage() -> ExitCode {
         MppMutation::names(),
         SyncMutation::names(),
         StreamsMutation::names(),
-        HandsMutation::names(),
         CellCallsMutation::names(),
         LiveMutation::names(),
         LongThreadMutation::names(),
-        RetentionMutation::names(),
         requestclose::names(),
         HostInterruptMutation::names(),
         TasksMutation::names(),
@@ -512,11 +412,7 @@ fn usage() -> ExitCode {
         CostMutation::names(),
         plog::names(),
         secrets::names(),
-        wakes::names(),
         mcp_events::names(),
-        imports::names(),
-        facts::names(),
-        backendfacts::names(),
         ShardsMutation::names(),
         HandRouterMutation::names(),
         BoardSyncMutation::names(),
@@ -537,18 +433,10 @@ fn usage() -> ExitCode {
         InterpDropMutation::names(),
         CredentialPoolMutation::names(),
         HeldAwaitMutation::names(),
-        HoldsMutation::names(),
         SlogMutation::names(),
-        AppendMutation::names(),
-        spawnburst::names(),
-        spawnburst::invariants(),
-        MigratedMutation::names(),
         WriteSetMutation::names(),
         ScopeMutation::names(),
-        ThreadScopeMutation::names(),
         PgPoolMutation::names(),
-        FlipsMutation::names(),
-        AdmissionMutation::names(),
         WireParityMutation::names(),
         HarnessBisectMutation::names(),
         FormatsMutation::names(),
@@ -602,16 +490,13 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut mpp = MppMutation::None;
     let mut sync = SyncMutation::None;
     let mut streams = StreamsMutation::None;
-    let mut hands = HandsMutation::None;
     let mut fleet = 1_usize;
     let mut reopen = false;
     let mut cancel = false;
     let mut cell_calls = CellCallsMutation::None;
     let mut live = LiveMutation::None;
     let mut log_query = LogQueryMutation::None;
-    let mut page_parity = PageParityMutation::None;
     let mut long_thread = LongThreadMutation::None;
-    let mut retention = RetentionMutation::None;
     let mut request_close = RequestCloseMutation::None;
     let steer_carry_gatelog = false;
 
@@ -623,11 +508,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut cost = CostMutation::None;
     let mut plog = PlogMutation::None;
     let mut secrets = SecretsMutation::None;
-    let mut wakes = WakesMutation::None;
     let mut mcp_events = McpEventsSimMutation::None;
-    let mut imports = ImportsMutation::None;
-    let mut facts = FactsMutation::None;
-    let mut backend_facts = BackendFactsMutation::None;
     let mut board_shards = ShardsMutation::None;
     let mut hand_router = HandRouterMutation::None;
     let mut workspace_host = WorkspaceHostMutation::None;
@@ -654,17 +535,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
     let mut interp_drop = InterpDropMutation::None;
     let mut credential_pool = CredentialPoolMutation::None;
     let mut held_await = HeldAwaitMutation::None;
-    let mut holds = HoldsMutation::None;
     let mut slog = SlogMutation::None;
-    let mut append = AppendMutation::None;
-    let mut spawn_burst = SpawnBurstArgs::default();
-    let mut migrated = MigratedMutation::None;
     let mut write_set = WriteSetArgs::default();
     let mut scope = ScopeMutation::NONE;
-    let mut thread_scope = ThreadScopeMutation::NONE;
     let mut pg_pool = PgPoolMutation::None;
-    let mut flips = FlipsMutation::None;
-    let mut admission = AdmissionMutation::NONE;
     let mut audit_parity = AuditParityMutation::None;
     let mut cross_provider_parity = CrossProviderParityMutation::None;
     let mut pi_parity = PiParityMutation::None;
@@ -708,8 +582,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
                 }
             }
             "--verbose" => options.verbose = true,
-            "--invariant" => spawn_burst.invariant = Some(spawnburst::invariant(rest.next()?)?),
-            "--known-red" => spawn_burst.known_red = true,
             "--load" => scale.load = ScaleLoad::parse(rest.next()?)?,
             "--nodes" => scale.nodes = scale::parse_nodes(rest.next()?)?,
             "--calm" => turns.calm = true,
@@ -767,13 +639,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "mpp" => Scenario::Mpp,
                     "sync" => Scenario::Sync,
                     "streams" => Scenario::Streams,
-                    "hands" => Scenario::Hands,
                     "cell_calls" => Scenario::CellCalls,
                     "live" => Scenario::Live,
                     "log_query" => Scenario::LogQuery,
-                    "page_parity" => Scenario::PageParity,
                     "long_thread" => Scenario::LongThread,
-                    "retention" => Scenario::Retention,
                     "request_close" => Scenario::RequestClose,
                     "host_interrupt" => Scenario::HostInterrupt,
                     "steer_carry" => Scenario::SteerCarry,
@@ -785,11 +654,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "cost" => Scenario::Cost,
                     "plog" => Scenario::Plog,
                     "secrets" => Scenario::Secrets,
-                    "wakes" => Scenario::Wakes,
                     "mcp_events" => Scenario::McpEvents,
-                    "imports" => Scenario::Imports,
-                    "facts" => Scenario::Facts,
-                    "backend_facts" => Scenario::BackendFacts,
                     "board_shards" => Scenario::BoardShards,
                     "hand_router" => Scenario::HandRouter,
                     "workspace_host" => Scenario::WorkspaceHost,
@@ -813,10 +678,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "interp_drop" => Scenario::InterpDrop,
                     "credential_pool" => Scenario::CredentialPool,
                     "held_await" => Scenario::HeldAwait,
-                    "holds" => Scenario::Holds,
                     "pg_pool" => Scenario::PgPool,
-                    "flips" => Scenario::Flips,
-                    "admission" => Scenario::Admission,
                     "audit_parity" => Scenario::AuditParity,
                     "cross_provider_parity" => Scenario::CrossProviderParity,
                     "pi_parity" => Scenario::PiParity,
@@ -826,12 +688,8 @@ fn parse_args(args: &[String]) -> Option<Args> {
                     "memory" => Scenario::Memory,
                     "shard_pack" => Scenario::ShardPack,
                     "slog" => Scenario::Slog,
-                    "append" => Scenario::Append,
-                    "spawn_burst" => Scenario::SpawnBurst,
-                    "migrated" => Scenario::Migrated,
                     "write_set" => Scenario::WriteSet,
                     "scope" => Scenario::Scope,
-                    "thread_scope" => Scenario::ThreadScope,
                     #[cfg(unix)]
                     "capture" => Scenario::Capture,
                     #[cfg(target_os = "linux")]
@@ -848,7 +706,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
     }
     match (scenario, wiring::Wiring::forced()) {
-        (Scenario::Flips, Some(wiring::Wiring::Plain)) => return None,
         _ => {}
     }
     match (scenario, mutation) {
@@ -866,11 +723,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Mpp, Some(name)) => mpp = MppMutation::parse(name)?,
         (Scenario::Sync, Some(name)) => sync = SyncMutation::parse(name)?,
         (Scenario::Streams, Some(name)) => streams = StreamsMutation::parse(name)?,
-        (Scenario::Hands, Some(name)) => hands = HandsMutation::parse(name)?,
         (Scenario::CellCalls, Some(name)) => cell_calls = CellCallsMutation::parse(name)?,
         (Scenario::Live, Some(name)) => live = LiveMutation::parse(name)?,
         (Scenario::LongThread, Some(name)) => long_thread = LongThreadMutation::parse(name)?,
-        (Scenario::Retention, Some(name)) => retention = RetentionMutation::parse(name)?,
         (Scenario::Executor, Some(name)) => tasks = TasksMutation::parse(name)?,
         (Scenario::RequestClose, Some(name)) => {
             request_close = RequestCloseMutation::parse(name)?;
@@ -889,16 +744,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
         }
         (Scenario::Cost, Some(name)) => cost = CostMutation::parse(name)?,
         (Scenario::LogQuery, Some(name)) => log_query = LogQueryMutation::parse(name)?,
-        (Scenario::PageParity, Some(name)) => page_parity = PageParityMutation::parse(name)?,
         (Scenario::Plog, Some(name)) => plog = PlogMutation::parse(name)?,
         (Scenario::Secrets, Some(name)) => secrets = SecretsMutation::parse(name)?,
-        (Scenario::Wakes, Some(name)) => wakes = WakesMutation::parse(name)?,
         (Scenario::McpEvents, Some(name)) => mcp_events = McpEventsSimMutation::parse(name)?,
-        (Scenario::Imports, Some(name)) => imports = ImportsMutation::parse(name)?,
-        (Scenario::Facts, Some(name)) => facts = FactsMutation::parse(name)?,
-        (Scenario::BackendFacts, Some(name)) => {
-            backend_facts = BackendFactsMutation::parse(name)?;
-        }
         (Scenario::BoardShards, Some(name)) => board_shards = ShardsMutation::parse(name)?,
         (Scenario::HandRouter, Some(name)) => hand_router = HandRouterMutation::parse(name)?,
         (Scenario::Partitions, Some(name)) => partitions = PartitionsMutation::parse(name)?,
@@ -930,16 +778,9 @@ fn parse_args(args: &[String]) -> Option<Args> {
             credential_pool = CredentialPoolMutation::parse(name)?;
         }
         (Scenario::HeldAwait, Some(name)) => held_await = HeldAwaitMutation::parse(name)?,
-        (Scenario::Holds, Some(name)) => holds = HoldsMutation::parse(name)?,
-        (Scenario::Migrated, Some(name)) => migrated = MigratedMutation::parse(name)?,
         (Scenario::WriteSet, Some(name)) => write_set.mutation = WriteSetMutation::parse(name)?,
         (Scenario::Scope, Some(name)) => scope = ScopeMutation::parse(name)?,
-        (Scenario::ThreadScope, Some(name)) => {
-            thread_scope = ThreadScopeMutation::parse(name)?;
-        }
         (Scenario::PgPool, Some(name)) => pg_pool = PgPoolMutation::parse(name)?,
-        (Scenario::Flips, Some(name)) => flips = FlipsMutation::parse(name)?,
-        (Scenario::Admission, Some(name)) => admission = AdmissionMutation::parse(name)?,
         (Scenario::AuditParity, Some(name)) => audit_parity = AuditParityMutation::parse(name)?,
         (Scenario::CrossProviderParity, Some(name)) => {
             cross_provider_parity = CrossProviderParityMutation::parse(name)?;
@@ -953,8 +794,6 @@ fn parse_args(args: &[String]) -> Option<Args> {
         (Scenario::Memory, Some(name)) => memory = MemoryMutation::parse(name)?,
         (Scenario::ShardPack, Some(name)) => shard_pack = ShardPackMutation::parse(name)?,
         (Scenario::Slog, Some(name)) => slog = SlogMutation::parse(name)?,
-        (Scenario::Append, Some(name)) => append = AppendMutation::parse(name)?,
-        (Scenario::SpawnBurst, Some(name)) => spawn_burst.mutation = spawnburst::parse(name)?,
         #[cfg(unix)]
         (Scenario::Capture, Some(name)) => capture = capture::CaptureMutation::parse(name)?,
         #[cfg(not(unix))]
@@ -997,16 +836,13 @@ fn parse_args(args: &[String]) -> Option<Args> {
         mpp,
         sync,
         streams,
-        hands,
         fleet,
         reopen,
         cancel,
         cell_calls,
         live,
         log_query,
-        page_parity,
         long_thread,
-        retention,
         request_close,
         steer_carry_gatelog,
         host_interrupt,
@@ -1017,11 +853,7 @@ fn parse_args(args: &[String]) -> Option<Args> {
         cost,
         plog,
         secrets,
-        wakes,
         mcp_events,
-        imports,
-        facts,
-        backend_facts,
         board_shards,
         hand_router,
         workspace_host,
@@ -1048,17 +880,10 @@ fn parse_args(args: &[String]) -> Option<Args> {
         interp_drop,
         credential_pool,
         held_await,
-        holds,
         slog,
-        append,
-        spawn_burst,
-        migrated,
         write_set,
         scope,
-        thread_scope,
         pg_pool,
-        flips,
-        admission,
         audit_parity,
         cross_provider_parity,
         pi_parity,
@@ -1105,17 +930,6 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::Streams {
         return streams::replay(seed, args.streams);
     }
-    if args.scenario == Scenario::Hands {
-        return hands::replay(
-            seed,
-            args.hands,
-            hands::HandsOptions {
-                fleet: args.fleet,
-                reopen: args.reopen,
-                cancel: args.cancel,
-            },
-        );
-    }
     if args.scenario == Scenario::CellCalls {
         return cellcalls::replay(seed, args.cell_calls);
     }
@@ -1124,9 +938,6 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::LongThread {
         return longthread::replay(seed, args.long_thread);
-    }
-    if args.scenario == Scenario::Retention {
-        return retention::replay(seed, args.retention);
     }
     if args.scenario == Scenario::RequestClose {
         return requestclose::replay(seed, args.request_close);
@@ -1169,29 +980,14 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::LogQuery {
         return log_query::replay(seed, args.log_query);
     }
-    if args.scenario == Scenario::PageParity {
-        return pageparity::replay(seed, args.page_parity);
-    }
     if args.scenario == Scenario::Plog {
         return plog::replay(seed, args.plog);
     }
     if args.scenario == Scenario::Secrets {
         return secrets::replay(seed, args.secrets);
     }
-    if args.scenario == Scenario::Wakes {
-        return wakes::replay(seed, args.wakes);
-    }
     if args.scenario == Scenario::McpEvents {
         return mcp_events::replay(seed, args.mcp_events);
-    }
-    if args.scenario == Scenario::Imports {
-        return imports::replay(seed, args.imports);
-    }
-    if args.scenario == Scenario::Facts {
-        return facts::replay(seed, args.facts);
-    }
-    if args.scenario == Scenario::BackendFacts {
-        return backendfacts::replay(seed, args.backend_facts);
     }
     if args.scenario == Scenario::HandRouter {
         return handrouter::replay(seed, args.hand_router);
@@ -1238,29 +1034,14 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     if args.scenario == Scenario::HeldAwait {
         return heldawait::replay(seed, args.held_await);
     }
-    if args.scenario == Scenario::Holds {
-        return holds::replay(seed, args.holds);
-    }
-    if args.scenario == Scenario::Migrated {
-        return migrated::replay(seed, args.migrated);
-    }
     if args.scenario == Scenario::WriteSet {
         return writeset::replay(seed, args.write_set);
     }
     if args.scenario == Scenario::Scope {
         return scope::replay(seed, args.scope);
     }
-    if args.scenario == Scenario::ThreadScope {
-        return threadscope::replay(seed, args.thread_scope);
-    }
     if args.scenario == Scenario::PgPool {
         return pgpool::replay(seed, args.pg_pool);
-    }
-    if args.scenario == Scenario::Flips {
-        return flips::replay(seed, args.flips);
-    }
-    if args.scenario == Scenario::Admission {
-        return admission::replay(seed, args.admission);
     }
     if args.scenario == Scenario::AuditParity {
         return audit_parity::replay(seed, args.audit_parity);
@@ -1288,12 +1069,6 @@ fn scenario_replay(seed: u64, args: &Args) -> String {
     }
     if args.scenario == Scenario::Slog {
         return slog::replay(seed, args.slog);
-    }
-    if args.scenario == Scenario::Append {
-        return append::replay(seed, args.append);
-    }
-    if args.scenario == Scenario::SpawnBurst {
-        return spawnburst::replay(seed, args.spawn_burst);
     }
     if args.scenario == Scenario::BoardSync {
         return board_sync::replay(seed, args.board_sync);
@@ -1618,11 +1393,9 @@ fn mutations() -> ExitCode {
     add("mpp", MppMutation::names());
     add("sync", SyncMutation::names());
     add("streams", StreamsMutation::names());
-    add("hands", HandsMutation::names());
     add("cell_calls", CellCallsMutation::names());
     add("live", LiveMutation::names());
     add("long_thread", LongThreadMutation::names());
-    add("retention", RetentionMutation::names());
     add("request_close", requestclose::names());
     add("host_interrupt", HostInterruptMutation::names());
     add("executor", TasksMutation::names());
@@ -1630,14 +1403,9 @@ fn mutations() -> ExitCode {
     add("controlplane", ControlplaneMutation::names());
     add("cost", CostMutation::names());
     add("log_query", log_query::names());
-    add("page_parity", PageParityMutation::names());
     add("plog", plog::names());
     add("secrets", secrets::names());
-    add("wakes", wakes::names());
     add("mcp_events", mcp_events::names());
-    add("imports", imports::names());
-    add("facts", facts::names());
-    add("backend_facts", backendfacts::names());
     add("board_shards", ShardsMutation::names());
     add("hand_router", HandRouterMutation::names());
     add("workspace_host", WorkspaceHostMutation::names());
@@ -1664,17 +1432,10 @@ fn mutations() -> ExitCode {
     add("interp_drop", InterpDropMutation::names());
     add("credential_pool", CredentialPoolMutation::names());
     add("held_await", HeldAwaitMutation::names());
-    add("holds", HoldsMutation::names());
     add("slog", SlogMutation::names());
-    add("append", AppendMutation::names());
-    add("spawn_burst", spawnburst::names());
-    add("migrated", MigratedMutation::names());
     add("write_set", WriteSetMutation::names());
     add("scope", ScopeMutation::names());
-    add("thread_scope", ThreadScopeMutation::names());
     add("pg_pool", PgPoolMutation::names());
-    add("flips", FlipsMutation::names());
-    add("admission", AdmissionMutation::names());
     add("audit_parity", AuditParityMutation::names());
     add("cross_provider_parity", CrossProviderParityMutation::names());
     add("pi_parity", PiParityMutation::names());
@@ -1728,11 +1489,9 @@ struct Totals {
     mpp_totals: MppStats,
     sync_totals: SyncStats,
     streams_totals: StreamsStats,
-    hands_totals: HandsStats,
     cell_calls_totals: CellCallsStats,
     live_totals: LiveStats,
     long_thread_totals: LongThreadStats,
-    retention_totals: RetentionStats,
     request_close_totals: RequestCloseStats,
     host_interrupt_totals: HostInterruptStats,
     steer_carry_totals: CarryStats,
@@ -1743,12 +1502,9 @@ struct Totals {
     controlplane_totals: ControlplaneStats,
     cost_totals: CostStats,
     log_query_totals: LogQueryStats,
-    page_parity_totals: PageParityStats,
     plog_totals: PlogStats,
     secrets_totals: SecretsStats,
-    wakes_totals: WakesStats,
     mcp_events_totals: McpEventsStats,
-    imports_totals: ImportsStats,
     shards_totals: ShardsStats,
     hand_router_totals: HandRouterStats,
     workspace_host_totals: WorkspaceHostStats,
@@ -1772,17 +1528,10 @@ struct Totals {
     interp_drop_totals: InterpDropStats,
     credential_pool_totals: CredentialPoolStats,
     held_await_totals: HeldAwaitStats,
-    holds_totals: HoldsStats,
     slog_totals: SlogStats,
-    append_totals: AppendStats,
-    spawn_burst_totals: SpawnBurstStats,
-    migrated_totals: MigratedStats,
     write_set_totals: WriteSetStats,
     scope_totals: ScopeStats,
-    thread_scope_totals: ThreadScopeStats,
     pg_pool_totals: PgPoolStats,
-    flips_totals: FlipsStats,
-    admission_totals: AdmissionStats,
     audit_parity_totals: AuditParityStats,
     cross_provider_parity_totals: CrossProviderParityStats,
     pi_parity_totals: PiParityStats,
@@ -1811,11 +1560,9 @@ impl Totals {
         self.mpp_totals.add(&other.mpp_totals);
         self.sync_totals.add(&other.sync_totals);
         self.streams_totals.add(&other.streams_totals);
-        self.hands_totals.add(&other.hands_totals);
         self.cell_calls_totals.add(&other.cell_calls_totals);
         self.live_totals.add(&other.live_totals);
         self.long_thread_totals.add(&other.long_thread_totals);
-        self.retention_totals.add(&other.retention_totals);
         self.request_close_totals.add(&other.request_close_totals);
         self.host_interrupt_totals.add(&other.host_interrupt_totals);
         self.steer_carry_totals.add(&other.steer_carry_totals);
@@ -1827,12 +1574,9 @@ impl Totals {
         self.controlplane_totals.add(&other.controlplane_totals);
         self.cost_totals.add(&other.cost_totals);
         self.log_query_totals.add(&other.log_query_totals);
-        self.page_parity_totals.add(&other.page_parity_totals);
         self.plog_totals.add(&other.plog_totals);
         self.secrets_totals.add(&other.secrets_totals);
-        self.wakes_totals.add(&other.wakes_totals);
         self.mcp_events_totals.add(&other.mcp_events_totals);
-        self.imports_totals.add(&other.imports_totals);
         self.shards_totals.add(&other.shards_totals);
         self.hand_router_totals.add(&other.hand_router_totals);
         self.workspace_host_totals.add(&other.workspace_host_totals);
@@ -1859,17 +1603,10 @@ impl Totals {
         self.credential_pool_totals
             .add(&other.credential_pool_totals);
         self.held_await_totals.add(&other.held_await_totals);
-        self.holds_totals.add(&other.holds_totals);
         self.slog_totals.add(&other.slog_totals);
-        self.append_totals.add(&other.append_totals);
-        self.spawn_burst_totals.add(&other.spawn_burst_totals);
-        self.migrated_totals.add(&other.migrated_totals);
         self.write_set_totals.add(&other.write_set_totals);
         self.scope_totals.add(&other.scope_totals);
-        self.thread_scope_totals.add(&other.thread_scope_totals);
         self.pg_pool_totals.add(&other.pg_pool_totals);
-        self.flips_totals.add(&other.flips_totals);
-        self.admission_totals.add(&other.admission_totals);
         self.audit_parity_totals.add(&other.audit_parity_totals);
         self.cross_provider_parity_totals
             .add(&other.cross_provider_parity_totals);
@@ -1955,13 +1692,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.long_thread_totals,
         ),
-        Scenario::Retention => retention::judge(
-            seed,
-            args.retention,
-            args.twice,
-            args.options.verbose,
-            &mut totals.retention_totals,
-        ),
         Scenario::RequestClose => requestclose::judge(
             seed,
             args.request_close,
@@ -1998,18 +1728,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.inbox_stress_totals,
-        ),
-        Scenario::Hands => hands::judge_seed(
-            seed,
-            args.hands,
-            hands::HandsOptions {
-                fleet: args.fleet,
-                reopen: args.reopen,
-                cancel: args.cancel,
-            },
-            args.twice,
-            args.options.verbose,
-            &mut totals.hands_totals,
         ),
         Scenario::Streams => streams::judge(
             seed,
@@ -2054,13 +1772,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.log_query_totals,
         ),
-        Scenario::PageParity => pageparity::judge(
-            seed,
-            args.page_parity,
-            args.twice,
-            args.options.verbose,
-            &mut totals.page_parity_totals,
-        ),
         Scenario::Plog => plog::judge(
             seed,
             args.plog,
@@ -2075,28 +1786,12 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.secrets_totals,
         ),
-        Scenario::Wakes => wakes::judge(
-            seed,
-            args.wakes,
-            args.twice,
-            args.options.verbose,
-            &mut totals.wakes_totals,
-        ),
         Scenario::McpEvents => mcp_events::judge(
             seed,
             args.mcp_events,
             args.twice,
             args.options.verbose,
             &mut totals.mcp_events_totals,
-        ),
-        Scenario::Facts => facts::judge(seed, args.facts, args.twice, args.options.verbose),
-        Scenario::BackendFacts => backendfacts::judge(seed, args.backend_facts, args.twice),
-        Scenario::Imports => imports::judge(
-            seed,
-            args.imports,
-            args.twice,
-            args.options.verbose,
-            &mut totals.imports_totals,
         ),
         Scenario::BoardShards => board_shards::judge(
             seed,
@@ -2245,20 +1940,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.scope_totals,
         ),
-        Scenario::ThreadScope => threadscope::judge(
-            seed,
-            args.thread_scope,
-            args.twice,
-            args.options.verbose,
-            &mut totals.thread_scope_totals,
-        ),
-        Scenario::Migrated => migrated::judge(
-            seed,
-            args.migrated,
-            args.twice,
-            args.options.verbose,
-            &mut totals.migrated_totals,
-        ),
         Scenario::GcUnwind => gcunwind::judge(
             seed,
             args.gc_unwind,
@@ -2287,33 +1968,12 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.options.verbose,
             &mut totals.held_await_totals,
         ),
-        Scenario::Holds => holds::judge(
-            seed,
-            args.holds,
-            args.twice,
-            args.options.verbose,
-            &mut totals.holds_totals,
-        ),
         Scenario::PgPool => pgpool::judge(
             seed,
             args.pg_pool,
             args.twice,
             args.options.verbose,
             &mut totals.pg_pool_totals,
-        ),
-        Scenario::Flips => flips::judge(
-            seed,
-            args.flips,
-            args.twice,
-            args.options.verbose,
-            &mut totals.flips_totals,
-        ),
-        Scenario::Admission => admission::judge(
-            seed,
-            args.admission,
-            args.twice,
-            args.options.verbose,
-            &mut totals.admission_totals,
         ),
         Scenario::AuditParity => audit_parity::judge(
             seed,
@@ -2377,20 +2037,6 @@ fn judge_one(seed: u64, args: &Args, totals: &mut Totals, caught: &mut Caught) -
             args.twice,
             args.options.verbose,
             &mut totals.slog_totals,
-        ),
-        Scenario::Append => append::judge(
-            seed,
-            args.append,
-            args.twice,
-            args.options.verbose,
-            &mut totals.append_totals,
-        ),
-        Scenario::SpawnBurst => spawnburst::judge(
-            seed,
-            args.spawn_burst,
-            args.twice,
-            args.options.verbose,
-            &mut totals.spawn_burst_totals,
         ),
         #[cfg(unix)]
         Scenario::Capture => capture::judge(
@@ -2570,9 +2216,6 @@ fn main() -> ExitCode {
     if args.first().map(String::as_str) == Some("--shard-pack-bench") {
         return shard_pack::bench();
     }
-    if args.first().map(String::as_str) == Some("--warm") {
-        return threadwarm::main(&args[1..]);
-    }
     if args == ["--formats-corpus"] {
         return formats::write_corpus();
     }
@@ -2592,11 +2235,9 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Mpp && args.mpp != MppMutation::None)
         || (args.scenario == Scenario::Sync && args.sync != SyncMutation::None)
         || (args.scenario == Scenario::Streams && args.streams != StreamsMutation::None)
-        || (args.scenario == Scenario::Hands && args.hands != HandsMutation::None)
         || (args.scenario == Scenario::CellCalls && args.cell_calls != CellCallsMutation::None)
         || (args.scenario == Scenario::Live && args.live != LiveMutation::None)
         || (args.scenario == Scenario::LongThread && args.long_thread != LongThreadMutation::None)
-        || (args.scenario == Scenario::Retention && args.retention != RetentionMutation::None)
         || (args.scenario == Scenario::RequestClose
             && args.request_close != RequestCloseMutation::None)
         || (args.scenario == Scenario::HostInterrupt
@@ -2607,15 +2248,9 @@ fn main() -> ExitCode {
             && args.controlplane != ControlplaneMutation::None)
         || (args.scenario == Scenario::Cost && args.cost != CostMutation::None)
         || (args.scenario == Scenario::LogQuery && args.log_query != LogQueryMutation::None)
-        || (args.scenario == Scenario::PageParity && args.page_parity != PageParityMutation::None)
         || (args.scenario == Scenario::Plog && args.plog != PlogMutation::None)
         || (args.scenario == Scenario::Secrets && args.secrets != SecretsMutation::None)
-        || (args.scenario == Scenario::Wakes && args.wakes != WakesMutation::None)
         || (args.scenario == Scenario::McpEvents && args.mcp_events != McpEventsSimMutation::None)
-        || (args.scenario == Scenario::Imports && args.imports != ImportsMutation::None)
-        || (args.scenario == Scenario::Facts && args.facts != FactsMutation::None)
-        || (args.scenario == Scenario::BackendFacts
-            && args.backend_facts != BackendFactsMutation::None)
         || (args.scenario == Scenario::BoardShards && args.board_shards != ShardsMutation::None)
         || (args.scenario == Scenario::HandRouter && args.hand_router != HandRouterMutation::None)
         || (args.scenario == Scenario::Partitions && args.partitions != PartitionsMutation::None)
@@ -2650,15 +2285,9 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::CredentialPool
             && args.credential_pool != CredentialPoolMutation::None)
         || (args.scenario == Scenario::HeldAwait && args.held_await != HeldAwaitMutation::None)
-        || (args.scenario == Scenario::Holds && args.holds != HoldsMutation::None)
-        || (args.scenario == Scenario::Migrated && args.migrated != MigratedMutation::None)
         || (args.scenario == Scenario::WriteSet && args.write_set.experiment())
         || (args.scenario == Scenario::Scope && args.scope != ScopeMutation::NONE)
-        || (args.scenario == Scenario::ThreadScope
-            && args.thread_scope != ThreadScopeMutation::NONE)
         || (args.scenario == Scenario::PgPool && args.pg_pool != PgPoolMutation::None)
-        || (args.scenario == Scenario::Flips && args.flips != FlipsMutation::None)
-        || (args.scenario == Scenario::Admission && args.admission != AdmissionMutation::NONE)
         || (args.scenario == Scenario::AuditParity && args.audit_parity != AuditParityMutation::None)
         || (args.scenario == Scenario::CrossProviderParity
             && args.cross_provider_parity != CrossProviderParityMutation::None)
@@ -2670,8 +2299,6 @@ fn main() -> ExitCode {
         || (args.scenario == Scenario::Memory && args.memory != MemoryMutation::None)
         || (args.scenario == Scenario::ShardPack && args.shard_pack != ShardPackMutation::None)
         || (args.scenario == Scenario::Slog && args.slog != SlogMutation::None)
-        || (args.scenario == Scenario::Append && args.append != AppendMutation::None)
-        || (args.scenario == Scenario::SpawnBurst && spawnburst::mutated(args.spawn_burst))
         || alloc_experiment(&args);
     let (mut passed, mut failed) = (0_u64, 0_u64);
     let mut all = Totals::default();
@@ -2730,11 +2357,9 @@ fn main() -> ExitCode {
         mpp_totals,
         sync_totals,
         streams_totals,
-        hands_totals,
         cell_calls_totals,
         live_totals,
         long_thread_totals,
-        retention_totals,
         request_close_totals,
         host_interrupt_totals,
         steer_carry_totals,
@@ -2745,12 +2370,9 @@ fn main() -> ExitCode {
         controlplane_totals,
         cost_totals,
         log_query_totals,
-        page_parity_totals,
         plog_totals,
         secrets_totals,
-        wakes_totals,
         mcp_events_totals,
-        imports_totals,
         shards_totals,
         hand_router_totals,
         workspace_host_totals,
@@ -2774,17 +2396,10 @@ fn main() -> ExitCode {
         interp_drop_totals,
         credential_pool_totals,
         held_await_totals,
-        holds_totals,
         slog_totals,
-        append_totals,
-        spawn_burst_totals,
-        migrated_totals,
         write_set_totals,
         scope_totals,
-        thread_scope_totals,
         pg_pool_totals,
-        flips_totals,
-        admission_totals,
         audit_parity_totals,
         cross_provider_parity_totals,
         pi_parity_totals,
@@ -2822,21 +2437,6 @@ fn main() -> ExitCode {
             &streams_totals,
         );
     }
-    if args.scenario == Scenario::Hands {
-        return hands::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.hands,
-            hands::HandsOptions {
-                fleet: args.fleet,
-                reopen: args.reopen,
-                cancel: args.cancel,
-            },
-            &hands_totals,
-        );
-    }
     boardagents::report();
     if args.scenario == Scenario::CellCalls {
         return cellcalls::report(
@@ -2866,16 +2466,6 @@ fn main() -> ExitCode {
             args.twice,
             args.long_thread,
             &long_thread_totals,
-        );
-    }
-    if args.scenario == Scenario::Retention {
-        return retention::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.retention,
-            &retention_totals,
         );
     }
     if args.scenario == Scenario::RequestClose {
@@ -2958,16 +2548,6 @@ fn main() -> ExitCode {
             &secrets_totals,
         );
     }
-    if args.scenario == Scenario::Wakes {
-        return wakes::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.wakes,
-            &wakes_totals,
-        );
-    }
     if args.scenario == Scenario::McpEvents {
         return mcp_events::report(
             &args.seeds,
@@ -2976,22 +2556,6 @@ fn main() -> ExitCode {
             args.twice,
             args.mcp_events,
             &mcp_events_totals,
-        );
-    }
-    if args.scenario == Scenario::Facts {
-        return facts::report(&args.seeds, passed, failed, args.twice, args.facts);
-    }
-    if args.scenario == Scenario::BackendFacts {
-        return backendfacts::report(&args.seeds, passed, failed, args.twice, args.backend_facts);
-    }
-    if args.scenario == Scenario::Imports {
-        return imports::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.imports,
-            &imports_totals,
         );
     }
     if args.scenario == Scenario::BoardShards {
@@ -3032,16 +2596,6 @@ fn main() -> ExitCode {
             args.twice,
             args.log_query,
             &log_query_totals,
-        );
-    }
-    if args.scenario == Scenario::PageParity {
-        return pageparity::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.page_parity,
-            &page_parity_totals,
         );
     }
     if args.scenario == Scenario::HandRouter {
@@ -3234,16 +2788,6 @@ fn main() -> ExitCode {
             &scope_totals,
         );
     }
-    if args.scenario == Scenario::ThreadScope {
-        return threadscope::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.thread_scope,
-            &thread_scope_totals,
-        );
-    }
     if args.scenario == Scenario::WriteSet {
         return writeset::report(
             &args.seeds,
@@ -3252,16 +2796,6 @@ fn main() -> ExitCode {
             args.twice,
             args.write_set,
             &write_set_totals,
-        );
-    }
-    if args.scenario == Scenario::Migrated {
-        return migrated::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.migrated,
-            &migrated_totals,
         );
     }
     if args.scenario == Scenario::GcUnwind {
@@ -3314,36 +2848,6 @@ fn main() -> ExitCode {
             &slog_totals,
         );
     }
-    if args.scenario == Scenario::SpawnBurst {
-        return spawnburst::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.spawn_burst,
-            &spawn_burst_totals,
-        );
-    }
-    if args.scenario == Scenario::Append {
-        return append::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.append,
-            &append_totals,
-        );
-    }
-    if args.scenario == Scenario::Holds {
-        return holds::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.holds,
-            &holds_totals,
-        );
-    }
     if args.scenario == Scenario::PgPool {
         return pgpool::report(
             &args.seeds,
@@ -3352,26 +2856,6 @@ fn main() -> ExitCode {
             args.twice,
             args.pg_pool,
             &pg_pool_totals,
-        );
-    }
-    if args.scenario == Scenario::Flips {
-        return flips::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.flips,
-            &flips_totals,
-        );
-    }
-    if args.scenario == Scenario::Admission {
-        return admission::report(
-            &args.seeds,
-            passed,
-            failed,
-            args.twice,
-            args.admission,
-            &admission_totals,
         );
     }
     if args.scenario == Scenario::AuditParity {

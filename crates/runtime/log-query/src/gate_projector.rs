@@ -1,12 +1,12 @@
-use crate::{LogCatchUp, LogSink, ProjectedStats, SqlLogSink};
+use crate::{LogCatchUp, LogSink, MemoryLogSink, ProjectedStats, SqlLogSink};
 use nanocode_durability_core::{Sql, StoreError, StoreFuture};
 use nanocode_gatelog::{
     Block, ChunkKey, ChunkRow, ChunkSink, Content, Entry, GateStore, Hash, Head, InputClass,
     LiveSink, NotifyingGates, Outcome, Session, Status, ValueKind, chunk_body, decode,
 };
 use nanocode_log_query::{
-    DefaultClassifier, EventRow, LogQueryError, ProjectedBatch, ScopeClassifier, ScopeRow,
-    TurnDelta,
+    DefaultClassifier, EventRow, LogQueryError, MemoryLogIndex, ProjectedBatch, ScopeClassifier,
+    ScopeRow, TurnDelta,
 };
 use nanocode_partitions::Partition;
 use nanocode_sync::Atom;
@@ -64,16 +64,22 @@ pub struct GateLogProjector<S, K = SqlLogSink, C = DefaultClassifier> {
 impl<S: GateStore> GateLogProjector<S, SqlLogSink, DefaultClassifier> {
     #[must_use]
     pub fn sql(store: Arc<S>, sql: Arc<dyn Sql>) -> Self {
-        Self {
+        Self::with_sink(
             store,
-            sink: Arc::new(SqlLogSink::new(sql)),
-            classifier: Arc::new(DefaultClassifier),
-            dirty: None,
-            carry: Atom::new(BTreeMap::new()),
-            reader_prefix: DEFAULT_READER_PREFIX.to_owned(),
-            batch_size: DEFAULT_GATE_BATCH_SIZE,
-            max_text_bytes: DEFAULT_MAX_SEARCH_TEXT_BYTES,
-        }
+            Arc::new(SqlLogSink::new(sql)),
+            Arc::new(DefaultClassifier),
+        )
+    }
+}
+
+impl<S: GateStore> GateLogProjector<S, MemoryLogSink, DefaultClassifier> {
+    #[must_use]
+    pub fn memory(store: Arc<S>, index: MemoryLogIndex) -> Self {
+        Self::with_sink(
+            store,
+            Arc::new(MemoryLogSink::new(index)),
+            Arc::new(DefaultClassifier),
+        )
     }
 }
 
@@ -261,8 +267,9 @@ where
                                                 body: raw_chunk.clone(),
                                             };
                                             if let Ok(plain) = chunk_body(&row, gate.compressed) {
-                                                let take =
-                                                    plain.len().min(self.max_text_bytes - out.len());
+                                                let take = plain
+                                                    .len()
+                                                    .min(self.max_text_bytes - out.len());
                                                 out.extend_from_slice(&plain[..take]);
                                             }
                                         }
@@ -289,10 +296,9 @@ where
                                         .get(*tool as usize)
                                         .cloned()
                                         .unwrap_or_else(|| format!("tool_{tool}"));
-                                    carry.calls.insert(
-                                        (*out_call, idx as u64),
-                                        (id.clone(), tool_name),
-                                    );
+                                    carry
+                                        .calls
+                                        .insert((*out_call, idx as u64), (id.clone(), tool_name));
                                 }
                             }
                         }
@@ -405,9 +411,11 @@ where
                     _ => None,
                 };
                 if let Some(Content::Chunks { chunks: refs, .. }) = content {
+                    let unbounded =
+                        crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
                     let mut budgeted = 0usize;
                     for r in refs {
-                        if budgeted < self.max_text_bytes {
+                        if unbounded || budgeted < self.max_text_bytes {
                             chunk_codec.entry(r.hash).or_insert(compressed);
                             if !state.inline_chunks.contains_key(&r.hash) {
                                 missing_chunks.push(ChunkKey {
@@ -497,10 +505,7 @@ where
     }
 
     /// Drain all un-projected gates for `session_id` up to its latest committed `seq`.
-    pub async fn project_session(
-        &self,
-        session_id: &str,
-    ) -> Result<ProjectedStats, LogQueryError> {
+    pub async fn project_session(&self, session_id: &str) -> Result<ProjectedStats, LogQueryError> {
         let mut total = ProjectedStats::default();
         loop {
             let step = self.project_session_once(session_id).await?;
@@ -661,8 +666,10 @@ impl SessionFoldState<'_> {
                 excluded: self.meta.excluded,
                 updated_at_ms: gate_at,
             });
-        let session = batch.sessions.entry(self.scope.to_owned()).or_insert_with(|| {
-            nanocode_log_query::SessionDelta {
+        let session = batch
+            .sessions
+            .entry(self.scope.to_owned())
+            .or_insert_with(|| nanocode_log_query::SessionDelta {
                 scope: self.scope.to_owned(),
                 tenant: self.meta.tenant.clone(),
                 kind: self.meta.kind.clone(),
@@ -670,8 +677,7 @@ impl SessionFoldState<'_> {
                 first_at_ms: gate_at,
                 updated_at_ms: gate_at,
                 ..Default::default()
-            }
-        });
+            });
         if session.first_at_ms == 0 || (gate_at > 0 && gate_at < session.first_at_ms) {
             session.first_at_ms = gate_at;
         }
@@ -754,8 +760,10 @@ impl SessionFoldState<'_> {
                                     .get(*tool as usize)
                                     .cloned()
                                     .unwrap_or_else(|| format!("tool_{tool}"));
-                                self.calls
-                                    .insert((*out_call, idx as u64), (id.clone(), tool_name.clone()));
+                                self.calls.insert(
+                                    (*out_call, idx as u64),
+                                    (id.clone(), tool_name.clone()),
+                                );
                                 let text = bounded_utf8(input, self.max_text);
                                 self.push_event(
                                     batch,
@@ -798,7 +806,13 @@ impl SessionFoldState<'_> {
                         .cloned()
                         .unwrap_or_default();
                     let raw_bytes = self.resolve_prefix(content);
-                    let text = bounded_utf8(&raw_bytes, self.max_text);
+                    let text = if crate::gate_sim::mutated(
+                        crate::gate_sim::GateMutation::GateChunkUnbounded,
+                    ) {
+                        String::from_utf8_lossy(&raw_bytes).into_owned()
+                    } else {
+                        bounded_utf8(&raw_bytes, self.max_text)
+                    };
                     let status_str = match status {
                         Status::Ok => "ok",
                         Status::Error => "error",
@@ -905,10 +919,7 @@ impl SessionFoldState<'_> {
     }
 
     fn push_event(&self, batch: &mut ProjectedBatch, row: EventRow) {
-        batch.events.push(row);
-        if let Some(sess) = batch.sessions.get_mut(self.scope) {
-            sess.event_count += 1;
-        }
+        batch.push_event(row);
     }
 
     fn resolve_prefix(&self, content: &Content) -> Vec<u8> {
@@ -918,14 +929,19 @@ impl SessionFoldState<'_> {
                 bytes[..take].to_vec()
             }
             Content::Chunks { chunks: refs, .. } => {
+                let unbounded =
+                    crate::gate_sim::mutated(crate::gate_sim::GateMutation::GateChunkUnbounded);
                 let mut out = Vec::with_capacity(self.max_text.min(4096));
                 for r in refs {
-                    if out.len() >= self.max_text {
+                    if !unbounded && out.len() >= self.max_text {
                         break;
                     }
                     if let Some(body) = self.inline_chunks.get(&r.hash) {
-                        let rem = self.max_text - out.len();
-                        let take = body.len().min(rem);
+                        let take = if unbounded {
+                            body.len()
+                        } else {
+                            body.len().min(self.max_text - out.len())
+                        };
                         out.extend_from_slice(&body[..take]);
                     }
                 }
@@ -953,7 +969,13 @@ fn read_var(bytes: &[u8]) -> Option<(u64, &[u8])> {
 }
 
 fn parse_input_frame(bytes: &[u8], seq: u64, max_text: usize) -> (String, String, String) {
-    let fallback = || (format!("seq-{seq}"), String::new(), bounded_utf8(bytes, max_text));
+    let fallback = || {
+        (
+            format!("seq-{seq}"),
+            String::new(),
+            bounded_utf8(bytes, max_text),
+        )
+    };
     let Some((turn_len, rest)) = read_var(bytes) else {
         return fallback();
     };
@@ -990,7 +1012,11 @@ fn parse_input_frame(bytes: &[u8], seq: u64, max_text: usize) -> (String, String
     let val_bytes = &rest[meta_len..];
     let actor = serde_json::from_slice::<serde_json::Value>(meta_bytes)
         .ok()
-        .and_then(|v| v.get("actor").and_then(serde_json::Value::as_str).map(str::to_owned))
+        .and_then(|v| {
+            v.get("actor")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        })
         .unwrap_or_default();
     let prompt = serde_json::from_slice::<serde_json::Value>(val_bytes)
         .ok()
@@ -1063,4 +1089,3 @@ fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
     let slice = bounded_str(extra, rem);
     target.push_str(&slice);
 }
-

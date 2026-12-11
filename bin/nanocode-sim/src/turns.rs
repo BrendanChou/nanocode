@@ -4,7 +4,6 @@ use std::{
 };
 
 use crate::{
-    cells::{self, CellStats},
     disk::Disk,
     faults::Profile,
     dlog::{
@@ -13,7 +12,6 @@ use crate::{
     },
     gatelog_sim::GateLogPolicy,
     rng::{FNV_OFFSET, Rng, fnv},
-    turnlog::TurnLogPolicy,
 };
 
 pub const SESSIONS_MAX: u64 = 3;
@@ -283,7 +281,6 @@ pub struct TurnStats {
     pub cancelled: u64,
     pub capped: u64,
     pub capped_clean: u64,
-    pub cells: CellStats,
     pub lost: u64,
     pub rows_admission: u64,
     pub rows_call: u64,
@@ -330,7 +327,6 @@ impl TurnStats {
         self.cancelled += other.cancelled;
         self.capped += other.capped;
         self.capped_clean += other.capped_clean;
-        self.cells.add(&other.cells);
         self.lost += other.lost;
         self.rows_admission += other.rows_admission;
         self.rows_call += other.rows_call;
@@ -412,7 +408,7 @@ impl TurnStats {
             self.capped,
             self.capped_clean,
             self.lost,
-            self.cells.summary()
+            ""
         )
     }
 }
@@ -684,19 +680,17 @@ impl Log for TickLog<'_> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PolicyKind {
     Gatelog,
-    Turnlog,
 }
 
 impl PolicyKind {
     pub const fn name(self) -> &'static str {
         match self {
             Self::Gatelog => "gatelog",
-            Self::Turnlog => "turnlog",
         }
     }
 
     pub fn parse(name: &str) -> Option<Self> {
-        [Self::Gatelog, Self::Turnlog]
+        [Self::Gatelog]
             .into_iter()
             .find(|policy| policy.name() == name)
     }
@@ -746,34 +740,6 @@ fn seen(policy: PolicyKind, seq: u64, body: &str) -> Vec<Seen> {
                 })
                 .collect()
         }
-        PolicyKind::Turnlog => nanocode_turnlog::decode(body)
-            .unwrap_or_else(|error| panic!("a committed turn log row does not decode: {error}"))
-            .into_iter()
-            .map(|record| match record {
-                nanocode_turnlog::Record::Admitted { turn, .. } => Seen::Admitted { request: turn },
-                nanocode_turnlog::Record::Status {
-                    status:
-                        nanocode_turnlog::Status::Finished {
-                            outcome, result, ..
-                        },
-                    turn,
-                } => Seen::Ended {
-                    request: turn,
-                    text: crate::turnlog::text(&result),
-                    status: match outcome {
-                        nanocode_turnlog::Outcome::Cancelled => Status::Cancelled,
-                        nanocode_turnlog::Outcome::Completed => Status::Finished,
-                        nanocode_turnlog::Outcome::Failed => Status::Failed,
-                    },
-                },
-                nanocode_turnlog::Record::Event { event, seq, .. } => Seen::Event {
-                    id: (0, seq),
-                    text: crate::turnlog::text(&event),
-                },
-                nanocode_turnlog::Record::Recovery { .. } => Seen::Restart,
-                _ => Seen::Other,
-            })
-            .collect(),
     }
 }
 
@@ -1004,40 +970,8 @@ impl Sim {
         if self.oracle.wrong.is_none() {
             self.judge_observed();
         }
-        if self.options.policy == PolicyKind::Turnlog {
-            self.probe_cold();
-        }
-        self.tally();
-    }
 
-    fn probe_cold(&mut self) {
-        let scopes = self.disk.with(|rows| {
-            rows.tlog
-                .keys()
-                .map(|(scope, _)| scope.clone())
-                .collect::<BTreeSet<_>>()
-        });
-        self.stats.log_rows += self.disk.with(|rows| rows.tlog.len() as u64);
-        for scope in scopes {
-            let loaded = self.disk.with(|rows| rows.tload(&scope));
-            let bytes = loaded
-                .iter()
-                .map(|(_, body)| body.len() as u64)
-                .sum::<u64>();
-            let plain = nanocode_turnlog::rows(&loaded)
-                .unwrap_or_else(|error| panic!("a committed turn log row does not decode: {error}"))
-                .iter()
-                .map(|row| row.plain.len() as u64)
-                .sum::<u64>();
-            let rows = loaded.len() as u64;
-            self.stats.final_scopes += 1;
-            self.stats.final_rows += rows;
-            self.stats.final_rows_max = self.stats.final_rows_max.max(rows);
-            self.stats.final_bytes += bytes;
-            self.stats.final_bytes_max = self.stats.final_bytes_max.max(bytes);
-            self.stats.final_plain += plain;
-        }
-        self.disk.with(|rows| rows.reads = 0);
+        self.tally();
     }
 
     fn drain(&mut self) {
@@ -1080,12 +1014,6 @@ impl Sim {
         }
     }
 
-    fn turnlog_rows(&self, scope: &str) -> Vec<nanocode_turnlog::Row> {
-        let committed = self.disk.with(|rows| rows.committed(scope));
-        nanocode_turnlog::rows(&committed)
-            .unwrap_or_else(|error| panic!("a committed turn log row does not decode: {error}"))
-    }
-
     fn judge_history(&mut self, scope: &str, state: &ScopeState) {
         let held = state
             .events
@@ -1121,21 +1049,6 @@ impl Sim {
                 }
             }
         }
-        let scopes = self.disk.with(|rows| {
-            rows.tlog
-                .keys()
-                .map(|(scope, _)| scope.clone())
-                .collect::<BTreeSet<_>>()
-        });
-        for scope in scopes {
-            for row in self.turnlog_rows(&scope) {
-                for record in seen(policy, row.seq, &row.plain) {
-                    if let Seen::Event { id, text } = record {
-                        durable.insert((scope.clone(), id), text);
-                    }
-                }
-            }
-        }
         let diverged = self
             .oracle
             .observed
@@ -1156,7 +1069,7 @@ impl Sim {
         if let Some(message) = diverged {
             self.wrong(Invariant::SeqUnique, message);
         }
-        if policy == PolicyKind::Turnlog {
+        if policy == PolicyKind::Gatelog {
             let lost = self
                 .oracle
                 .committed
@@ -1172,35 +1085,7 @@ impl Sim {
     }
 
     fn tally(&mut self) {
-        let seed = self.seed;
-        let calm = self.options.calm;
-        let requests: Vec<(String, bool)> = self
-            .oracle
-            .submitted
-            .iter()
-            .map(|request| (request.clone(), request.starts_with("k.")))
-            .collect();
-        self.stats.turns = u64::try_from(requests.len()).expect("a turn count fits in u64");
-        for (request, child) in requests {
-            let plan = plan(seed, &request, child, calm);
-            let writing = plan
-                .steps
-                .iter()
-                .filter(|tools| {
-                    tools
-                        .iter()
-                        .any(|tool| matches!(tool.class(), Class::External | Class::InObject))
-                })
-                .count();
-            self.stats.brief_rows += 2 + u64::try_from(writing).expect("a step count fits in u64");
-        }
-        for status in self.oracle.terminal.values() {
-            match status {
-                Status::Cancelled => self.stats.cancelled += 1,
-                Status::Failed => self.stats.failed += 1,
-                Status::Finished => self.stats.finished += 1,
-            }
-        }
+        self.disk.with(|rows| rows.reads = 0);
     }
 
     fn handle(&mut self, ev: Ev) {
@@ -1274,82 +1159,10 @@ impl Sim {
         if self.oracle.wrong.is_some() {
             return false;
         }
-        nanocode_turnlog::sim::mutate(match self.options.mutation {
-            TurnMutation::PlacedInline => nanocode_turnlog::sim::Mutation::PlacedInline,
-            TurnMutation::FencedServesReads => nanocode_turnlog::sim::Mutation::FencedServesReads,
-            TurnMutation::CellRootsSkipped => nanocode_turnlog::sim::Mutation::CellRootsSkipped,
-            TurnMutation::HostUnbounded => nanocode_turnlog::sim::Mutation::HostUnbounded,
-            TurnMutation::HostBoundIgnored => nanocode_turnlog::sim::Mutation::HostBoundIgnored,
-            TurnMutation::HostUntyped => nanocode_turnlog::sim::Mutation::HostUntyped,
-            TurnMutation::ReadsUnbounded => nanocode_turnlog::sim::Mutation::ReadsUnbounded,
-            TurnMutation::AnswersUnbounded => nanocode_turnlog::sim::Mutation::AnswersUnbounded,
-            TurnMutation::ChainMemberDropped => nanocode_turnlog::sim::Mutation::ChainMemberDropped,
-            TurnMutation::ResidentUntilSnapshot => {
-                nanocode_turnlog::sim::Mutation::ResidentUntilSnapshot
-            }
-            TurnMutation::UnindexedPinsPages => nanocode_turnlog::sim::Mutation::UnindexedPinsPages,
-            TurnMutation::PlacedStayResident => nanocode_turnlog::sim::Mutation::PlacedStayResident,
-            TurnMutation::FinishedKeepsPrompt => {
-                nanocode_turnlog::sim::Mutation::FinishedKeepsPrompt
-            }
-            TurnMutation::ScansUnbatched => nanocode_turnlog::sim::Mutation::ScansUnbatched,
-            TurnMutation::DeclinedTrialWarms => nanocode_turnlog::sim::Mutation::DeclinedTrialWarms,
-            TurnMutation::EstimatedTrialWrites => {
-                nanocode_turnlog::sim::Mutation::EstimatedTrialWrites
-            }
-            _ => nanocode_turnlog::sim::Mutation::None,
-        });
-        let policy: Box<dyn TurnDurability> = match self.options.policy {
-            PolicyKind::Gatelog => Box::new(GateLogPolicy::new(
-                self.options.protections,
-                self.options.mutation != TurnMutation::SealSkipped,
-            )),
-            PolicyKind::Turnlog => Box::new(
-                TurnLogPolicy::new(
-                    Arc::clone(&self.disk),
-                    self.options.protections,
-                    if incarnation.is_multiple_of(2) {
-                        self.options.reopen_row_limit.or(self.options.row_limit)
-                    } else {
-                        self.options.row_limit
-                    },
-                    self.options.snapshot_ratio,
-                    if self.options.mutation == TurnMutation::RetireSkipped {
-                        None
-                    } else {
-                        self.options.retain
-                    },
-                    self.options.retain,
-                )
-                .snapshot_rows(
-                    if self.options.mutation == TurnMutation::SnapshotRowsIgnored {
-                        None
-                    } else {
-                        self.options.snapshot_rows
-                    },
-                    self.options.snapshot_rows,
-                )
-                .state_bytes(
-                    self.options.state_bytes,
-                    self.options.mutation == TurnMutation::SnapshotKept,
-                    self.options.mutation == TurnMutation::ArchiveDropsEvents,
-                    self.options.mutation != TurnMutation::TailRowsAppended,
-                    self.options.mutation == TurnMutation::SectionsPruned,
-                    self.options.mutation == TurnMutation::SectionsKept,
-                )
-                .owners(self.options.owners)
-                .chain_bytes(self.options.chain_bytes)
-                .single_snapshot(self.options.reopen_row_limit.is_none())
-                .collect_live(self.options.mutation == TurnMutation::ContentCollectedLive)
-                .read_unloaded(self.options.mutation == TurnMutation::PartReadUnloaded)
-                .rewrite_stale(self.options.mutation == TurnMutation::ContentRewrittenStale)
-                .ratio_ignored(self.options.mutation == TurnMutation::SnapshotRatioIgnored)
-                .takeover(
-                    self.options.takeover,
-                    self.options.mutation == TurnMutation::TakeoverOpens,
-                ),
-            ),
-        };
+        let policy: Box<dyn TurnDurability> = Box::new(GateLogPolicy::new(
+            self.options.protections,
+            self.options.mutation != TurnMutation::SealSkipped,
+        ));
         let mut object = Object {
             incarnation,
             policy,
@@ -1364,7 +1177,7 @@ impl Sim {
         for scope in scopes {
             let mut log = TickLog { disk: &self.disk };
             let state = object.policy.load(&mut log, &scope);
-            if self.options.policy == PolicyKind::Turnlog {
+            if self.options.policy == PolicyKind::Gatelog {
                 self.judge_history(&scope, &state);
             }
             object.scopes.insert(scope, state);
@@ -1467,7 +1280,7 @@ impl Sim {
     fn emit(&mut self, scope: &str, text: String) {
         let text = match self.options.event_bytes {
             Some(bytes) => {
-                let padding = crate::turnlog::padding(&text, bytes);
+                let padding = padding(&text, bytes);
                 format!("{text}:{padding}")
             }
             None => text,
@@ -1816,18 +1629,6 @@ impl Sim {
                 );
             }
         });
-        let fresh: BTreeSet<(String, u64)> = tappends
-            .iter()
-            .map(|(scope, seq, _)| (scope.clone(), *seq))
-            .collect();
-        let touched: BTreeSet<String> = fresh.iter().map(|(scope, _)| scope.clone()).collect();
-        for scope in touched {
-            for row in self.turnlog_rows(&scope) {
-                if fresh.contains(&(scope.clone(), row.seq)) {
-                    self.observe_row(row.seq, &scope, &row.plain);
-                }
-            }
-        }
         for (_, _, body) in tappends {
             self.stats.rows_appended += 1;
             self.stats.bytes += u64::try_from(body.len()).expect("a body length fits in u64");
@@ -1910,10 +1711,8 @@ impl Sim {
                     self.oracle.terminal.insert(request.clone(), status);
                     self.finish(&request, &text);
                 }
-                Seen::Event { id, text } => {
-                    if self.options.policy == PolicyKind::Turnlog {
-                        self.oracle.committed.insert((scope.to_owned(), id), text);
-                    }
+                Seen::Event { id: _, text: _ } => {
+
                 }
                 Seen::Other | Seen::Restart => {}
             }
@@ -2438,21 +2237,14 @@ pub fn simulate(seed: u64, options: TurnOptions) -> TurnOutcome {
         options.mutation.name()
     ));
     sim.run();
-    let mut outcome = TurnOutcome {
+    let outcome = TurnOutcome {
         digest: sim.digest,
         lines: sim.lines,
         shape,
         stats: sim.stats,
         wrong: sim.oracle.wrong,
     };
-    if options.policy == PolicyKind::Turnlog && outcome.wrong.is_none() {
-        let cells = cells::run(seed, options);
-        outcome.digest = fnv(outcome.digest, &cells.digest.to_le_bytes());
-        outcome.lines += cells.lines;
-        outcome.shape = format!("{} {}", outcome.shape, cells.shape);
-        outcome.stats.cells = cells.stats;
-        outcome.wrong = cells.wrong;
-    }
+
     outcome
 }
 
@@ -2471,4 +2263,18 @@ pub fn run_seed(seed: u64, options: TurnOptions) -> TurnOutcome {
             wrong: Some((Invariant::Panic, message)),
         }
     })
+}
+
+fn padding(scope: &str, bytes: usize) -> String {
+    let mut seed = scope.bytes().fold(0x9e37_79b9_7f4a_7c15_u64, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    });
+    (0..bytes)
+        .map(|_| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            char::from(b'a' + u8::try_from(seed % 26).expect("a letter index fits in u8"))
+        })
+        .collect()
 }

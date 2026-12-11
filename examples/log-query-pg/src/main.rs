@@ -1,24 +1,22 @@
 use nanocode_durability_core::{Sql, SqlDialect};
+use nanocode_gatelog::{
+    AtRisk, Block, Codec, GateStore, InputClass, LiveContext, NotifyingGates, Outcome, Session,
+    SqlGates, Status, ValueKind, Writer,
+};
 use nanocode_log_query::{
     EventRow, LogIndexWriter, PrefixClassifier, ProjectedBatch, QueryBounds, QueryContext,
     ReadOnlySql, ReadPolicy, ScopeMeta, ScopeRow, SessionDelta, TenantContext, TenantPolicy,
     TurnDelta,
 };
-use nanocode_log_query_runtime::{LogProjector, LogQueryTools};
+use nanocode_log_query_runtime::{GateLogProjector, LogQueryTools};
 use nanocode_store_sql::{PgOptions, PgPool, PgReadOnlySql, PgSql};
 use nanocode_sync::join_in_order;
 use nanocode_tool_host::{ToolContext, ToolInput, contract::ToolOutputBody};
-use nanocode_turnlog::{
-    EffectClass, LogHost, Outcome, Record, Status,
-    parted::{PartedLog, SqlParts},
-    standalone_row,
-};
 use serde_json::{Value, json, value::RawValue};
-use std::{io::Write as _, num::NonZeroU32, sync::Arc, time::Instant};
+use std::{io::Write as _, sync::Arc, time::Instant};
 
 type AppResult<T> = Result<T, Box<dyn std::error::Error + Send + Sync>>;
-
-const PARTITIONS: u32 = 16;
+type PgGateStore = NotifyingGates<SqlGates<dyn Sql>>;
 const READER_ROLE: &str = "nanocode_log_reader";
 
 fn main() {
@@ -51,18 +49,14 @@ async fn run() -> AppResult<()> {
     let read_pool = PgPool::new(options, 32);
     let sql: Arc<dyn Sql> = Arc::new(PgSql::reading(write_pool.clone(), read_pool.clone()));
     let readonly = Arc::new(PgReadOnlySql::new(read_pool));
-    let parts = NonZeroU32::new(PARTITIONS).ok_or("invalid partition count")?;
-    let plog = Arc::new(PartedLog::new(
-        Arc::new(SqlParts::new(Arc::clone(&sql)).with_notify(false)),
-        parts,
-    ));
+    let raw_gates = SqlGates::log(Arc::clone(&sql)).await?;
+    let gates = Arc::new(NotifyingGates::new(raw_gates));
 
-    plog.migrate().await?;
     LogIndexWriter::migrate(sql.as_ref()).await?;
     PgReadOnlySql::apply_rls(&write_pool, READER_ROLE).await?;
 
     match mode {
-        "demo" => run_demo(&write_pool, sql, readonly, plog).await,
+        "demo" => run_demo(&write_pool, sql, readonly, gates).await,
         "bench" => {
             let cfg = BenchConfig {
                 total_turns: parse_flag(&args, "--turns").unwrap_or(1_000_000),
@@ -70,7 +64,7 @@ async fn run() -> AppResult<()> {
                 partitions: parse_flag(&args, "--partitions").unwrap_or(32),
                 ingest_workers: parse_flag(&args, "--ingest-workers").unwrap_or(4),
             };
-            run_bench(&write_pool, sql, readonly, plog, cfg).await
+            run_bench(&write_pool, sql, readonly, gates, cfg).await
         }
         other => Err(format!("unknown mode {other}; use demo or bench").into()),
     }
@@ -87,7 +81,7 @@ async fn run_demo(
     write_pool: &PgPool,
     sql: Arc<dyn Sql>,
     readonly: Arc<PgReadOnlySql>,
-    plog: Arc<PartedLog<SqlParts<dyn Sql>>>,
+    gates: Arc<PgGateStore>,
 ) -> AppResult<()> {
     let mut out = std::io::stdout();
     LogIndexWriter::ensure_event_partitions(
@@ -140,14 +134,14 @@ async fn run_demo(
 
     for (idx, (scope, turn, at, prompt, answer, tool)) in samples.iter().enumerate() {
         let seq = u64::try_from(idx + 1).unwrap_or(1);
-        let body = encode_turn_row(seq, *at, turn, prompt, answer, tool)?;
-        plog.append(scope, &[(seq, body)]).await?;
+        append_gate_turn(gates.as_ref(), scope, seq, *at, turn, prompt, answer, tool).await?;
     }
 
-    let projector = LogProjector::sql(Arc::clone(&plog), Arc::clone(&sql))
+    let projector = GateLogProjector::sql(Arc::clone(&gates), Arc::clone(&sql))
         .with_classifier(classifier)
+        .with_dirty(gates.clone())
         .with_batch_size(256);
-    let stats = projector.drain_all().await?;
+    let stats = projector.drain_dirty().await?;
     writeln!(
         out,
         "projected {} entries across {} scopes ({} events)",
@@ -433,7 +427,7 @@ async fn run_bench(
     write_pool: &PgPool,
     sql: Arc<dyn Sql>,
     readonly: Arc<PgReadOnlySql>,
-    plog: Arc<PartedLog<SqlParts<dyn Sql>>>,
+    gates: Arc<PgGateStore>,
     cfg: BenchConfig,
 ) -> AppResult<()> {
     let BenchConfig {
@@ -509,7 +503,7 @@ async fn run_bench(
     let bounds = QueryBounds::default();
 
     let live_base = u64::try_from(base_at_ms + span_ms - 50_000).unwrap_or(1_764_800_000_000);
-    let writer_handle = spawn_live_writer(Arc::clone(&sql), Arc::clone(&plog), live_base);
+    let writer_handle = spawn_live_writer(Arc::clone(&sql), Arc::clone(&gates), live_base);
     let latencies = run_concurrent_readers(Arc::clone(&readonly), &setup, bounds, readers).await?;
     let _ = writer_handle.await;
 
@@ -625,27 +619,32 @@ async fn ingest_parallel(
 
 fn spawn_live_writer(
     sql: Arc<dyn Sql>,
-    plog: Arc<PartedLog<SqlParts<dyn Sql>>>,
+    gates: Arc<PgGateStore>,
     live_base: u64,
 ) -> nanocode_executor::JoinHandle<()> {
     nanocode_executor::spawn(async move {
         let classifier = Arc::new(PrefixClassifier::new(ScopeMeta::included("acme", "thread")));
-        let projector = LogProjector::sql(Arc::clone(&plog), sql)
+        let projector = GateLogProjector::sql(Arc::clone(&gates), sql)
             .with_classifier(classifier)
+            .with_dirty(gates.clone())
             .with_batch_size(256);
         for round in 0..40u64 {
             let scope = format!("live/acme/{}", round % 8);
             let seq = round + 1;
-            if let Ok(body) = encode_turn_row(
+            if append_gate_turn(
+                gates.as_ref(),
+                &scope,
                 seq,
                 live_base + round * 100,
                 &format!("live-t-{round}"),
                 "live concurrent write during agent SQL benchmark",
                 "completed without blocking read queries",
                 "exec_command",
-            ) {
-                let _ = plog.append(&scope, &[(seq, body)]).await;
-                let _ = projector.project_all_once().await;
+            )
+            .await
+            .is_ok()
+            {
+                let _ = projector.drain_dirty().await;
             }
         }
     })
@@ -888,51 +887,90 @@ fn append_synth_turn(batch: &mut ProjectedBatch, id: usize, scopes_count: usize,
     });
 }
 
-fn encode_turn_row(
+#[allow(clippy::too_many_arguments)]
+async fn append_gate_turn(
+    gates: &PgGateStore,
+    scope: &str,
     seq: u64,
-    at: u64,
+    at_ms: u64,
     turn: &str,
     prompt: &str,
     answer: &str,
     tool: &str,
-) -> AppResult<String> {
-    let raw = |value: Value| -> AppResult<Box<RawValue>> {
-        Ok(RawValue::from_string(value.to_string())?)
-    };
-    let records = vec![
-        Record::Event {
-            at,
-            event: raw(json!({ "text": prompt }))?,
+) -> AppResult<()> {
+    let session = Session::new(scope);
+    let head = gates.claim(&session).await?;
+    let mut writer = Writer::new(
+        session.clone(),
+        LiveContext::new(head),
+        Codec::Plain,
+        AtRisk::STANDARD,
+    );
+    writer
+        .retable(&[tool.to_owned()], |_, _, _| Err("unused".to_owned()))
+        .map_err(|err| format!("retable: {err:?}"))?;
+    writer
+        .value(ValueKind::Time, at_ms.to_le_bytes().to_vec())
+        .map_err(|err| format!("value: {err:?}"))?;
+    writer
+        .input(
+            InputClass::Prompt,
+            u128::from(seq).to_le_bytes(),
+            &encode_input_frame(turn, "alice", prompt),
+        )
+        .map_err(|err| format!("input: {err:?}"))?;
+    let _ = writer
+        .output(
             seq,
-            turn: Some(turn.to_owned()),
-        },
-        Record::Admitted {
-            digest: format!("d-{seq}"),
-            first: seq,
-            hand: None,
-            metadata: raw(json!({ "actor": "demo" }))?,
-            prompt: raw(json!({ "text": prompt }))?,
-            turn: turn.to_owned(),
-        },
-        Record::Call {
-            call_id: format!("c-{seq}"),
-            effect: EffectClass::None,
-            input: raw(json!({ "text": prompt }))?,
-            tool: tool.to_owned(),
-            turn: Some(turn.to_owned()),
-        },
-        Record::Model {
-            response: raw(json!({ "text": answer }))?,
-            turn: turn.to_owned(),
-        },
-        Record::Status {
-            status: Status::Finished {
-                last: seq,
-                outcome: Outcome::Completed,
-                result: raw(json!({ "text": answer }))?,
-            },
-            turn: turn.to_owned(),
-        },
-    ];
-    Ok(standalone_row(&records)?)
+            vec![
+                Block::ToolUse {
+                    id: format!("c-{seq}"),
+                    tool: 0,
+                    input: json!({ "text": prompt }).to_string().into_bytes(),
+                },
+                Block::Text(answer.to_owned()),
+            ],
+            500,
+            true,
+        )
+        .map_err(|err| format!("output: {err:?}"))?;
+    writer
+        .result(seq, 0, Status::Ok, answer.as_bytes())
+        .map_err(|err| format!("result: {err:?}"))?;
+    let encoded = writer
+        .reply(Outcome::Completed)
+        .map_err(|err| format!("reply: {err:?}"))?;
+    let head = gates
+        .append(&session, head, encoded)
+        .await
+        .map_err(|err| format!("append: {err:?}"))?;
+    writer
+        .committed(head)
+        .map_err(|err| format!("committed: {err:?}"))?;
+    writer
+        .published()
+        .map_err(|err| format!("published: {err:?}"))?;
+    Ok(())
+}
+
+fn put_var(out: &mut Vec<u8>, mut value: u64) {
+    while value >= 0x80 {
+        out.push(((value as u8) & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    out.push(value as u8);
+}
+
+fn encode_input_frame(turn_id: &str, actor: &str, prompt: &str) -> Vec<u8> {
+    let meta = json!({ "actor": actor }).to_string();
+    let val = json!({ "prompt": prompt }).to_string();
+    let mut out = Vec::with_capacity(turn_id.len() + meta.len() + val.len() + 16);
+    put_var(&mut out, turn_id.len() as u64);
+    out.extend_from_slice(turn_id.as_bytes());
+    put_var(&mut out, 0);
+    put_var(&mut out, 0);
+    put_var(&mut out, meta.len() as u64);
+    out.extend_from_slice(meta.as_bytes());
+    out.extend_from_slice(val.as_bytes());
+    out
 }

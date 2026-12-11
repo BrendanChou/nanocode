@@ -6,25 +6,49 @@ async fn run() -> ExampleResult<()> {
     use nanocode::{
         Tools,
         code_mode::runtime::ToolRuntime,
+        gates::log::{
+            AtRisk, Block, Codec, GateStore, InputClass, LiveContext, MemoryGates, Outcome,
+            Session, Status, ValueKind, Writer,
+        },
         log_query::{
-            LogQueryTools, MemoryLogIndex, PrefixClassifier, ProjectedBatch, ScopeMeta,
-            TenantContext, TenantPolicy, fold_records,
+            GateLogProjector, LogQueryTools, MemoryLogIndex, PrefixClassifier, ScopeMeta,
+            TenantContext, TenantPolicy,
         },
         tool_contract::{ToolContext, ToolOutputBody},
     };
-    use nanocode_turnlog::{EffectClass, Outcome, Record, Status};
-    use serde_json::{json, value::RawValue};
+    use serde_json::json;
     use std::io::Write as _;
     use std::sync::Arc;
 
-    let raw = |value: serde_json::Value| -> ExampleResult<Box<RawValue>> {
-        Ok(RawValue::from_string(value.to_string())?)
+    let put_var = |out: &mut Vec<u8>, mut value: u64| {
+        while value >= 0x80 {
+            out.push(((value as u8) & 0x7f) | 0x80);
+            value >>= 7;
+        }
+        out.push(value as u8);
+    };
+    let input_frame = |turn_id: &str, actor: &str, prompt: &str| -> Vec<u8> {
+        let meta = json!({ "actor": actor }).to_string();
+        let val = json!({ "prompt": prompt }).to_string();
+        let mut out = Vec::with_capacity(turn_id.len() + meta.len() + val.len() + 16);
+        put_var(&mut out, turn_id.len() as u64);
+        out.extend_from_slice(turn_id.as_bytes());
+        put_var(&mut out, 0);
+        put_var(&mut out, 0);
+        put_var(&mut out, meta.len() as u64);
+        out.extend_from_slice(meta.as_bytes());
+        out.extend_from_slice(val.as_bytes());
+        out
     };
 
-    let classifier = PrefixClassifier::new(ScopeMeta::included("acme", "thread"))
-        .exclude_prefix("assistant/", "assistant");
-
-    let mut batch = ProjectedBatch::default();
+    let classifier = Arc::new(
+        PrefixClassifier::new(ScopeMeta::included("acme", "thread"))
+            .exclude_prefix("assistant/", "assistant"),
+    );
+    let store = Arc::new(MemoryGates::new());
+    let index = MemoryLogIndex::new();
+    let projector =
+        GateLogProjector::memory(Arc::clone(&store), index.clone()).with_classifier(classifier);
     let sample_turns = [
         (
             "thread/deploy-42",
@@ -55,50 +79,63 @@ async fn run() -> ExampleResult<()> {
         ),
     ];
 
-    for (index, (scope, turn, at, prompt, answer, tool, tool_arg)) in
-        sample_turns.iter().enumerate()
+    for (idx, (scope, turn, at, prompt, answer, tool, tool_arg)) in sample_turns.iter().enumerate()
     {
-        let seq = u64::try_from(index + 1).unwrap_or(1);
-        let records = vec![
-            Record::Event {
-                at: *at,
-                event: raw(json!({ "text": prompt }))?,
+        let seq = u64::try_from(idx + 1).unwrap_or(1);
+        let session = Session::new(*scope);
+        let head = store.claim(&session).await?;
+        let mut writer = Writer::new(
+            session.clone(),
+            LiveContext::new(head),
+            Codec::Plain,
+            AtRisk::STANDARD,
+        );
+        writer
+            .retable(&[(*tool).to_owned()], |_, _, _| Err("unused".to_owned()))
+            .map_err(|err| format!("retable: {err:?}"))?;
+        writer
+            .value(ValueKind::Time, at.to_le_bytes().to_vec())
+            .map_err(|err| format!("value: {err:?}"))?;
+        writer
+            .input(
+                InputClass::Prompt,
+                u128::from(seq).to_le_bytes(),
+                &input_frame(turn, "alice", prompt),
+            )
+            .map_err(|err| format!("input: {err:?}"))?;
+        let _ = writer
+            .output(
                 seq,
-                turn: Some((*turn).to_owned()),
-            },
-            Record::Admitted {
-                digest: format!("d{seq}"),
-                first: seq,
-                hand: None,
-                metadata: raw(json!({ "actor": "alice" }))?,
-                prompt: raw(json!({ "text": prompt }))?,
-                turn: (*turn).to_owned(),
-            },
-            Record::Call {
-                call_id: format!("c{seq}"),
-                effect: EffectClass::None,
-                input: raw(json!({ "text": tool_arg }))?,
-                tool: (*tool).to_owned(),
-                turn: Some((*turn).to_owned()),
-            },
-            Record::Model {
-                response: raw(json!({ "text": answer }))?,
-                turn: (*turn).to_owned(),
-            },
-            Record::Status {
-                status: Status::Finished {
-                    last: seq,
-                    outcome: Outcome::Completed,
-                    result: raw(json!({ "text": answer }))?,
-                },
-                turn: (*turn).to_owned(),
-            },
-        ];
-        fold_records(scope, seq, &records, &classifier, &mut batch);
+                vec![
+                    Block::ToolUse {
+                        id: format!("c{seq}"),
+                        tool: 0,
+                        input: json!({ "text": tool_arg }).to_string().into_bytes(),
+                    },
+                    Block::Text((*answer).to_owned()),
+                ],
+                500,
+                true,
+            )
+            .map_err(|err| format!("output: {err:?}"))?;
+        writer
+            .result(seq, 0, Status::Ok, answer.as_bytes())
+            .map_err(|err| format!("result: {err:?}"))?;
+        let encoded = writer
+            .reply(Outcome::Completed)
+            .map_err(|err| format!("reply: {err:?}"))?;
+        let head = store
+            .append(&session, head, encoded)
+            .await
+            .map_err(|err| format!("append: {err:?}"))?;
+        writer
+            .committed(head)
+            .map_err(|err| format!("committed: {err:?}"))?;
+        writer
+            .published()
+            .map_err(|err| format!("published: {err:?}"))?;
+        projector.project_session_once(scope).await?;
     }
-
-    let index = MemoryLogIndex::new();
-    index.apply(&batch);
 
     let policy = Arc::new(TenantPolicy::new(|_ctx| {
         Ok(TenantContext {

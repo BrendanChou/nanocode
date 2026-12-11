@@ -126,9 +126,6 @@ impl Formats {
     #[must_use]
     pub fn writable() -> Format {
         let newest = REGISTRY[REGISTRY.len() - 1].format;
-        if crate::sim::mutated(crate::sim::Mutation::WritesUnreleasedFormat) {
-            return newest;
-        }
         let writable = REGISTRY
             .iter()
             .rev()
@@ -183,10 +180,6 @@ pub(crate) fn stamp_row(stamp: Stamp, body: &str) -> String {
     assert_eq!(row.len(), STAMPED.len_utf8() + STAMP_CHARS);
     row.push_str(body);
     row
-}
-
-pub(crate) fn starts(tag: char) -> bool {
-    REGISTRY.iter().any(|decoder| decoder.tags.contains(&tag))
 }
 
 pub(crate) fn open(seq: u64, text: &str) -> Result<Opened, StoreError> {
