@@ -1,4 +1,43 @@
 use std::collections::{HashMap, HashSet};
+use std::hash::{BuildHasher, Hasher};
+
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct HashBuildHasher;
+
+#[derive(Default)]
+pub(crate) struct HashHasher(u64);
+
+impl Hasher for HashHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        if let Some(head) = bytes.first_chunk::<8>() {
+            self.0 = u64::from_ne_bytes(*head);
+        } else {
+            let mut value = 0_u64;
+            for &byte in bytes {
+                value = value.wrapping_shl(8) | u64::from(byte);
+            }
+            self.0 = value;
+        }
+    }
+}
+
+impl BuildHasher for HashBuildHasher {
+    type Hasher = HashHasher;
+
+    #[inline]
+    fn build_hasher(&self) -> Self::Hasher {
+        HashHasher(0)
+    }
+}
+
+pub(crate) type DigestMap<V> = HashMap<Hash, V, HashBuildHasher>;
+pub(crate) type DigestSet = HashSet<Hash, HashBuildHasher>;
 
 use nanocode_digest::blake3;
 
@@ -94,8 +133,8 @@ pub struct Placed {
 
 #[derive(Clone, Debug, Default)]
 pub struct ContentIndex {
-    whole: HashMap<Hash, At>,
-    chunks: HashSet<Hash>,
+    whole: DigestMap<At>,
+    chunks: DigestSet,
 }
 
 impl ContentIndex {
@@ -178,7 +217,7 @@ impl ContentIndex {
         chunks
     }
 
-    pub(crate) const fn restored(whole: HashMap<Hash, At>, chunks: HashSet<Hash>) -> Self {
+    pub(crate) const fn restored(whole: DigestMap<At>, chunks: DigestSet) -> Self {
         Self { whole, chunks }
     }
 

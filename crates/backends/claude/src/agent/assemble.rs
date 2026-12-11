@@ -620,6 +620,8 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                     cache.plant_wire_body(body);
                 }
             }
+
+            #[cfg(not(nanocode_gates_only))]
             match (&builder.policy, &memory_budget) {
                 (Some(policy), Some(budget)) if policy.pages_messages() => {
                     cache.plan_bodies(Some(Arc::new(super::durable::StoredRecords::new(
@@ -629,6 +631,10 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
                 }
                 _ if builder.plan_request_bodies => cache.plan_bodies(None),
                 _ => {}
+            }
+            #[cfg(nanocode_gates_only)]
+            if builder.plan_request_bodies {
+                cache.plan_bodies(None);
             }
             cache
         },
@@ -712,6 +718,7 @@ pub(super) fn build_inner(mut builder: ClaudeBuilder) -> Result<(Arc<State>, Age
         parallel_safe_tools: builder.parallel_safe_tools,
         developer_notices: Atom::new(restored.developer_notices),
         persistence_ready: Notify::new(),
+        #[cfg(not(nanocode_gates_only))]
         paging: Slot::default(),
         words: Slot::default(),
         facts_head: Slot::default(),

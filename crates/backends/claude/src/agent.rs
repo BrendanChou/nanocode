@@ -48,9 +48,11 @@ mod turn;
 #[cfg(not(target_family = "wasm"))]
 mod web;
 use crate::execution::{Admission, ClaudeExecutionPolicy, Step};
+#[cfg(not(nanocode_gates_only))]
+pub use durable::checkpoint_thinking;
 pub use durable::{
-    ClaudeCheckpointView, checkpoint_thinking, decode_checkpoint, decode_session_checkpoint,
-    rewind_checkpoint, session_checkpoint,
+    ClaudeCheckpointView, decode_checkpoint, decode_session_checkpoint, rewind_checkpoint,
+    session_checkpoint,
 };
 use durable::{Cursor, Effect, Journal, Snapshot};
 use history::HistoryMessage;
@@ -184,6 +186,14 @@ const fn char_units(byte: u8) -> usize {
 fn head_end(bytes: &[u8], side: usize) -> usize {
     let mut units = 0;
     let mut at = 0;
+    while let Some(block) = bytes.get(at..at + 256) {
+        let more = utf16_units(block);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at += 256;
+    }
     while let Some(word) = bytes.get(at..at + 8) {
         let more = utf16_units(word);
         if units + more > side {
@@ -205,6 +215,14 @@ fn head_end(bytes: &[u8], side: usize) -> usize {
 fn tail_start(bytes: &[u8], side: usize) -> usize {
     let mut units = 0;
     let mut at = bytes.len();
+    while at >= 256 {
+        let more = utf16_units(&bytes[at - 256..at]);
+        if units + more > side {
+            break;
+        }
+        units += more;
+        at -= 256;
+    }
     while at >= 8 {
         let more = utf16_units(&bytes[at - 8..at]);
         if units + more > side {
@@ -1144,13 +1162,15 @@ pub struct ClaudeBuilder {
     initial_developer_notices: Vec<(String, String)>,
 }
 impl ClaudeBuilder {
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn initial_developer_notices(mut self, notices: Vec<(String, String)>) -> Self {
         self.initial_developer_notices = notices;
         self
     }
 
-    pub(crate) fn durable_initial_settings(&self) -> Result<nanocode_durability::InitialSettings> {
-        Ok(nanocode_durability::InitialSettings {
+    #[cfg(not(nanocode_gates_only))]
+    pub(crate) fn durable_initial_settings(&self) -> Result<crate::durability_rt::InitialSettings> {
+        Ok(crate::durability_rt::InitialSettings {
             thinking: if self.thinking_explicit
                 || self.thinking_mode.disabled()
                 || self.effort.is_some()
@@ -1304,6 +1324,7 @@ impl ClaudeBuilder {
         self.restored_execution_policy(policy, restored)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn paged_execution_policy(
         self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
@@ -1317,6 +1338,7 @@ impl ClaudeBuilder {
         self.restored_execution_policy(policy, restored)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn deferred_execution_policy(
         self,
         policy: Arc<dyn ClaudeExecutionPolicy>,
@@ -3309,14 +3331,16 @@ struct Refused<'a> {
     scope: RefusalFallbackScope,
 }
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) use durable::CodeCallPages;
 
+#[cfg(not(nanocode_gates_only))]
 pub(crate) struct ContinuationPages {
-    pub(crate) messages: Vec<nanocode_durability::EncodedPayload>,
-    pub(crate) code_calls: Option<Vec<nanocode_durability::EncodedPayload>>,
+    pub(crate) messages: Vec<crate::durability_rt::EncodedPayload>,
+    pub(crate) code_calls: Option<Vec<crate::durability_rt::EncodedPayload>>,
     pub(crate) code_call_pages: Option<CodeCallPages>,
-    pub(crate) compacted: Option<Vec<nanocode_durability::EncodedPayload>>,
-    pub(crate) compacted_pages: Option<nanocode_durability::Sequence>,
+    pub(crate) compacted: Option<Vec<crate::durability_rt::EncodedPayload>>,
+    pub(crate) compacted_pages: Option<crate::durability_rt::Sequence>,
     pub(crate) admits: Option<std::collections::HashSet<String>>,
 }
 
@@ -3343,13 +3367,15 @@ struct Conversation {
 
     #[serde(default, skip_serializing_if = "is_zero")]
     code_calls_omitted_rounds: u64,
+    #[cfg(not(nanocode_gates_only))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     code_call_pages: Option<CodeCallPages>,
     messages: history::History,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compacted: Vec<HistoryMessage>,
+    #[cfg(not(nanocode_gates_only))]
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    compacted_pages: Option<nanocode_durability::Sequence>,
+    compacted_pages: Option<crate::durability_rt::Sequence>,
     summary: String,
     active_context_tokens: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
@@ -3390,10 +3416,17 @@ impl Conversation {
     }
 
     fn code_call_rounds(&self) -> usize {
-        self.code_call_pages
-            .as_ref()
-            .map_or(0, CodeCallPages::rounds)
-            + self.code_calls.len()
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.code_call_pages
+                .as_ref()
+                .map_or(0, CodeCallPages::rounds)
+                + self.code_calls.len()
+        }
+        #[cfg(nanocode_gates_only)]
+        {
+            self.code_calls.len()
+        }
     }
 
     fn code_calls_over(&self, bytes: u64) -> bool {
@@ -4273,6 +4306,7 @@ struct State {
     conversation: Desk<Conversation>,
     developer_notices: Atom<Vec<(String, String)>>,
     persistence_ready: Notify,
+    #[cfg(not(nanocode_gates_only))]
     paging: Slot<durable::Paging>,
     words: Slot<history::Words>,
     facts_held: std::sync::atomic::AtomicUsize,
@@ -5193,6 +5227,7 @@ impl State {
         }
 
         snapshot.developer_notices = Vec::clone(&self.developer_notices.get());
+        #[cfg(not(nanocode_gates_only))]
         if let Some(deferred) = snapshot.conversation.deferred {
             let (conversation, stopped) = self.restored_conversation(deferred).await?;
             snapshot.conversation = conversation;
@@ -5336,7 +5371,7 @@ impl From<NanocodeError> for ResponseFailure {
 struct ResponseOutcome {
     hedge: HedgeOutcome,
     message: crate::MessageResponse,
-    record: Option<nanocode_durability::EncodedPayload>,
+    record: Option<crate::durability_rt::EncodedPayload>,
     upgrade: Option<durable::CodeOnlyUpgrade>,
 
     replayed: bool,
@@ -5566,13 +5601,13 @@ impl State {
         &self,
         child_id: &str,
         lineage: &Lineage,
-    ) -> Option<nanocode_durability::SessionRecord> {
+    ) -> Option<crate::durability_rt::SessionRecord> {
         if crate::sim::mutated(crate::sim::Mutation::FactsChildUnrecorded) {
             return None;
         }
         let workspace = self.workspace();
         Some(
-            nanocode_durability::SessionRecord::root(
+            crate::durability_rt::SessionRecord::root(
                 child_id,
                 claude_selection(&self.model()),
                 (!workspace.is_empty()).then(|| std::path::PathBuf::from(workspace)),
@@ -5595,15 +5630,15 @@ impl State {
         else {
             return Ok(Err(recipe));
         };
-        let session = nanocode_durability::DurableSession::open_shared_described(
+        let session = crate::durability_rt::DurableSession::open_shared_described(
             store,
             child_id.to_owned(),
             None,
             self.child_record(child_id, lineage),
         )
         .await
-        .map_err(nanocode_durability::agent_error)?;
-        nanocode_durability::DurableAgentExt::durability(recipe, session)
+        .map_err(crate::durability_rt::agent_error)?;
+        crate::durability_rt::DurableAgentExt::durability(recipe, session)
             .await
             .map(Ok)
     }
@@ -5620,15 +5655,15 @@ impl State {
         if crate::sim::mutated(crate::sim::Mutation::FactsForkInMemory) {
             return Ok(Ok(recipe));
         }
-        let session = nanocode_durability::DurableSession::open_shared_described(
+        let session = crate::durability_rt::DurableSession::open_shared_described(
             store,
             child_id.to_owned(),
             None,
             self.child_record(child_id, lineage),
         )
         .await
-        .map_err(nanocode_durability::agent_error)?;
-        let recipe = nanocode_durability::DurableAgentExt::durability(recipe, session).await?;
+        .map_err(crate::durability_rt::agent_error)?;
+        let recipe = crate::durability_rt::DurableAgentExt::durability(recipe, session).await?;
         if recipe.restored.is_some()
             && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory)
         {
@@ -6254,7 +6289,19 @@ impl State {
         })
     }
 
-    async fn compact_in_turn(
+    #[inline(never)]
+    fn compact_in_turn<'a>(
+        &'a self,
+        events: &'a AgentEventPublisher,
+        after_model_call_index: u32,
+        compaction: (&'a mut Conversation, &'a Cancellation, CompactionMode),
+        cursor: &'a Cursor,
+        step: &'a str,
+    ) -> AgentFuture<'a, Result<Usage>> {
+        Box::pin(self.compact_in_turn_inner(events, after_model_call_index, compaction, cursor, step))
+    }
+
+    async fn compact_in_turn_inner(
         &self,
         events: &AgentEventPublisher,
         after_model_call_index: u32,
@@ -6521,6 +6568,7 @@ impl State {
             {
                 scratch.sent = policy.prepared(scratch.sent);
                 if scratch.any_paged {
+                    #[cfg(not(nanocode_gates_only))]
                     let uncleared = scratch
                         .sent
                         .iter()
@@ -6528,6 +6576,7 @@ impl State {
                         .filter(|(_, message)| message.reaches_wire_uncleared())
                         .map(|(at, _)| at)
                         .collect::<Vec<_>>();
+                    #[cfg(not(nanocode_gates_only))]
                     if !uncleared.is_empty() {
                         let policy = self.policy.as_deref().ok_or_else(|| {
                             NanocodeError::InvalidRequest(
@@ -6594,6 +6643,7 @@ impl State {
             .map(|(at, _)| at)
             .collect::<Vec<_>>();
         let clean = uncleared.first().copied().unwrap_or(sent.len());
+        #[cfg(not(nanocode_gates_only))]
         if !uncleared.is_empty() {
             let policy = self.policy.as_deref().ok_or_else(|| {
                 NanocodeError::InvalidRequest(
@@ -6796,7 +6846,20 @@ impl State {
         request.apply_cache_ttl();
         request
     }
-    async fn response(
+    #[inline(never)]
+    fn response<'a>(
+        &'a self,
+        messages: &'a [HistoryMessage],
+        tools: Option<Vec<ClaudeToolSpec>>,
+        cancel: &'a Cancellation,
+        events: Option<&'a AgentEventPublisher>,
+        index: u32,
+        context: ResponseContext<'a>,
+    ) -> AgentFuture<'a, std::result::Result<ResponseOutcome, ResponseFailure>> {
+        Box::pin(self.response_inner(messages, tools, cancel, events, index, context))
+    }
+
+    async fn response_inner(
         &self,
         messages: &[HistoryMessage],
         tools: Option<Vec<ClaudeToolSpec>>,
@@ -7278,15 +7341,16 @@ impl State {
         telemetry::finish_compaction(&span, telemetry::elapsed_ns(started), result.as_ref().err());
         result
     }
-    async fn summarize_locked(
-        &self,
-        context: &mut Conversation,
-        cancel: &Cancellation,
+    #[inline(never)]
+    fn summarize_locked<'a>(
+        &'a self,
+        context: &'a mut Conversation,
+        cancel: &'a Cancellation,
         mode: CompactionMode,
-        cursor: &Cursor,
-        step: &str,
-    ) -> Result<Usage> {
-        turn::summarize_locked(self, context, cancel, mode, cursor, step).await
+        cursor: &'a Cursor,
+        step: &'a str,
+    ) -> AgentFuture<'a, Result<Usage>> {
+        Box::pin(turn::summarize_locked(self, context, cancel, mode, cursor, step))
     }
     #[allow(clippy::too_many_arguments)]
     async fn summarized_by_server(
@@ -7359,7 +7423,8 @@ impl State {
             }
         })
     }
-    async fn recover_server_turn(
+    #[inline(never)]
+    fn recover_server_turn_sync(
         &self,
         conversation: &mut Conversation,
         messages: &mut history::History,
@@ -7371,6 +7436,14 @@ impl State {
         self.discovered
             .update(|discovered| discovered.retain(|name| references.contains(name.as_str())));
         true
+    }
+
+    fn recover_server_turn(
+        &self,
+        conversation: &mut Conversation,
+        messages: &mut history::History,
+    ) -> std::future::Ready<bool> {
+        std::future::ready(self.recover_server_turn_sync(conversation, messages))
     }
 
     fn mentions_any(&self, messages: &history::History, words: &[&str]) -> bool {
@@ -7464,7 +7537,7 @@ impl State {
         self.images
             .store_prompt(&mut prompt.instruction)
             .await
-            .map_err(nanocode_durability::agent_store_error)
+            .map_err(crate::durability_rt::agent_store_error)
     }
 
     async fn accept_steer(
@@ -7506,7 +7579,16 @@ impl State {
         }
     }
 
-    async fn hold_turn(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
+    #[inline(never)]
+    fn hold_turn<'a>(
+        &'a self,
+        key: &'a BackendTurnKey,
+        cancel: &'a Cancellation,
+    ) -> AgentFuture<'a, Result<bool>> {
+        Box::pin(self.hold_turn_inner(key, cancel))
+    }
+
+    async fn hold_turn_inner(&self, key: &BackendTurnKey, cancel: &Cancellation) -> Result<bool> {
         let key = *key;
         let waiting = || {
             self.steering()
@@ -7551,7 +7633,18 @@ impl State {
         Ok(!waiting().await?)
     }
 
-    async fn consume_steering(
+    #[inline(never)]
+    fn consume_steering<'a>(
+        &'a self,
+        request: &'a BackendPrompt,
+        cursor: &'a mut Cursor,
+        pending: &'a mut history::History,
+        replaying_boundary: bool,
+    ) -> AgentFuture<'a, Result<bool>> {
+        Box::pin(self.consume_steering_inner(request, cursor, pending, replaying_boundary))
+    }
+
+    async fn consume_steering_inner(
         &self,
         request: &BackendPrompt,
         cursor: &mut Cursor,
@@ -7735,18 +7828,31 @@ impl State {
         }
     }
 
-    async fn call_tool(
-        &self,
-        id: &str,
-        name: &str,
+    #[inline(never)]
+    fn call_tool<'a>(
+        &'a self,
+        id: &'a str,
+        name: &'a str,
         input: (Value, Option<nanocode_sync::SharedStr>),
-        handler: &Handler,
-        events: &AgentEventPublisher,
-        control: (&Cursor, &Cancellation, Option<ClaudeToolReply>, bool),
-    ) -> Result<ContentBlock> {
-        turn::call_tool(self, id, name, input, handler, events, control).await
+        handler: &'a Handler,
+        events: &'a AgentEventPublisher,
+        control: (&'a Cursor, &'a Cancellation, Option<ClaudeToolReply>, bool),
+    ) -> AgentFuture<'a, Result<ContentBlock>> {
+        Box::pin(turn::call_tool(self, id, name, input, handler, events, control))
     }
-    async fn lifecycle(
+
+    #[inline(never)]
+    fn lifecycle<'a>(
+        &'a self,
+        cursor: &'a Cursor,
+        cancel: &'a Cancellation,
+        event_id: &'a str,
+        event: crate::ClaudeLifecycleEvent,
+    ) -> AgentFuture<'a, Result<crate::ClaudeLifecycleOutcome>> {
+        Box::pin(self.lifecycle_inner(cursor, cancel, event_id, event))
+    }
+
+    async fn lifecycle_inner(
         &self,
         cursor: &Cursor,
         cancel: &Cancellation,

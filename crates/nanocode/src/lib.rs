@@ -96,7 +96,7 @@ pub mod pi {
 pub use nanocode_backend_codex::CodexHarness;
 pub type Harness = nanocode_agent::Harness<Defaults>;
 pub type HarnessBuilder = nanocode_agent::HarnessBuilder<Defaults>;
-#[cfg(not(target_family = "wasm"))]
+#[cfg(all(not(target_family = "wasm"), not(nanocode_gates_only)))]
 pub mod runners {
     pub use nanocode_agent_host::*;
     pub use nanocode_store_sqlite::{
@@ -135,11 +135,16 @@ pub use nanocode_code_mode::remote::{
 };
 #[cfg(all(feature = "code-mode", not(nanocode_gates_only)))]
 pub use nanocode_code_mode::tool;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_tool_runtime::{
     Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
 };
+#[cfg(nanocode_gates_only)]
+pub use nanocode_tool_host::{
+    Failure, FunctionHandler, FunctionTool, ToolRecovery, Tools, ToolsBuilder, TypedHandler,
+};
 
-pub use nanocode_durability::DurableAgentExt;
+pub use nanocode_agent::durability::DurableAgentExt;
 
 #[cfg(all(not(target_family = "wasm"), not(nanocode_claude_only)))]
 pub mod hand {
@@ -296,13 +301,136 @@ impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormat
 }
 
 type Formats = BuiltinExtraFormats;
+#[cfg(nanocode_gates_only)]
+mod gates_defaults {
+    use std::{marker::PhantomData, sync::Arc};
+
+    use nanocode_agent::configuration::{
+        BuiltinFormats, DefaultRuntimeBackend, HostServices, RuntimeBackend, RuntimeDefaults,
+    };
+    use nanocode_agent_core::{Agent, AgentHandle, BackendId, Result, backend::BackendFuture};
+    use nanocode_tool_host::{Tool, Tools, ToolsBuildError};
+
+    pub struct Defaults<C, A, F = ()>(PhantomData<fn() -> (C, A, F)>);
+
+    impl<C, A, F> Clone for Defaults<C, A, F> {
+        fn clone(&self) -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<C, A, F> Default for Defaults<C, A, F> {
+        fn default() -> Self {
+            Self(PhantomData)
+        }
+    }
+
+    impl<C, A, F> nanocode_agent::CheckpointFormats for Defaults<C, A, F> {
+        fn register_formats(
+            _store: &crate::durability::SessionStore,
+        ) -> crate::durability::Result<()> {
+            Ok(())
+        }
+    }
+
+    pub struct Services;
+
+    impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
+        RuntimeDefaults for Defaults<C, A, F>
+    {
+        type Codex = C;
+        type Claude = A;
+        type Host = Services;
+
+        fn preferred_backend(existing: &[BackendId]) -> Option<BackendId> {
+            [C::backend_id(), A::backend_id()]
+                .into_iter()
+                .find(|id| existing.contains(id))
+        }
+
+        fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
+            let mut backends: Vec<Arc<dyn RuntimeBackend>> = Vec::new();
+            if !existing.contains(&C::backend_id())
+                && let Some(backend) = C::native_default()
+            {
+                backends.push(Arc::new(backend));
+            }
+            if !existing.contains(&A::backend_id())
+                && let Some(backend) = A::native_default()
+            {
+                backends.push(Arc::new(backend));
+            }
+            backends
+        }
+
+        fn default_store() -> crate::durability::Result<crate::durability::SessionStore> {
+            Err(crate::durability::Error::InvalidState(
+                "a gates-only build requires an explicit gate store".into(),
+            ))
+        }
+
+        fn default_gates(
+        ) -> Option<crate::durability::Result<Arc<nanocode_gates::GateFacts>>> {
+            None
+        }
+
+        fn build(self) -> Result<Arc<Services>> {
+            Ok(Arc::new(Services))
+        }
+
+        fn disable_machine_tools(&mut self) {}
+    }
+
+    impl HostServices for Services {
+        fn prepare_tools(
+            &self,
+            _handle: &AgentHandle,
+            tools: Tools,
+            _store: Option<crate::durability::SharedStore>,
+        ) -> std::result::Result<Tools, ToolsBuildError> {
+            Ok(tools)
+        }
+
+        fn shared_tools(&self, _direct: bool) -> BackendFuture<Result<Vec<Arc<dyn Tool>>>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+
+        fn register<'a>(
+            &'a self,
+            _agent: &'a Agent,
+            _direct: bool,
+        ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + 'a>> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn unregister(&self, _session_id: &str) {}
+
+        fn unavailable(&self) -> Option<String> {
+            None
+        }
+
+        fn close(&self) {}
+
+        fn shutdown(&self) -> BackendFuture<Result<()>> {
+            Box::pin(async { Ok(()) })
+        }
+    }
+}
+
+#[cfg(not(nanocode_gates_only))]
 pub type Defaults = nanocode_agent_host::Defaults<CodexBackend, ClaudeHarness, Formats>;
+#[cfg(nanocode_gates_only)]
+pub type Defaults = gates_defaults::Defaults<CodexBackend, ClaudeHarness, Formats>;
 pub type Nanocode = nanocode_agent::Runtime<Defaults>;
 pub use nanocode_agent::{AgentRuntime, CheckpointFormats, Runtime, RuntimeBuilder};
 pub use nanocode_agent_config::configuration::{RuntimeBackend, RuntimeDefaults};
+#[cfg(not(nanocode_gates_only))]
 pub type ClaudeDefaults =
     nanocode_agent_host::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
-#[cfg(not(nanocode_claude_only))]
+#[cfg(nanocode_gates_only)]
+pub type ClaudeDefaults =
+    gates_defaults::Defaults<Absent<ClaudeHarness>, ClaudeHarness, Formats>;
+#[cfg(all(not(nanocode_claude_only), not(nanocode_gates_only)))]
 pub type CodexDefaults = nanocode_agent_host::Defaults<CodexHarness, Absent<CodexHarness>, Formats>;
 
 pub enum Absent<F> {
@@ -379,7 +507,9 @@ pub use nanocode_agent::{
 
 #[cfg(not(nanocode_gates_only))]
 pub use nanocode_log_query_runtime as log_query;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_mcp_events as mcp_events;
+#[cfg(not(nanocode_gates_only))]
 pub use nanocode_scope as scope;
 
 pub mod gates {
@@ -403,12 +533,15 @@ pub mod gates {
 
 pub mod session_host {
     pub use nanocode_agent::Guarded;
+    #[cfg(not(nanocode_gates_only))]
     pub use nanocode_agent::{
-        Attach, Base, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError,
-        InboxHost, LogEntry, LogPage, LoggedEvent, Missing, MovedQueued, Next, PassEnd, Recording,
-        Replaced, ResumeError, SessionLog, Settled, Started, Submission, Submitted, TurnInbox,
-        TurnLog, TurnRecord, TurnRetry, TurnState, Unresumable, Verdict, Wake, base_checkpoint,
-        inbox_sim, settle_pending, submission_digest,
+        Base, Missing, ResumeError, Settled, Unresumable, base_checkpoint, settle_pending,
+    };
+    pub use nanocode_agent::{
+        Attach, Delivery, Dispatch, Driven, EventLog, Halt, ImportedTurn, InboxError, InboxHost,
+        LogEntry, LogPage, LoggedEvent, MovedQueued, Next, PassEnd, Recording, Replaced,
+        SessionLog, Started, Submission, Submitted, TurnInbox, TurnLog, TurnRecord, TurnRetry,
+        TurnState, Verdict, Wake, inbox_sim, submission_digest,
     };
 }
 
@@ -437,7 +570,7 @@ pub mod agent {
 pub use nanocode_backend_claude as claude;
 
 #[doc(inline)]
-pub use nanocode_durability as durability;
+pub use nanocode_agent::durability;
 
 #[cfg(feature = "subagents")]
 #[doc(inline)]
@@ -492,7 +625,9 @@ pub mod prelude {
     pub use crate::AgentEvents;
     #[cfg(not(nanocode_claude_only))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
-    pub use crate::durability::{MemoryStore, SessionStore};
+    #[cfg(not(nanocode_gates_only))]
+    pub use crate::durability::MemoryStore;
+    pub use crate::durability::SessionStore;
     #[cfg(not(nanocode_claude_only))]
     pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
     #[cfg(not(nanocode_claude_only))]
@@ -503,7 +638,10 @@ pub mod prelude {
 
 #[doc(hidden)]
 pub mod __private {
+    #[cfg(not(nanocode_gates_only))]
     pub use nanocode_tool_runtime::__private::*;
+    #[cfg(nanocode_gates_only)]
+    pub use nanocode_tool_host::__private::*;
 }
 
 #[cfg(not(nanocode_claude_only))]
@@ -513,7 +651,6 @@ pub mod codex_tools {
     pub use nanocode_backend_codex::builtin_tools::*;
 }
 
-#[cfg(not(nanocode_gates_only))]
 #[cfg(not(nanocode_gates_only))]
 pub use tools as code_mode;
 
@@ -528,6 +665,6 @@ pub mod backend {
         ModelSelection, NanocodeError, Result, RuntimeTools, SessionCheckpoint, SpawnOptions,
         Thinking, TurnResult,
     };
-    pub use nanocode_durability::{CheckpointFormat, DurableBackendRegistration};
+    pub use nanocode_agent::durability::{CheckpointFormat, DurableBackendRegistration};
     pub use nanocode_tools::{Tool, ToolCollection, ToolContext, ToolInput};
 }

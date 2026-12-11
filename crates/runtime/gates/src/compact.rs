@@ -149,7 +149,17 @@ impl GateSession {
             }))
     }
 
-    pub(crate) async fn compacted(
+    #[inline(never)]
+    pub(crate) fn compacted<'a>(
+        &'a mut self,
+        decision: &'a RawValue,
+        response: &'a RawValue,
+        extract: &'a dyn Extract,
+    ) -> crate::GateFuture<'a, Result<Committed, GatesError>> {
+        Box::pin(self.compacted_inner(decision, response, extract))
+    }
+
+    async fn compacted_inner(
         &mut self,
         decision: &RawValue,
         response: &RawValue,

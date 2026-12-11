@@ -3,7 +3,7 @@ use crate::{
     OutputConfig, PlannedMessage, Role, Splice, ToolResultContent, WireMessage, WireStamp,
 };
 use memchr::memmem::Finder;
-use nanocode_durability::EncodedPayload;
+use crate::durability_rt::EncodedPayload;
 use nanocode_sync::{SharedStr, SwapOption};
 use nanocode_sys::TipVec;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -245,6 +245,7 @@ impl History {
         self.record_edit_at(at);
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn replace_at(&mut self, index: usize, message: HistoryMessage) {
         self.messages.as_mut_slice()[index] = message;
         self.record_edit_at(index);
@@ -506,58 +507,43 @@ const PAGED_MARK: u32 = 1 << 17;
 const STORED_MARK: u32 = 1 << 18;
 const HAS_OUTPUT_MARK: u32 = 1 << 19;
 
-const SHARED_STEM: &str = "tool_";
+const RESIDENT_BITS: u32 =
+    (1 << 0) | (1 << 4) | (1 << 7) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 12) | (1 << 13);
 
-struct Scanner {
-    stem: Finder<'static>,
-    stemmed: Vec<(u32, usize, &'static str)>,
-    plain: Vec<(u32, Finder<'static>)>,
-    escaped: Vec<(u32, Finder<'static>, Finder<'static>)>,
-    resident_bits: u32,
-    resident_extra: Vec<Finder<'static>>,
+const fn scan_hash2(a: u8, b: u8) -> usize {
+    (((a as usize) << 6) ^ (b as usize)) & 2047
 }
 
-static SCANNER: LazyLock<Scanner> = LazyLock::new(|| {
-    assert!(
-        WORDS
-            .iter()
-            .enumerate()
-            .all(|(at, word)| word_at(word) == Some(at)),
-        "every word maps to its own bit"
-    );
-    let mut scanner = Scanner {
-        stem: Finder::new(SHARED_STEM),
-        stemmed: Vec::new(),
-        plain: Vec::new(),
-        escaped: Vec::new(),
-        resident_bits: 0,
-        resident_extra: Vec::new(),
-    };
-    for (at, word) in WORDS.iter().enumerate() {
-        let bit = 1 << at;
-        let encoded = serde_json::to_string(word).expect("a word serializes");
-        let escaped = &encoded[1..encoded.len() - 1];
-        match word.find(SHARED_STEM) {
-            Some(offset) => {
-                assert_eq!(escaped, *word, "a stemmed word needs no escape");
-                scanner.stemmed.push((bit, offset, word));
+const fn build_scan_shift() -> [u8; 2048] {
+    let prefixes: [&[u8; 5]; 8] = [
+        b"<syst",
+        b"image",
+        b"docum",
+        b"think",
+        b"compa",
+        b"tool_",
+        b"ToolS",
+        b"This ",
+    ];
+    let mut table = [4_u8; 2048];
+    let mut p = 0;
+    while p < prefixes.len() {
+        let pat = prefixes[p];
+        let mut j = 0;
+        while j < 4 {
+            let h = scan_hash2(pat[j], pat[j + 1]);
+            let shift = (3 - j) as u8;
+            if shift < table[h] {
+                table[h] = shift;
             }
-            None if escaped == *word => scanner.plain.push((bit, Finder::new(word))),
-            None => {
-                scanner
-                    .escaped
-                    .push((bit, Finder::new(word), Finder::new(escaped).into_owned()))
-            }
+            j += 1;
         }
+        p += 1;
     }
-    for word in RESIDENT {
-        match word_at(word) {
-            Some(at) => scanner.resident_bits |= 1 << at,
-            None => scanner.resident_extra.push(Finder::new(word)),
-        }
-    }
-    scanner
-});
+    table
+}
+
+const SCAN_SHIFT: [u8; 2048] = build_scan_shift();
 
 #[derive(Clone, Copy)]
 pub(crate) struct Scan {
@@ -570,46 +556,217 @@ impl Scan {
     pub(crate) const fn json_words(self) -> u32 {
         self.escaped | WORDS_KNOWN
     }
+
+    pub(crate) const fn resident(self) -> bool {
+        self.resident
+    }
+}
+
+#[inline(always)]
+fn scan_check_at(
+    bytes: &[u8],
+    i: usize,
+    raw: &mut u32,
+    escaped: &mut u32,
+    resident_doc: &mut bool,
+) {
+    let at = i - 4;
+    match (bytes[i - 1], bytes[i]) {
+        (b's', b't') => {
+            if bytes[at..].starts_with(b"<system-reminder>") {
+                if bytes.get(at + 17) == Some(&b'\n') {
+                    *raw |= 1 << 0;
+                } else if bytes[at + 17..].starts_with(br"\n") {
+                    *escaped |= 1 << 0;
+                }
+            }
+        }
+        (b'g', b'e') => {
+            if *raw & (1 << 1) == 0 && bytes[at..].starts_with(b"image") {
+                *raw |= 1 << 1;
+                *escaped |= 1 << 1;
+            }
+        }
+        (b'u', b'm') => {
+            if bytes[at..].starts_with(b"document") {
+                *raw |= 1 << 2;
+                *escaped |= 1 << 2;
+                if !*resident_doc
+                    && at >= 1
+                    && bytes[at - 1] == b'"'
+                    && bytes.get(at + 8) == Some(&b'"')
+                {
+                    *resident_doc = true;
+                }
+            }
+        }
+        (b'n', b'k') => {
+            if *raw & (1 << 3) == 0 && bytes[at..].starts_with(b"thinking") {
+                *raw |= 1 << 3;
+                *escaped |= 1 << 3;
+            }
+        }
+        (b'p', b'a') => {
+            if *raw & (1 << 4) == 0 && bytes[at..].starts_with(b"compaction") {
+                *raw |= 1 << 4;
+                *escaped |= 1 << 4;
+            }
+        }
+        (b'l', b'_') => {
+            if bytes[at..].starts_with(b"tool_") {
+                let mut found = 1 << 5;
+                let tail = &bytes[at + 5..];
+                if tail.starts_with(b"use") {
+                    found |= 1 << 6;
+                    if at >= 7 && bytes[at - 7..at] == *b"server_" {
+                        found |= 1 << 7;
+                    }
+                } else if tail.starts_with(b"search_tool_result") {
+                    found |= 1 << 8;
+                } else if tail.starts_with(b"reference") {
+                    found |= 1 << 12;
+                } else if tail.starts_with(b"result") && at >= 1 && bytes[at - 1] == b'_' {
+                    found |= 1 << 10;
+                }
+                if at >= 4 && bytes[at - 4..at] == *b"mcp_" {
+                    found |= 1 << 9;
+                }
+                *raw |= found;
+                *escaped |= found;
+            }
+        }
+        (b'l', b'S') => {
+            if *raw & (1 << 11) == 0 && bytes[at..].starts_with(b"ToolSearch") {
+                *raw |= 1 << 11;
+                *escaped |= 1 << 11;
+            }
+        }
+        (b's', b' ') => {
+            if *raw & (1 << 13) == 0
+                && bytes[at..].starts_with(super::COMPACT_CONTINUED.as_bytes())
+            {
+                *raw |= 1 << 13;
+                *escaped |= 1 << 13;
+            }
+        }
+        _ => {}
+    }
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const fn teddy_luts() -> ([[u8; 16]; 3], [[u8; 16]; 3]) {
+    let suffixes: [&[u8; 3]; 8] = [
+        b"yst",
+        b"age",
+        b"cum",
+        b"ink",
+        b"mpa",
+        b"ol_",
+        b"olS",
+        b"is ",
+    ];
+    let mut lo = [[0_u8; 16]; 3];
+    let mut hi = [[0_u8; 16]; 3];
+    let mut p = 0;
+    while p < 8 {
+        let bit = 1_u8 << p;
+        let mut k = 0;
+        while k < 3 {
+            let c = suffixes[p][k];
+            lo[k][(c & 0x0f) as usize] |= bit;
+            hi[k][(c >> 4) as usize] |= bit;
+            k += 1;
+        }
+        p += 1;
+    }
+    (lo, hi)
+}
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+const TEDDY_LUTS: ([[u8; 16]; 3], [[u8; 16]; 3]) = teddy_luts();
+
+#[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+#[inline(always)]
+fn load_v128(c: &[u8; 16]) -> core::arch::wasm32::v128 {
+    core::arch::wasm32::u64x2(
+        u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]),
+        u64::from_le_bytes([c[8], c[9], c[10], c[11], c[12], c[13], c[14], c[15]]),
+    )
 }
 
 pub(crate) fn scan(json: &str) -> Scan {
-    let scanner = &*SCANNER;
     let bytes = json.as_bytes();
-    let mut raw = 0;
-    let mut escaped = 0;
-    for (bit, finder) in &scanner.plain {
-        if finder.find(bytes).is_some() {
-            raw |= bit;
-            escaped |= bit;
-        }
-    }
-    for (bit, word, encoded) in &scanner.escaped {
-        if word.find(bytes).is_some() {
-            raw |= bit;
-        }
-        if encoded.find(bytes).is_some() {
-            escaped |= bit;
-        }
-    }
-    let stemmed = scanner.stemmed.iter().fold(0, |bits, (bit, ..)| bits | bit);
-    let mut found = 0;
-    for at in scanner.stem.find_iter(bytes) {
-        for &(bit, offset, word) in &scanner.stemmed {
-            if at >= offset && bytes[at - offset..].starts_with(word.as_bytes()) {
-                found |= bit;
+    let len = bytes.len();
+    let mut raw = 0_u32;
+    let mut escaped = 0_u32;
+    let mut resident_doc = false;
+    let mut i = 4_usize;
+
+    #[cfg(all(target_arch = "wasm32", target_feature = "simd128"))]
+    if len >= 20 {
+        use core::arch::wasm32::*;
+        let lo0 = load_v128(&TEDDY_LUTS.0[0]);
+        let hi0 = load_v128(&TEDDY_LUTS.1[0]);
+        let lo1 = load_v128(&TEDDY_LUTS.0[1]);
+        let hi1 = load_v128(&TEDDY_LUTS.1[1]);
+        let lo2 = load_v128(&TEDDY_LUTS.0[2]);
+        let hi2 = load_v128(&TEDDY_LUTS.1[2]);
+        let mask0f = u8x16_splat(0x0f);
+        let zero = u8x16_splat(0);
+
+        let mut prev_buf = [0_u8; 16];
+        prev_buf[14] = bytes[2];
+        prev_buf[15] = bytes[3];
+        let mut prev = load_v128(&prev_buf);
+
+        let (chunks, _) = bytes[4..].as_chunks::<16>();
+        for (idx, chunk) in chunks.iter().enumerate() {
+            let v2 = load_v128(chunk);
+            let v1 = i8x16_shuffle::<15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30>(prev, v2);
+            let v0 = i8x16_shuffle::<14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29>(prev, v2);
+            prev = v2;
+
+            let m2 = v128_and(
+                i8x16_swizzle(lo2, v128_and(v2, mask0f)),
+                i8x16_swizzle(hi2, u8x16_shr(v2, 4)),
+            );
+            let m1 = v128_and(
+                i8x16_swizzle(lo1, v128_and(v1, mask0f)),
+                i8x16_swizzle(hi1, u8x16_shr(v1, 4)),
+            );
+            let hit12 = v128_and(m1, m2);
+            if v128_any_true(hit12) {
+                let m0 = v128_and(
+                    i8x16_swizzle(lo0, v128_and(v0, mask0f)),
+                    i8x16_swizzle(hi0, u8x16_shr(v0, 4)),
+                );
+                let hit = v128_and(hit12, m0);
+                if v128_any_true(hit) {
+                    let base = 4 + idx * 16;
+                    let mut mask = u8x16_bitmask(u8x16_ne(hit, zero));
+                    while mask != 0 {
+                        let lane = mask.trailing_zeros() as usize;
+                        mask &= mask - 1;
+                        scan_check_at(bytes, base + lane, &mut raw, &mut escaped, &mut resident_doc);
+                    }
+                }
             }
         }
-        if found == stemmed {
-            break;
-        }
+        i = 4 + chunks.len() * 16;
     }
-    raw |= found;
-    escaped |= found;
-    let resident = raw & scanner.resident_bits != 0
-        || scanner
-            .resident_extra
-            .iter()
-            .any(|finder| finder.find(bytes).is_some());
+
+    while i < len {
+        let a = bytes[i - 1];
+        let b = bytes[i];
+        let shift = SCAN_SHIFT[scan_hash2(a, b)];
+        if shift != 0 {
+            i += usize::from(shift);
+            continue;
+        }
+        scan_check_at(bytes, i, &mut raw, &mut escaped, &mut resident_doc);
+        i += 1;
+    }
+    let resident = (raw & RESIDENT_BITS) != 0 || resident_doc;
     Scan {
         raw,
         escaped,
@@ -806,17 +963,7 @@ impl ColdSlot {
     }
 }
 
-const RESIDENT: [&str; 9] = [
-    super::DEVELOPER_NOTICE_OPEN,
-    "server_tool_use",
-    "mcp_tool_",
-    "_tool_result",
-    "ToolSearch",
-    "tool_reference",
-    "compaction",
-    super::COMPACT_CONTINUED,
-    "\"document\"",
-];
+
 
 fn resident(json: &str) -> bool {
     scan(json).resident
@@ -1706,6 +1853,7 @@ impl HistoryMessage {
         }
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn loaded(json: &str) -> serde_json::Result<Self> {
         serde_json::from_str::<Message>(json).map(Self::settled)
     }
@@ -1745,6 +1893,7 @@ impl HistoryMessage {
         Ok(Self(Arc::new(entry), wire_id()))
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn cleared(&self) -> Self {
         Self(Arc::clone(&self.0), self.1 | CLEARED_WIRE)
     }
@@ -2060,6 +2209,7 @@ impl HistoryMessage {
         ))
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn committed(&self) {
         if self.0.content().is_none() {
             return;
@@ -2076,6 +2226,7 @@ impl HistoryMessage {
         }
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn index_only(&self) {
         if self.has_cleared_bit() || crate::sim::mutated(crate::sim::Mutation::IndexHoldsPayload) {
             return;
@@ -2304,7 +2455,7 @@ impl HistoryMessage {
 
     pub(super) fn restored(
         record: EncodedPayload,
-    ) -> std::result::Result<Self, nanocode_durability::Error> {
+    ) -> std::result::Result<Self, crate::durability_rt::Error> {
         #[derive(Deserialize)]
         struct PayloadMeta<'a> {
             role: Role,
@@ -2316,12 +2467,12 @@ impl HistoryMessage {
         let (role, output_config) = {
             let json = record.json()?;
             let meta = serde_json::from_str::<PayloadMeta<'_>>(json)
-                .map_err(nanocode_durability::Error::InvalidPayload)?;
+                .map_err(crate::durability_rt::Error::InvalidPayload)?;
             if !meta.content.get().starts_with('[')
                 || crate::sim::mutated(crate::sim::Mutation::WireTypedKept)
             {
                 let message = serde_json::from_str::<Message>(json)
-                    .map_err(nanocode_durability::Error::InvalidPayload)?;
+                    .map_err(crate::durability_rt::Error::InvalidPayload)?;
                 return Ok(Self::recorded(message, record));
             }
             (meta.role, meta.output_config)
@@ -2347,6 +2498,7 @@ impl HistoryMessage {
         Ok(Self(Arc::new(entry), wire_id()))
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn restored_stored(record: EncodedPayload) -> std::result::Result<Self, String> {
         let json = record.json().map_err(|error| error.to_string())?;
         if json.contains("\"paged\"") {
@@ -3137,10 +3289,12 @@ struct Round {
 }
 
 impl CodeRound {
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn record(&self) -> serde_json::Result<EncodedPayload> {
         Ok(self.0.record.clone())
     }
@@ -3184,6 +3338,7 @@ impl<'de> Deserialize<'de> for CodeRound {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 static ADMITTED_EPOCH: AtomicU64 = AtomicU64::new(1);
 const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_PRIME: u64 = 0x0100_0000_01b3;
@@ -3275,6 +3430,7 @@ impl AdmittedRun {
 pub(super) struct AdmittedIds {
     runs: Vec<Arc<AdmittedRun>>,
     len: usize,
+    #[cfg(not(nanocode_gates_only))]
     epoch: u64,
 }
 
@@ -3283,6 +3439,7 @@ impl Default for AdmittedIds {
         Self {
             runs: Vec::new(),
             len: 0,
+            #[cfg(not(nanocode_gates_only))]
             epoch: ADMITTED_EPOCH.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -3293,6 +3450,7 @@ impl Clone for AdmittedIds {
         Self {
             runs: self.runs.clone(),
             len: self.len,
+            #[cfg(not(nanocode_gates_only))]
             epoch: ADMITTED_EPOCH.fetch_add(1, Ordering::Relaxed),
         }
     }
@@ -3325,10 +3483,12 @@ impl AdmittedIds {
         self.len == 0
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) const fn len(&self) -> usize {
         self.len
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) const fn epoch(&self) -> u64 {
         self.epoch
     }
@@ -3354,11 +3514,13 @@ impl AdmittedIds {
         })
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn before(&self, end: usize) -> impl Iterator<Item = &str> {
         assert!(end <= self.len, "a mark never passes the admitted ids");
         self.ids_from(0).take(end)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(super) fn since(&self, seen: usize) -> impl Iterator<Item = &str> {
         self.ids_from(seen)
     }

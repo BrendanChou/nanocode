@@ -113,20 +113,23 @@ pub(super) fn fork(
         if !snapshot.has_conversation() {
             return Err(NanocodeError::ForkBeforeCompletedTurn);
         }
-        if let Some(sequence) = snapshot.conversation.compacted_pages.clone() {
-            let parent = state.policy.as_ref().ok_or_else(|| {
-                NanocodeError::InvalidRequest(
-                    "a paged compacted history needs its parent's execution policy".into(),
-                )
-            })?;
-            let persisted = parent.load_sequence(sequence).await?;
-            durable::prepend_compacted(&mut snapshot.conversation, persisted)?;
+        #[cfg(not(nanocode_gates_only))]
+        {
+            if let Some(sequence) = snapshot.conversation.compacted_pages.clone() {
+                let parent = state.policy.as_ref().ok_or_else(|| {
+                    NanocodeError::InvalidRequest(
+                        "a paged compacted history needs its parent's execution policy".into(),
+                    )
+                })?;
+                let persisted = parent.load_sequence(sequence).await?;
+                durable::prepend_compacted(&mut snapshot.conversation, persisted)?;
+            }
+            if let Some(parent) = &state.policy {
+                durable::unpage(&mut snapshot.conversation, parent.as_ref()).await?;
+            }
+            durable::materialize_code_calls(state.policy.as_deref(), &mut snapshot.conversation)
+                .await?;
         }
-        if let Some(parent) = &state.policy {
-            durable::unpage(&mut snapshot.conversation, parent.as_ref()).await?;
-        }
-        durable::materialize_code_calls(state.policy.as_deref(), &mut snapshot.conversation)
-            .await?;
 
         snapshot.tasks = None;
         snapshot.conversation.pending_continuation = false;

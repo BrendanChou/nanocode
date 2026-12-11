@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use nanocode_durability_core::{FoldError, SectionSource};
 
 use super::{Cold, ColdGate, Gates, LiveContext, LiveError, Segment, Tally};
-use crate::content::{At, ContentIndex};
+use crate::content::{At, ContentIndex, DigestMap, DigestSet, HashBuildHasher};
 use crate::dictionary::{self, Level};
 use crate::store::{ChunkKey, Head};
 use crate::wire::{
@@ -1012,10 +1012,13 @@ impl LiveContext {
         }
         let total_whole: usize = directory.iter().map(|(w, _, _, _)| *w).sum();
         let total_keys: usize = directory.iter().map(|(_, k, _, _)| *k).sum();
-        let mut wholes = HashMap::with_capacity(total_whole);
-        let mut hashes: HashSet<Hash> = HashSet::with_capacity(unplaced.len() + total_keys);
+        let mut wholes: DigestMap<At> =
+            HashMap::with_capacity_and_hasher(total_whole, HashBuildHasher);
+        let mut hashes: DigestSet =
+            HashSet::with_capacity_and_hasher(unplaced.len() + total_keys, HashBuildHasher);
         hashes.extend(unplaced);
-        let mut placed = HashMap::with_capacity(total_keys);
+        let mut placed: DigestMap<ChunkKey> =
+            HashMap::with_capacity_and_hasher(total_keys, HashBuildHasher);
         let mut kept = Vec::with_capacity(runs);
         let mut floor = 0_u64;
         for (whole, keys, bytes, last) in directory {
@@ -1100,7 +1103,8 @@ impl LiveContext {
             ids.push(id);
         }
         let whole_hashes = sorted_hashes(&mut fixed, whole, "live whole contents in order")?;
-        let mut wholes = HashMap::with_capacity(whole);
+        let mut wholes: DigestMap<At> =
+            HashMap::with_capacity_and_hasher(whole, HashBuildHasher);
         for hash in whole_hashes {
             let seq = fixed.var()?;
             let entry = fixed.var()?;
@@ -1108,9 +1112,11 @@ impl LiveContext {
         }
         let unplaced = sorted_hashes(&mut fixed, chunks, "live chunk hashes in order")?;
         let key_hashes = sorted_hashes(&mut fixed, keys, "live chunk keys in order")?;
-        let mut hashes: HashSet<Hash> = HashSet::with_capacity(chunks + keys);
+        let mut hashes: DigestSet =
+            HashSet::with_capacity_and_hasher(chunks + keys, HashBuildHasher);
         hashes.extend(unplaced);
-        let mut placed = HashMap::with_capacity(keys);
+        let mut placed: DigestMap<ChunkKey> =
+            HashMap::with_capacity_and_hasher(keys, HashBuildHasher);
         for hash in key_hashes {
             let seq = fixed.var()?;
             let ord = u32::try_from(fixed.var()?).map_err(|_| unsorted("live chunk key ord"))?;

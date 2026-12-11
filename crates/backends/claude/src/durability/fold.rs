@@ -1317,12 +1317,13 @@ impl Raw {
             .expect("a Claude message serializes")
             .into();
         let scanned = crate::agent::scan(&json);
-        let index = crate::agent::packed_index(&json, message, scanned)
-            .map(Arc::from)
-            .unwrap_or_else(|| Arc::from([]));
+        let sealable = message.output_config.is_none()
+            && !scanned.resident()
+            && !matches!(message.role, Role::System);
+        let index = (!sealable).then(|| Arc::from([]));
         Self {
             words: scanned.json_words(),
-            index: Some(index),
+            index,
             has_output_config: message.output_config.is_some(),
             results: typed_results(message),
             json,
@@ -3389,6 +3390,7 @@ impl ClaudeFold {
             .find_map(|message| message.content.iter().find(answered).cloned())
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn based(checkpoint: &RawValue) -> Result<Vec<Message>, FoldError> {
         let mut fold = Self::default();
         fold.base(
@@ -3402,6 +3404,7 @@ impl ClaudeFold {
         Ok(fold.messages.iter().filter_map(|k| k.owned()).collect())
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn seeded(checkpoint: &RawValue) -> Result<Vec<ClaudeDecision>, FoldError> {
         let mut fold = Self::default();
         fold.base(
@@ -3654,6 +3657,7 @@ impl ClaudeFold {
         Some((take_count, prev_system, has_system))
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn append_wire_body_bytes(
         section: &nanocode_sync::SectionBytes,
         expected_messages: usize,

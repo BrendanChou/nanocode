@@ -519,6 +519,7 @@ impl From<Box<RawValue>> for RawInput {
     }
 }
 
+#[cfg(not(target_family = "wasm"))]
 fn empty_raw_input() -> RawInput {
     RawInput::empty_object()
 }

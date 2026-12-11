@@ -1,5 +1,5 @@
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::fmt;
 
 use nanocode_durability_core::StoreError;
@@ -791,7 +791,7 @@ pub struct LiveContext {
     entries: Vec<LiveEntry>,
     tally: Tally,
     index: ContentIndex,
-    chunks: HashMap<Hash, ChunkKey>,
+    chunks: crate::content::DigestMap<ChunkKey>,
     seen: SeenSet,
     template: Option<Hash>,
     resident: usize,

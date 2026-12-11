@@ -242,12 +242,16 @@ version = "0.7.0"
 dependencies = [
  "nanocode-agent-core",
  "nanocode-durability",
+ "nanocode-durability-core",
  "nanocode-gatelog",
  "nanocode-gates",
+ "nanocode-platform",
  "nanocode-process-contracts",
  "nanocode-sync",
  "nanocode-tool-contracts",
  "nanocode-tool-host",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]

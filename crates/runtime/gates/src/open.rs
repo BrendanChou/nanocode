@@ -251,7 +251,15 @@ fn json(bytes: &[u8]) -> Result<Box<RawValue>, GatesError> {
 }
 
 impl GateSession {
-    pub(crate) async fn plain_chunks(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
+    #[inline(never)]
+    pub(crate) fn plain_chunks<'a>(
+        &'a self,
+        hashes: &'a [Hash],
+    ) -> crate::GateFuture<'a, Result<Vec<ChunkRow>, GatesError>> {
+        Box::pin(self.plain_chunks_inner(hashes))
+    }
+
+    async fn plain_chunks_inner(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
         let writer = self.writer()?;
         let live = writer.live();
         let pending = writer.pending_chunks();
@@ -307,7 +315,12 @@ impl GateSession {
         }
     }
 
-    pub async fn bytes(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
+    #[inline(never)]
+    pub fn bytes<'a>(&'a self, content: &'a Content) -> crate::GateFuture<'a, Result<Vec<u8>, GatesError>> {
+        Box::pin(self.bytes_inner(content))
+    }
+
+    async fn bytes_inner(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
         let live = self.live()?;
         match &*live.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),
@@ -495,7 +508,18 @@ impl GateSession {
         Ok(())
     }
 
-    async fn turn_fact(
+    #[inline(never)]
+    fn turn_fact<'a>(
+        &'a self,
+        cursor: &'a mut TurnCursor,
+        entry: &'a Entry,
+        extract: &'a dyn Extract,
+        each: &'a mut (dyn FnMut(OwnedFact<Box<RawValue>>) + Send),
+    ) -> crate::GateFuture<'a, Result<(), GatesError>> {
+        Box::pin(self.turn_fact_inner(cursor, entry, extract, each))
+    }
+
+    async fn turn_fact_inner(
         &self,
         cursor: &mut TurnCursor,
         entry: &Entry,
@@ -656,7 +680,19 @@ impl GateSession {
     }
 
     #[inline(never)]
-    pub(crate) async fn walked(
+    pub(crate) fn walked<'a>(
+        &'a mut self,
+        walk: &'a mut Walk,
+        index: usize,
+        keep_reads: bool,
+        extract: &'a dyn Extract,
+        tools: &'a dyn Tools,
+        out: &'a mut Vec<OwnedFact<Box<RawValue>>>,
+    ) -> crate::GateFuture<'a, Result<bool, GatesError>> {
+        Box::pin(self.walked_inner(walk, index, keep_reads, extract, tools, out))
+    }
+
+    async fn walked_inner(
         &mut self,
         walk: &mut Walk,
         index: usize,

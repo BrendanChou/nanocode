@@ -50,12 +50,14 @@ pub struct HarnessBuilder<D = NoFormats> {
     defaults: HashMap<HarnessFamily, ModelSelection>,
     thinking_defaults: HashMap<HarnessFamily, Thinking>,
 
+    #[cfg(not(nanocode_gates_only))]
     recovery_store: Option<crate::durability::SessionStore>,
     remote: Option<Arc<dyn AgentFactory>>,
     working_directory: Option<WorkingDirectoryResolver>,
 }
 
 impl<D: CheckpointFormats> HarnessBuilder<D> {
+    #[cfg(feature = "full")]
     pub(crate) fn remote_children(mut self, remote: Arc<dyn AgentFactory>) -> Self {
         self.remote = Some(remote);
         self
@@ -69,6 +71,7 @@ impl<D: CheckpointFormats> HarnessBuilder<D> {
         self
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub(crate) fn recovery_store(mut self, store: crate::durability::SessionStore) -> Self {
         self.recovery_store = Some(store);
         self
@@ -106,6 +109,7 @@ impl<D: CheckpointFormats> HarnessBuilder<D> {
                 defaults: self.defaults,
                 thinking_defaults: self.thinking_defaults,
 
+                #[cfg(not(nanocode_gates_only))]
                 recovery_store: self.recovery_store,
                 remote: self.remote,
                 working_directory: self.working_directory,
@@ -125,6 +129,7 @@ impl<D: CheckpointFormats> HarnessBuilder<D> {
                 defaults: self.defaults,
                 thinking_defaults: self.thinking_defaults,
 
+                #[cfg(not(nanocode_gates_only))]
                 recovery_store: self.recovery_store,
                 remote: self.remote,
                 working_directory: self.working_directory,
@@ -188,6 +193,7 @@ impl<D: CheckpointFormats> Harness<D> {
             .await
     }
 
+    #[cfg(not(nanocode_gates_only))]
     pub async fn open(
         &self,
         store: &crate::durability::SessionStore,
@@ -229,6 +235,47 @@ impl<D: CheckpointFormats> Harness<D> {
             .await
     }
 
+    #[cfg(nanocode_gates_only)]
+    pub async fn open(
+        &self,
+        store: &crate::durability::SessionStore,
+        session_id: &str,
+    ) -> AgentResult {
+        D::register_formats(store).map_err(catalog_error)?;
+        let summary = store
+            .summary(session_id)
+            .await
+            .map_err(catalog_error)?
+            .ok_or_else(|| {
+                catalog_error(crate::durability::Error::SessionNotFound {
+                    session_id: session_id.to_owned(),
+                })
+            })?;
+        let model = summary.record.model.clone();
+        let thinking = summary
+            .record
+            .initial
+            .map_or_else(|| model.default_thinking(), |initial| initial.thinking);
+        let options = SpawnOptions::new()
+            .harness(model.family())
+            .harness_model(model)
+            .thinking(thinking);
+        options.validate_harness()?;
+        let durable_state = store.open_durable(session_id, Some(summary.record));
+        self.inner
+            .clone()
+            .construct(
+                None,
+                options,
+                None,
+                Reopen {
+                    checkpoint: None,
+                    durable_state: Some(durable_state),
+                },
+            )
+            .await
+    }
+
     pub fn spawn_factory(&self) -> Arc<dyn AgentFactory> {
         Arc::new(RoutedFactory {
             inner: Arc::clone(&self.inner),
@@ -255,6 +302,7 @@ struct Router {
     defaults: HashMap<HarnessFamily, ModelSelection>,
     thinking_defaults: HashMap<HarnessFamily, Thinking>,
 
+    #[cfg(not(nanocode_gates_only))]
     recovery_store: Option<crate::durability::SessionStore>,
     remote: Option<Arc<dyn AgentFactory>>,
     working_directory: Option<WorkingDirectoryResolver>,
@@ -587,6 +635,7 @@ impl AgentFactory for RoutedFactory {
                         return remote.restore(parent, checkpoint, host_context).await;
                     }
 
+                    #[cfg(not(nanocode_gates_only))]
                     let (checkpoint, provider) = match &inner.recovery_store {
                         Some(store) => store
                             .recovery(checkpoint)
@@ -594,6 +643,9 @@ impl AgentFactory for RoutedFactory {
                             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?,
                         None => (checkpoint, None),
                     };
+                    #[cfg(nanocode_gates_only)]
+                    let (checkpoint, provider): (SessionCheckpoint, Option<String>) =
+                        (checkpoint, None);
                     if provider.is_none() && checkpoint.family() == parent.harness_family() {
                         return parent
                             .restore_native_runtime(checkpoint, host_context)

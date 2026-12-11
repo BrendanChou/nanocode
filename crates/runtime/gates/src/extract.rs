@@ -176,13 +176,13 @@ impl Messages {
     fn raw_block(&self, raw: &RawValue) -> Result<Block, String> {
         let fields: Fields<'_> =
             serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
-        match field_str(&fields, KIND).as_deref() {
+        match field_str_cow(&fields, KIND).as_deref() {
             Some("text") if fields.0.len() == TEXT_FIELDS => field_str(&fields, "text")
                 .map(Block::Text)
                 .ok_or_else(|| "a text block has no text".to_owned()),
             Some("tool_use") => {
                 let id = field_str(&fields, "id");
-                let tool = field_str(&fields, "name").and_then(|name| self.tool(&name));
+                let tool = field_str_cow(&fields, "name").and_then(|name| self.tool(&name));
                 match (id, tool) {
                     (Some(id), Some(tool)) => {
                         let input = field_raw(&fields, "input")
@@ -273,12 +273,27 @@ impl<'de> Deserialize<'de> for Fields<'de> {
     }
 }
 
-fn field_str(fields: &Fields<'_>, name: &str) -> Option<String> {
+fn json_str_cow(raw: &str) -> Option<Cow<'_, str>> {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        let inner = &bytes[1..bytes.len() - 1];
+        if !inner.contains(&b'\\') {
+            return Some(Cow::Borrowed(&raw[1..raw.len() - 1]));
+        }
+    }
+    serde_json::from_str::<String>(raw).ok().map(Cow::Owned)
+}
+
+fn field_str_cow<'a>(fields: &'a Fields<'a>, name: &str) -> Option<Cow<'a, str>> {
     fields
         .0
         .iter()
         .find(|(k, _)| k == name)
-        .and_then(|(_, v)| serde_json::from_str(v.get()).ok())
+        .and_then(|(_, v)| json_str_cow(v.get()))
+}
+
+fn field_str(fields: &Fields<'_>, name: &str) -> Option<String> {
+    field_str_cow(fields, name).map(Cow::into_owned)
 }
 
 fn field_raw<'a>(fields: &'a Fields<'a>, name: &str) -> Option<&'a RawValue> {

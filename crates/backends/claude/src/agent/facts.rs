@@ -1,7 +1,7 @@
 use super::*;
 use crate::MessageView;
 use crate::durability::{ClaudeDecision, ClaudeFacts, ClaudeFold};
-use nanocode_durability::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
+use crate::durability_rt::facts::{EffectResult, Fact, Intent, IntentTarget, ModelOut};
 
 fn raw(value: &impl Serialize) -> Result<Box<serde_json::value::RawValue>> {
     serde_json::value::to_raw_value(value).map_err(provider_error)
@@ -45,8 +45,8 @@ struct Run {
 }
 
 fn changed_runs(
-    folded: &[Option<nanocode_durability::facts::Digest>],
-    live: &[nanocode_durability::facts::Digest],
+    folded: &[Option<crate::durability_rt::facts::Digest>],
+    live: &[crate::durability_rt::facts::Digest],
     prefix: usize,
     suffix: usize,
 ) -> Vec<Run> {
@@ -120,7 +120,19 @@ impl State {
             .map_or(TOOL_RESULT_TOKEN_LIMIT, std::num::NonZeroU64::get)
     }
 
-    pub(super) async fn sync_facts(
+    #[inline(never)]
+    pub(super) fn sync_facts<'a>(
+        &'a self,
+        turn: &'a str,
+        template_profile: (&'a MessagesRequest, Option<&'a crate::FrozenWireProfile>),
+        carried: (Option<&'a str>, Option<&'a str>),
+        messages: &'a history::History,
+        conversation: &'a Conversation,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.sync_facts_inner(turn, template_profile, carried, messages, conversation))
+    }
+
+    async fn sync_facts_inner(
         &self,
         turn: &str,
         (template, wire_profile): (&MessagesRequest, Option<&crate::FrozenWireProfile>),
@@ -132,6 +144,7 @@ impl State {
             return Ok(());
         };
         let standing_input = if facts.facts_only() {
+            #[cfg(not(nanocode_gates_only))]
             if conversation.code_call_pages.is_some() {
                 return Err(provider_error(
                     "a facts-only Claude session keeps every code round in memory",
@@ -516,7 +529,7 @@ impl State {
     async fn sent_digests(
         &self,
         messages: &[HistoryMessage],
-    ) -> Result<Vec<nanocode_durability::facts::Digest>> {
+    ) -> Result<Vec<crate::durability_rt::facts::Digest>> {
         let encode = |message: &Message| serde_json::to_string(message).map_err(ClaudeError::from);
         let mut live = Vec::with_capacity(messages.len());
         for message in messages {
@@ -524,7 +537,7 @@ impl State {
                 true => self.original_digests(message).await?,
                 false => crate::WireMessage::digests(message, &encode).map_err(provider_error)?,
             };
-            live.push(nanocode_durability::facts::Digest::from_bytes(
+            live.push(crate::durability_rt::facts::Digest::from_bytes(
                 *digests.sent().as_bytes(),
             ));
         }
@@ -546,7 +559,7 @@ impl State {
             .paged_original()
             .expect("a message that reaches the wire uncleared is paged");
         let loaded = match policy
-            .load_records(vec![nanocode_durability::EncodedPayload::from_key(
+            .load_records(vec![crate::durability_rt::EncodedPayload::from_key(
                 &original,
             )])
             .await
@@ -561,7 +574,7 @@ impl State {
             Err(error) => return Err(error.into()),
         };
         let [record] =
-            <[nanocode_durability::EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
+            <[crate::durability_rt::EncodedPayload; 1]>::try_from(loaded).map_err(|loaded| {
                 durable::recovery_error(format!(
                     "loading a paged message returned {}",
                     loaded.len()
@@ -582,7 +595,7 @@ impl State {
         let (folded, open) = facts
             .read(move |fold| (fold.digests_from(known), !fold.unrendered().is_empty()))
             .await?;
-        let same = |folded: &Option<nanocode_durability::facts::Digest>, live| {
+        let same = |folded: &Option<crate::durability_rt::facts::Digest>, live| {
             folded.as_ref() == Some(live)
         };
         let prefix = folded
@@ -641,11 +654,37 @@ impl State {
         Ok(())
     }
 
-    pub(super) async fn fact_model(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn fact_model<'a>(
+        &'a self,
+        turn: &'a str,
+        response: &'a crate::MessageResponse,
+        record: Option<&'a nanocode_durability_core::EncodedPayload>,
+        replayed: bool,
+        duration_ns: Option<u64>,
+        attempt: Option<u32>,
+        time_to_first_event_ns: Option<u64>,
+        time_to_first_output_ns: Option<u64>,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.fact_model_inner(
+            turn,
+            response,
+            record,
+            replayed,
+            duration_ns,
+            attempt,
+            time_to_first_event_ns,
+            time_to_first_output_ns,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fact_model_inner(
         &self,
         turn: &str,
         response: &crate::MessageResponse,
-        record: Option<&nanocode_durability::EncodedPayload>,
+        record: Option<&crate::durability_rt::EncodedPayload>,
         replayed: bool,
         duration_ns: Option<u64>,
         attempt: Option<u32>,
@@ -700,7 +739,7 @@ impl State {
         let Some(facts) = self.facts().filter(|facts| facts.facts_only()) else {
             return Ok(());
         };
-        let fact = Fact::Decision(nanocode_durability::facts::Decision::Route {
+        let fact = Fact::Decision(crate::durability_rt::facts::Decision::Route {
             model: model.to_owned(),
         });
         facts.commit(fact).await.map(drop)
@@ -864,7 +903,31 @@ impl State {
         facts.commit(fact).await.map(drop)
     }
 
-    pub(super) async fn fact_result(
+    #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
+    pub(super) fn fact_result<'a>(
+        &'a self,
+        id: &'a str,
+        content: &'a ToolResultContent,
+        is_error: bool,
+        metadata: Option<&'a Value>,
+        tool_name: Option<&'a str>,
+        tool_duration_ns: Option<u64>,
+        tool_structured_result: Option<&'a Value>,
+    ) -> AgentFuture<'a, Result<()>> {
+        Box::pin(self.fact_result_inner(
+            id,
+            content,
+            is_error,
+            metadata,
+            tool_name,
+            tool_duration_ns,
+            tool_structured_result,
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn fact_result_inner(
         &self,
         id: &str,
         content: &ToolResultContent,

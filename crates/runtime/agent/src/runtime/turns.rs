@@ -8,7 +8,7 @@ use crate::{
     session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
-use nanocode_durability::facts::COMPLETION_REQUEST_PREFIX;
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {
@@ -212,6 +212,7 @@ impl AgentRuntime {
         }
     }
 
+    #[cfg(feature = "full")]
     pub(crate) async fn completed_after(
         &self,
         session_id: &str,
@@ -223,6 +224,7 @@ impl AgentRuntime {
             .map_err(catalog_error)
     }
 
+    #[cfg(feature = "full")]
     pub(crate) async fn answers_after(
         &self,
         session_id: &str,

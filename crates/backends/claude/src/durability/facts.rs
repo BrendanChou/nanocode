@@ -1,7 +1,7 @@
 use std::{future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{NanocodeError, Result};
-use nanocode_durability::facts::{
+use crate::durability_rt::facts::{
     Decision, Fact, FactLog, FoldError, Folded, Input, InputKind, OwnedFact, PackSource,
     commit_fact_with, fold_facts,
 };
@@ -115,8 +115,8 @@ struct Owner {
     skip_close_snapshot: bool,
 }
 
-fn store_error(error: nanocode_durability::StoreError) -> NanocodeError {
-    nanocode_durability::agent_store_error(error)
+fn store_error(error: crate::durability_rt::StoreError) -> NanocodeError {
+    crate::durability_rt::agent_store_error(error)
 }
 
 fn raw(value: &impl serde::Serialize) -> Result<Box<serde_json::value::RawValue>> {
@@ -174,7 +174,7 @@ struct Sections {
 
 struct WireBody(nanocode_backend_claude_client::WireBodySection);
 
-impl nanocode_durability::facts::SectionSource for WireBody {
+impl crate::durability_rt::facts::SectionSource for WireBody {
     fn section_len(&self) -> u64 {
         self.0.len()
     }
@@ -230,7 +230,7 @@ impl PackSource for Deferred {
         self.folded.state().pack_with(&self.packing, write)
     }
 
-    fn split(&self) -> std::result::Result<Option<nanocode_durability::facts::Split>, FoldError> {
+    fn split(&self) -> std::result::Result<Option<crate::durability_rt::facts::Split>, FoldError> {
         let held = &self.sections;
         let mut split = match held {
             _ if !self.folded.state().holds_cold() && !crate::sim::cold_section_forced() => {
@@ -239,7 +239,7 @@ impl PackSource for Deferred {
                     head.extend_from_slice(chunk);
                     Ok(())
                 })?;
-                nanocode_durability::facts::Split {
+                crate::durability_rt::facts::Split {
                     head,
                     sections: Vec::new(),
                 }
@@ -252,7 +252,7 @@ impl PackSource for Deferred {
         if let Some(wire) = held.wire_body.as_ref() {
             split.sections.push((
                 crate::durability::v7::WIRE_BODY_KIND,
-                Arc::clone(wire) as Arc<dyn nanocode_durability::facts::SectionSource>,
+                Arc::clone(wire) as Arc<dyn crate::durability_rt::facts::SectionSource>,
             ));
         }
         Ok(Some(split))
@@ -266,7 +266,7 @@ fn serve(mut owner: Owner, mut jobs: mpsc::UnboundedReceiver<Job>) -> impl Futur
         }
         if owner.log.remembers()
             && let Some(folded) = owner.folded.take()
-            && let Ok(snapshot) = folded.snapshot()
+            && let Ok(snapshot) = folded.packed()
         {
             owner.log.remember(snapshot);
         }
@@ -297,7 +297,7 @@ impl Owner {
         if self.empty {
             self.empty = false;
             let mut folded =
-                Folded::<ClaudeFold>::over(nanocode_durability::facts::Values::default());
+                Folded::<ClaudeFold>::over(crate::durability_rt::facts::Values::default());
             self.index_idle(&mut folded);
             return Ok(folded);
         }
@@ -355,7 +355,7 @@ impl Owner {
             .fetch_add(1, std::sync::atomic::Ordering::AcqRel);
         self.synced.clear();
         self.synced_stamp = None;
-        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
+        if !matches!(refused, crate::durability_rt::StoreError::NotCommitted(_))
             || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
         {
             return Err(store_error(refused));
@@ -400,7 +400,7 @@ impl Owner {
         let mut folded =
             match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await {
                 Ok((folded, _)) => folded,
-                Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+                Err(crate::durability_rt::StoreError::NotCommitted(_)) => {
                     fold_facts::<ClaudeFold>(&*self.log)
                         .await
                         .map_err(store_error)?
@@ -455,7 +455,7 @@ impl Owner {
         let folded = match commit_fact_with(&*self.log, folded, |_| Ok(None::<OwnedFact<_>>)).await
         {
             Ok((folded, _)) => folded,
-            Err(nanocode_durability::StoreError::NotCommitted(_)) => {
+            Err(crate::durability_rt::StoreError::NotCommitted(_)) => {
                 fold_facts::<ClaudeFold>(&*self.log)
                     .await
                     .map_err(store_error)?
@@ -654,7 +654,7 @@ impl ClaudeFacts {
             .await?
     }
 
-    pub(crate) async fn holds(&self, input: nanocode_durability::facts::InputKind) -> Result<bool> {
+    pub(crate) async fn holds(&self, input: crate::durability_rt::facts::InputKind) -> Result<bool> {
         self.run(move |owner| {
             Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
         })

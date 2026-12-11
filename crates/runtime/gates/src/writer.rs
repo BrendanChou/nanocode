@@ -349,12 +349,13 @@ impl GateSession {
         self.snapshot_absent_at.take() == Some(last)
     }
 
-    pub async fn read(
+    #[inline(never)]
+    pub fn read(
         store: Arc<dyn GateStore>,
         session: Session,
         policy: Policy,
-    ) -> Result<Self, GatesError> {
-        Self::open(store, session, policy).await
+    ) -> crate::GateFuture<'static, Result<Self, GatesError>> {
+        Box::pin(Self::open(store, session, policy))
     }
 
     pub async fn open_resumed(
@@ -1228,7 +1229,12 @@ impl GateSession {
         }
         Ok(())
     }
-    pub async fn flush(&mut self) -> Result<Committed, GatesError> {
+    #[inline(never)]
+    pub fn flush<'a>(&'a mut self) -> crate::GateFuture<'a, Result<Committed, GatesError>> {
+        Box::pin(self.flush_inner())
+    }
+
+    async fn flush_inner(&mut self) -> Result<Committed, GatesError> {
         let combined = match &self.lane {
             Lane::Reading(writer) if writer.sending().is_some() => {
                 if !crate::sim::mutated(crate::sim::Mutation::StaleClaimed)

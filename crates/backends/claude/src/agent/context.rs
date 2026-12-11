@@ -3,6 +3,7 @@ use serde_json::json;
 
 enum Noticed {
     Appended(Option<Snapshot>),
+    #[allow(dead_code)]
     Retry,
 }
 
@@ -106,17 +107,20 @@ async fn persist_notice(
                 )
                 .await?;
             policy.complete_step(operation, step, Value::Null).await?;
-        } else if policy.journals_continuation()
-            && let Err(error) = policy
-                .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
-                .await
-        {
-            if error.execution_policy_disposition()
-                == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
+        } else {
+            #[cfg(not(nanocode_gates_only))]
+            if policy.journals_continuation()
+                && let Err(error) = policy
+                    .checkpoint(serde_json::to_value(&snapshot).map_err(provider_error)?)
+                    .await
             {
-                return Ok(Noticed::Retry);
+                if error.execution_policy_disposition()
+                    == Some(nanocode_agent_core::ExecutionPolicyDisposition::Retry)
+                {
+                    return Ok(Noticed::Retry);
+                }
+                return Err(error);
             }
-            return Err(error);
         }
     }
     state.developer_notices.update(|queued| {

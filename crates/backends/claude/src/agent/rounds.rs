@@ -18,7 +18,7 @@ pub(super) fn run_rounds<'a>(
             return Err(NanocodeError::TurnCancelled);
         }
         state.clear_side_view();
-        let mut prompt = prompt_messages(&request.prompt)?;
+        let prompt = prompt_messages(&request.prompt)?;
         let key = request.key;
         let developer_notice_ids = state
             .steering()
@@ -95,238 +95,18 @@ pub(super) fn run_rounds<'a>(
         let mut pending = cursor.pending.clone();
         super::async_tools::revive(state, &pending, &request.events, &cursor);
         if !cursor.prepared {
-            cursor.instruction_revision = request.prompt.instruction_revision();
-            let submitted = prompt
-                .iter()
-                .flat_map(|m| m.content.iter())
-                .filter_map(|b| match b {
-                    ContentBlock::Text { text, .. } => Some(text.as_str()),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join("\n");
-            if state.lifecycle_opened.read(Option::is_none) {
-                let event = match state
-                    .subagent_type_resolver
-                    .as_ref()
-                    .and_then(|resolve| resolve(&state.session_id))
-                    .or_else(|| state.subagent_type.clone())
-                {
-                    Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStart {
-                        agent_id: state.session_id.clone(),
-                        agent_type,
-                    },
-                    None => crate::ClaudeLifecycleEvent::SessionStart {
-                        source: if !conversation.lifecycle_started
-                            && conversation.messages.is_empty()
-                            && conversation.summary.is_empty()
-                        {
-                            "startup"
-                        } else {
-                            "resume"
-                        }
-                        .into(),
-                    },
-                };
-                state
-                    .flush_for_lifecycle(&event, &mut cursor, conversation, journal)
-                    .await?;
-                let outcome = state
-                    .lifecycle(&cursor, cancel, "session-start", event)
-                    .await?;
-                State::hook_context(conversation, &outcome);
-                for context in outcome.additional_context {
-                    prompt.insert(0, Message::text(Role::User, context));
-                }
-                conversation.lifecycle_started = true;
-                state.lifecycle_opened.set(Some(
-                    cursor
-                        .operation
-                        .clone()
-                        .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
-                ));
-            }
-            let event = crate::ClaudeLifecycleEvent::UserPromptSubmit { prompt: submitted };
-            state
-                .flush_for_lifecycle(&event, &mut cursor, conversation, journal)
-                .await?;
-            let outcome = state
-                .lifecycle(&cursor, cancel, "user-prompt-submit", event)
-                .await?;
-            State::hook_context(conversation, &outcome);
-            match outcome.decision {
-                crate::ClaudeLifecycleDecision::Block(reason)
-                | crate::ClaudeLifecycleDecision::Stop(reason) => {
-                    return Err(unsupported(&format!(
-                        "UserPromptSubmit hook blocked prompt: {reason}"
-                    )));
-                }
-                crate::ClaudeLifecycleDecision::Continue => {}
-            }
-            for context in outcome.additional_context {
-                prompt.push(Message::text(Role::User, context));
-            }
-
-            state.finalize_server_turn(conversation).await;
-
-            let incoming_tokens = prompt
-                .iter()
-                .flat_map(|message| message.content.iter())
-                .filter_map(|block| match block {
-                    ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
-                    _ => None,
-                })
-                .fold(0u64, u64::saturating_add);
-            if conversation.allows_auto_compaction()
-                && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
-                && conversation
-                    .active_context_tokens
-                    .saturating_add(incoming_tokens)
-                    >= cursor.threshold
-            {
-                state
-                    .stage_cursor(&mut cursor, conversation, journal)
-                    .await?;
-                state.flush_journal(journal).await?;
-                add_usage(
-                    usage,
-                    &state
-                        .compact_in_turn(
-                            &request.events,
-                            0,
-                            (conversation, cancel, CompactionMode::Automatic),
-                            &cursor,
-                            "prepare-compact",
-                        )
-                        .await?,
-                );
-            }
-            let mut notices = state.context_notices(conversation);
-            notices.extend(state.developer_notices.update(|queued| {
-                let mut notices = Vec::new();
-                queued.retain(|(id, text)| {
-                    if cursor.developer_notice_ids.contains(id) {
-                        notices.push(text.clone());
-                        false
-                    } else {
-                        true
-                    }
-                });
-                notices
-            }));
-            prompt.splice(
-                0..0,
-                notices.into_iter().map(|text| {
-                    Message::text(
-                        Role::User,
-                        format!("{DEVELOPER_NOTICE_OPEN}{text}{DEVELOPER_NOTICE_CLOSE}"),
-                    )
-                }),
-            );
-            if !conversation.summary.is_empty() {
-                state.load_all(&[&conversation.messages]).await?;
-            }
-            pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
-            if cursor.template.effort_updates {
-                let pinned = match conversation.effort_pin {
-                    EffortPin::Pinned(pinned) => pinned,
-                    EffortPin::Unpinned => cursor
-                        .template
-                        .output_config
-                        .as_ref()
-                        .and_then(|config| config.effort),
-                };
-                conversation.effort_pin = EffortPin::Pinned(pinned);
-                let in_effect = state
-                    .output_config_in_effect_history(&pending)
-                    .and_then(|config| config.effort)
-                    .or(pinned);
-                if let Some(effort) = state.effort()
-                    && in_effect != Some(effort)
-                {
-                    pending.push(Message::effort(effort).into());
-                }
-            }
-            let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
-            let first = state.upstream_context && is_first_user;
-            if is_first_user && let Some(message) = prompt.last_mut() {
-                if first {
-                    if let Some(status) = state.git_status().await {
-                        message.content.insert(0, ContentBlock::text(status));
-                    }
-                } else if let Some(status) = state.explicit_git_status() {
-                    message.content.insert(0, ContentBlock::text(status));
-                }
-            }
-            if state.fold_finish
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::folded_finish_notice_with(state.finish_checks()),
-                ));
-            }
-            if state.brief_final
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::BRIEF_FINAL,
-                ));
-            }
-            if state.stop_at_target
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message.content.push(ContentBlock::text(
-                    nanocode_tool_host::deadline::STOP_AT_TARGET,
-                ));
-            }
-            if state.lean_cells
-                && state.headless
-                && state.lineage.root_session_id == state.session_id
-                && let Some(message) = prompt.last_mut()
-            {
-                message
-                    .content
-                    .push(ContentBlock::text(nanocode_tool_host::deadline::LEAN_CELLS));
-            }
-            pending.extend(prompt.into_iter().map(HistoryMessage::from));
-            if first {
-                pending.push(
-                    Message::text(
-                        Role::System,
-                        crate::environment::upstream_environment(
-                            &state.workspace(),
-                            &state.model(),
-                            state.codesign,
-                            state.hand(),
-                        ),
-                    )
-                    .into(),
-                );
-            } else if state.upstream_context
-                && crate::environment::total_tokens_reminder(&state.model(), state.codesign)
-            {
-                conversation.tokens_anchor = conversation.active_context_tokens;
-                pending.push(
-                    Message::text(
-                        Role::System,
-                        format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"),
-                    )
-                    .into(),
-                );
-            }
-            pending.extend(state.tool_changes(&pending));
-            cursor.prepared = true;
-            state.retain_pending(&mut cursor, &pending);
-            cursor.usage = usage.clone();
-            state
-                .defer_cursor(&mut cursor, conversation, journal)
-                .await?;
+            prepare_turn_prompt(
+                state,
+                request,
+                prompt,
+                cancel,
+                &mut cursor,
+                conversation,
+                &mut pending,
+                journal,
+                usage,
+            )
+            .await?;
         }
         let mut previous_message_id = conversation.previous_message_id.clone();
         let mut consecutive_pause_turns: u32 = 0;
@@ -495,140 +275,38 @@ pub(super) fn run_rounds<'a>(
                 }
                 match response {
                     Err(failure)
-                        if !stripped_thinking
-                            && failure.recovery.is_none()
-                            && unsigned_thinking(&failure.error)
-                            && pending.iter().any(|message| {
-                                message.mentions("thinking")
-                                    && message.any_block(|block| {
-                                        matches!(
-                                            block,
-                                            ContentBlock::Thinking { .. }
-                                                | ContentBlock::RedactedThinking { .. }
-                                        )
-                                    })
-                            }) =>
-                    {
-                        nanocode_trace::warn!(
-                            target: "nanocode_claude",
-                            session_id = %state.session_id,
-                            model_call_index = index.saturating_add(1),
-                            "Claude refused the history's thinking signatures, which belong to another API key's organization; dropping thinking blocks from the session's history and retrying once"
-                        );
-                        history::strip_thinking(&mut pending);
-                        history::strip_thinking(&mut conversation.messages);
-                        stripped_thinking = true;
-                    }
-                    Err(failure)
-                        if !stripped_binding
-                            && failure.recovery.is_none()
-                            && refused_thinking_binding(&failure.error)
-                            && strip_thinking_binding(&mut cursor.template.thinking) =>
-                    {
-                        nanocode_trace::warn!(
-                            target: "nanocode_claude",
-                            session_id = %state.session_id,
-                            model_call_index = index.saturating_add(1),
-                            error = %failure.error,
-                            "Claude refused thinking-binding-controls; dropping block_binding and retrying once"
-                        );
-                        stripped_binding = true;
-                    }
-                    Err(failure)
-                        if !plain_summary
-                            && failure.recovery.is_none()
-                            && refused_summary(&failure.error)
-                            && failure.error.to_string().contains("compaction")
-                            && pending.iter().any(|message| {
-                                message.mentions("compaction")
-                                    && message.any_block(|block| {
-                                        matches!(block, ContentBlock::Compaction { .. })
-                                    })
-                            }) =>
-                    {
-                        nanocode_trace::warn!(
-                            target: "nanocode_claude",
-                            session_id = %state.session_id,
-                            model_call_index = index.saturating_add(1),
-                            error = %failure.error,
-                            "Claude refused the history's compaction block; sending its summary as text and retrying once"
-                        );
-                        state.summary_refused.store(true, Ordering::SeqCst);
-                        plain_summaries(&mut pending);
-                        plain_summaries(&mut conversation.messages);
-                        plain_summary = true;
-                    }
-                    Err(failure)
-                        if !fresh_tools
-                            && failure.recovery.is_none()
-                            && refused_tool_changes(&failure.error)
-                            && pending.iter().any(|message| {
-                                message.mentions("tool_") && message.any_block(tool_change)
-                            }) =>
-                    {
-                        nanocode_trace::warn!(
-                            target: "nanocode_claude",
-                            session_id = %state.session_id,
-                            model_call_index = index.saturating_add(1),
-                            error = %failure.error,
-                            "Claude refused the tool changes appended to the history; sending the current tool list instead and retrying once"
-                        );
-                        state.kept_prefix.set(None);
-                        state.sent_prefix.update(super::SentPrefix::clear);
-                        strip_tool_changes(&mut pending);
-                        strip_tool_changes(&mut conversation.messages);
-                        cursor.template.tools = state.available_tools();
-                        cursor.dynamic_tool_names = cursor
-                            .template
-                            .tools
-                            .iter()
-                            .filter_map(|tool| match tool {
-                                ClaudeToolSpec::Client(tool)
-                                    if !state.tools.iter().any(|fixed| fixed.name == tool.name) =>
-                                {
-                                    Some(tool.name.clone())
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        fresh_tools = true;
-                    }
+                        if failure.recovery.is_none()
+                            && try_recover_refusal(
+                                state,
+                                index,
+                                &failure.error,
+                                &mut cursor,
+                                conversation,
+                                &mut pending,
+                                &mut stripped_thinking,
+                                &mut stripped_binding,
+                                &mut plain_summary,
+                                &mut fresh_tools,
+                            ) => {}
                     Err(failure)
                         if !cursor.context_recovery_attempted
                             && failure.recovery.is_none()
                             && request_too_large(&failure.error) =>
                     {
-                        nanocode_trace::warn!(
-                            target: "nanocode_claude",
-                            session_id = %state.session_id,
-                            model_call_index = index.saturating_add(1),
-                            error = %failure.error,
-                            "Claude refused the request as larger than the Messages API accepts; compacting the conversation without its images and documents and retrying once"
-                        );
-                        cursor.context_recovery_attempted = true;
-                        conversation.messages.clone_from(&pending);
-                        conversation.pending_continuation = false;
-                        state.flush_journal(journal).await?;
-                        add_usage(
+                        compact_request_too_large(
+                            state,
+                            request,
+                            index,
+                            &failure.error,
+                            cancel,
+                            &mut cursor,
+                            conversation,
+                            &mut pending,
+                            &mut previous_message_id,
+                            journal,
                             usage,
-                            &state
-                                .compact_in_turn(
-                                    &request.events,
-                                    index,
-                                    (conversation, cancel, CompactionMode::ContextRecovery),
-                                    &cursor,
-                                    &format!("size-recovery-{index}"),
-                                )
-                                .await?,
-                        );
-                        state.load_all(&[&conversation.messages]).await?;
-                        pending = conversation.packed_messages();
-                        previous_message_id = conversation.previous_message_id.clone();
-                        state.retain_pending(&mut cursor, &pending);
-                        cursor.usage = usage.clone();
-                        state
-                            .defer_cursor(&mut cursor, conversation, journal)
-                            .await?;
+                        )
+                        .await?;
                         compacted = true;
                     }
                     response => break response,
@@ -645,60 +323,30 @@ pub(super) fn run_rounds<'a>(
                         && matches!(failure.error, NanocodeError::TurnCancelled)
                         && !cancel.is_cancelled() =>
                 {
-                    nanocode_trace::debug!(
-                        target: "nanocode_claude",
-                        session_id = %state.session_id,
-                        model_call_index = index.saturating_add(1),
-                        "a steer preempted the model call; sending the request again with the steer"
-                    );
-                    if let Some(effect) = cursor.effect(state, &step) {
-                        let effect = if attempted_scope.is_empty() {
-                            effect
-                        } else {
-                            effect.scoped(&attempted_scope)
-                        };
-                        journal.complete(effect.completion(
-                            &serde_json::json!({"refused": "a steer preempted this model call"}),
-                        )?);
-                    }
-                    if cursor.model_step_offset == 0 {
-                        cursor.model_step_offset = 1;
-                        cursor.model_receipt_start = Some(index.saturating_add(2));
-                    }
-                    conversation.messages.clone_from(&pending);
-                    cursor.index = index + 1;
-                    state.retain_pending(&mut cursor, &pending);
-                    cursor.usage = usage.clone();
-                    state
-                        .defer_cursor(&mut cursor, conversation, journal)
-                        .await?;
+                    handle_steer_preempt(
+                        state,
+                        index,
+                        &step,
+                        &attempted_scope,
+                        &mut cursor,
+                        conversation,
+                        &pending,
+                        journal,
+                        usage,
+                    )
+                    .await?;
                     continue;
                 }
                 Err(failure) => {
-                    if let Some(recovery) = failure.recovery {
-                        state.load_all(&[&pending, &conversation.messages]).await?;
-                        state.recover_server_turn(conversation, &mut pending).await;
-                        let notice = recovery.notice();
-                        conversation.recovery_notices.push(notice.clone());
-                        pending.push(Message::text(Role::User, notice).into());
-                        if let Some(container) = recovery.container {
-                            conversation.container = Some(container);
-                        }
-
-                        conversation.messages = pending;
-                        conversation.summary.clear();
-                        conversation.advance_boundary();
-                        conversation.active_context_tokens = estimate_text_tokens(&json!({"system":cursor.template.system, "tools":cursor.template.tools, "messages":conversation.packed_messages()}).to_string());
-                    } else if matches!(failure.error, NanocodeError::TurnCancelled)
-                        && !cancel.stopped()
-                        && !state.life.closing()
-                    {
-                        pending.push(Message::text(Role::User, INTERRUPTED_BY_USER).into());
-                        conversation.messages = pending;
-                        conversation.summary.clear();
-                        conversation.pending_continuation = false;
-                    }
-                    return Err(failure.error);
+                    return handle_model_failure(
+                        state,
+                        failure,
+                        cancel,
+                        &cursor,
+                        conversation,
+                        pending,
+                    )
+                    .await;
                 }
             };
 
@@ -742,7 +390,7 @@ pub(super) fn run_rounds<'a>(
                     let json = nanocode_agent_core::events::exact_json(&assistant)
                         .map_err(provider_error)?;
                     let shed = super::history::shed_inputs(&json, &mut assistant);
-                    let record = nanocode_durability::EncodedPayload::from_json(Arc::from(json));
+                    let record = crate::durability_rt::EncodedPayload::from_json(Arc::from(json));
                     if shed {
                         super::history::restore_inputs(&record, &mut assistant)
                             .map_err(provider_error)?;
@@ -1142,7 +790,7 @@ pub(super) fn run_rounds<'a>(
                             .steers_between(request, steer_boundary, &mut read_between)
                             .await?;
                     }
-                    let timing = nanocode_durability::ResultTiming::of_batch(batch.len());
+                    let timing = crate::durability_rt::ResultTiming::of_batch(batch.len());
                     let mut writes = journal.take();
                     let mut calls = nanocode_sync::InOrder::new();
                     for position in batch {
@@ -1206,7 +854,7 @@ pub(super) fn run_rounds<'a>(
                                             (id, name, input, *cell),
                                             *handler,
                                             &request.events,
-                                            (Vec::new(), nanocode_durability::ResultTiming::Now),
+                                            (Vec::new(), crate::durability_rt::ResultTiming::Now),
                                         )
                                         .await
                                         .map(|(result, _)| result),
@@ -1434,6 +1082,336 @@ pub(super) fn run_rounds<'a>(
             }
             consecutive_pause_turns = 0;
             consecutive_empty_pause_turns = 0;
+            if matches!(
+                handle_non_tool_stop(
+                    state,
+                    request,
+                    index,
+                    &response,
+                    &assistant_view,
+                    has_tool_calls,
+                    has_server_effects,
+                    prior_message_id,
+                    cancel,
+                    &mut cursor,
+                    conversation,
+                    &mut pending,
+                    &mut previous_message_id,
+                    journal,
+                    usage,
+                )
+                .await?,
+                NonToolStop::Continue
+            ) {
+                continue;
+            }
+            match finish_turn_round(
+                state,
+                request,
+                index,
+                &response,
+                text,
+                has_server_effects,
+                cancel,
+                &mut cursor,
+                conversation,
+                &mut pending,
+                &mut previous_message_id,
+                journal,
+                usage,
+            )
+            .await?
+            {
+                TurnEnd::Continue => continue,
+                TurnEnd::Done(result) => return Ok(result),
+            }
+        }
+        Err(provider_error("Claude model-call ordinal exhausted"))
+    })
+}
+
+
+enum NonToolStop {
+    Continue,
+    EndTurn,
+}
+
+enum TurnEnd {
+    Continue,
+    Done(TurnResult),
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn prepare_turn_prompt<'a>(
+    state: &'a State,
+    request: &'a BackendPrompt,
+    mut prompt: Vec<Message>,
+    cancel: &'a Cancellation,
+    cursor: &'a mut Cursor,
+    conversation: &'a mut Conversation,
+    pending: &'a mut history::History,
+    journal: &'a mut Journal,
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<()>> {
+    Box::pin(async move {
+            cursor.instruction_revision = request.prompt.instruction_revision();
+            let submitted = prompt
+                .iter()
+                .flat_map(|m| m.content.iter())
+                .filter_map(|b| match b {
+                    ContentBlock::Text { text, .. } => Some(text.as_str()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            if state.lifecycle_opened.read(Option::is_none) {
+                let event = match state
+                    .subagent_type_resolver
+                    .as_ref()
+                    .and_then(|resolve| resolve(&state.session_id))
+                    .or_else(|| state.subagent_type.clone())
+                {
+                    Some(agent_type) => crate::ClaudeLifecycleEvent::SubagentStart {
+                        agent_id: state.session_id.clone(),
+                        agent_type,
+                    },
+                    None => crate::ClaudeLifecycleEvent::SessionStart {
+                        source: if !conversation.lifecycle_started
+                            && conversation.messages.is_empty()
+                            && conversation.summary.is_empty()
+                        {
+                            "startup"
+                        } else {
+                            "resume"
+                        }
+                        .into(),
+                    },
+                };
+                state
+                    .flush_for_lifecycle(&event, cursor, conversation, journal)
+                    .await?;
+                let outcome = state
+                    .lifecycle(cursor, cancel, "session-start", event)
+                    .await?;
+                State::hook_context(conversation, &outcome);
+                for context in outcome.additional_context {
+                    prompt.insert(0, Message::text(Role::User, context));
+                }
+                conversation.lifecycle_started = true;
+                state.lifecycle_opened.set(Some(
+                    cursor
+                        .operation
+                        .clone()
+                        .unwrap_or_else(|| cursor.lifecycle_turn_id.clone()),
+                ));
+            }
+            let event = crate::ClaudeLifecycleEvent::UserPromptSubmit { prompt: submitted };
+            state
+                .flush_for_lifecycle(&event, cursor, conversation, journal)
+                .await?;
+            let outcome = state
+                .lifecycle(cursor, cancel, "user-prompt-submit", event)
+                .await?;
+            State::hook_context(conversation, &outcome);
+            match outcome.decision {
+                crate::ClaudeLifecycleDecision::Block(reason)
+                | crate::ClaudeLifecycleDecision::Stop(reason) => {
+                    return Err(unsupported(&format!(
+                        "UserPromptSubmit hook blocked prompt: {reason}"
+                    )));
+                }
+                crate::ClaudeLifecycleDecision::Continue => {}
+            }
+            for context in outcome.additional_context {
+                prompt.push(Message::text(Role::User, context));
+            }
+
+            state.finalize_server_turn(conversation).await;
+
+            let incoming_tokens = prompt
+                .iter()
+                .flat_map(|message| message.content.iter())
+                .filter_map(|block| match block {
+                    ContentBlock::Text { text, .. } => Some(estimate_text_tokens(text)),
+                    _ => None,
+                })
+                .fold(0u64, u64::saturating_add);
+            if conversation.allows_auto_compaction()
+                && (!conversation.messages.is_empty() || !conversation.summary.is_empty())
+                && conversation
+                    .active_context_tokens
+                    .saturating_add(incoming_tokens)
+                    >= cursor.threshold
+            {
+                state
+                    .stage_cursor(cursor, conversation, journal)
+                    .await?;
+                state.flush_journal(journal).await?;
+                add_usage(
+                    usage,
+                    &state
+                        .compact_in_turn(
+                            &request.events,
+                            0,
+                            (conversation, cancel, CompactionMode::Automatic),
+                            cursor,
+                            "prepare-compact",
+                        )
+                        .await?,
+                );
+            }
+            let mut notices = state.context_notices(conversation);
+            notices.extend(state.developer_notices.update(|queued| {
+                let mut notices = Vec::new();
+                queued.retain(|(id, text)| {
+                    if cursor.developer_notice_ids.contains(id) {
+                        notices.push(text.clone());
+                        false
+                    } else {
+                        true
+                    }
+                });
+                notices
+            }));
+            prompt.splice(
+                0..0,
+                notices.into_iter().map(|text| {
+                    Message::text(
+                        Role::User,
+                        format!("{DEVELOPER_NOTICE_OPEN}{text}{DEVELOPER_NOTICE_CLOSE}"),
+                    )
+                }),
+            );
+            if !conversation.summary.is_empty() {
+                state.load_all(&[&conversation.messages]).await?;
+            }
+            *pending = conversation.packed_into(state.round_lists.take().unwrap_or_default());
+            if cursor.template.effort_updates {
+                let pinned = match conversation.effort_pin {
+                    EffortPin::Pinned(pinned) => pinned,
+                    EffortPin::Unpinned => cursor
+                        .template
+                        .output_config
+                        .as_ref()
+                        .and_then(|config| config.effort),
+                };
+                conversation.effort_pin = EffortPin::Pinned(pinned);
+                let in_effect = state
+                    .output_config_in_effect_history(pending)
+                    .and_then(|config| config.effort)
+                    .or(pinned);
+                if let Some(effort) = state.effort()
+                    && in_effect != Some(effort)
+                {
+                    pending.push(Message::effort(effort).into());
+                }
+            }
+            let is_first_user = !pending.iter().any(|message| message.role() == Role::User);
+            let first = state.upstream_context && is_first_user;
+            if is_first_user && let Some(message) = prompt.last_mut() {
+                if first {
+                    if let Some(status) = state.git_status().await {
+                        message.content.insert(0, ContentBlock::text(status));
+                    }
+                } else if let Some(status) = state.explicit_git_status() {
+                    message.content.insert(0, ContentBlock::text(status));
+                }
+            }
+            if state.fold_finish
+                && state.headless
+                && state.lineage.root_session_id == state.session_id
+                && let Some(message) = prompt.last_mut()
+            {
+                message.content.push(ContentBlock::text(
+                    nanocode_tool_host::deadline::folded_finish_notice_with(state.finish_checks()),
+                ));
+            }
+            if state.brief_final
+                && state.headless
+                && state.lineage.root_session_id == state.session_id
+                && let Some(message) = prompt.last_mut()
+            {
+                message.content.push(ContentBlock::text(
+                    nanocode_tool_host::deadline::BRIEF_FINAL,
+                ));
+            }
+            if state.stop_at_target
+                && state.headless
+                && state.lineage.root_session_id == state.session_id
+                && let Some(message) = prompt.last_mut()
+            {
+                message.content.push(ContentBlock::text(
+                    nanocode_tool_host::deadline::STOP_AT_TARGET,
+                ));
+            }
+            if state.lean_cells
+                && state.headless
+                && state.lineage.root_session_id == state.session_id
+                && let Some(message) = prompt.last_mut()
+            {
+                message
+                    .content
+                    .push(ContentBlock::text(nanocode_tool_host::deadline::LEAN_CELLS));
+            }
+            pending.extend(prompt.into_iter().map(HistoryMessage::from));
+            if first {
+                pending.push(
+                    Message::text(
+                        Role::System,
+                        crate::environment::upstream_environment(
+                            &state.workspace(),
+                            &state.model(),
+                            state.codesign,
+                            state.hand(),
+                        ),
+                    )
+                    .into(),
+                );
+            } else if state.upstream_context
+                && crate::environment::total_tokens_reminder(&state.model(), state.codesign)
+            {
+                conversation.tokens_anchor = conversation.active_context_tokens;
+                pending.push(
+                    Message::text(
+                        Role::System,
+                        format!("<total_tokens>{TOKEN_BUDGET} tokens left</total_tokens>"),
+                    )
+                    .into(),
+                );
+            }
+            pending.extend(state.tool_changes(pending));
+            cursor.prepared = true;
+            state.retain_pending(cursor, pending);
+            cursor.usage = usage.clone();
+            state
+                .defer_cursor(cursor, conversation, journal)
+                .await?;
+
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_non_tool_stop<'a>(
+    state: &'a State,
+    request: &'a BackendPrompt,
+    index: u32,
+    response: &'a crate::MessageResponse,
+    assistant_view: &'a Message,
+    has_tool_calls: bool,
+    has_server_effects: bool,
+    prior_message_id: Option<String>,
+    cancel: &'a Cancellation,
+    cursor: &'a mut Cursor,
+    conversation: &'a mut Conversation,
+    pending: &'a mut history::History,
+    previous_message_id: &'a mut Option<String>,
+    journal: &'a mut Journal,
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<NonToolStop>> {
+    Box::pin(async move {
             let exhausted = response.stop_reason == Some(StopReason::ModelContextWindowExceeded);
             let output_exhausted = response.stop_reason == Some(StopReason::MaxTokens);
             let thinking_only_cut = output_exhausted
@@ -1449,11 +1427,11 @@ pub(super) fn run_rounds<'a>(
                 cut.make_mut().content.retain(|block| !is_thinking(block));
                 if cut.view().content.is_empty() {
                     pending.pop();
-                    previous_message_id = prior_message_id;
+                    *previous_message_id = prior_message_id;
                 }
             }
             if has_server_effects || exhausted || output_exhausted {
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
                 conversation.pending_continuation = true;
@@ -1465,8 +1443,8 @@ pub(super) fn run_rounds<'a>(
                     .saturating_add(response.usage.cache_creation_input_tokens)
                     .saturating_add(response.usage.output_tokens);
             }
-            if state.server_turn_start(&pending).is_some() {
-                conversation.messages = pending;
+            if state.server_turn_start(pending).is_some() {
+                conversation.messages = std::mem::take(pending);
                 conversation.summary.clear();
                 return Err(provider_error(
                     "server turn ended without a complete server-tool result; outcome unknown",
@@ -1485,18 +1463,18 @@ pub(super) fn run_rounds<'a>(
                 let empty_cut = response.usage.output_tokens <= 1;
                 if empty_cut
                     && state.omit_media_on_empty_cut
-                    && (images::omit_images(&mut pending) | images::omit_documents(&mut pending))
+                    && (images::omit_images(pending) | images::omit_documents(pending))
                 {
-                    push_user_continuation(&mut pending, continuation);
-                    conversation.messages.clone_from(&pending);
+                    push_user_continuation(pending, continuation);
+                    conversation.messages.clone_from(pending);
                     cursor.index = index + 1;
-                    state.retain_pending(&mut cursor, &pending);
+                    state.retain_pending(cursor, pending);
                     cursor.usage = usage.clone();
-                    state.refresh_dynamic_tools(&mut cursor);
+                    state.refresh_dynamic_tools(cursor);
                     state
-                        .defer_cursor(&mut cursor, conversation, journal)
+                        .defer_cursor(cursor, conversation, journal)
                         .await?;
-                    continue;
+                    return Ok(NonToolStop::Continue);
                 }
                 if cursor.output_continuations >= state.output_continuations {
                     return Err(provider_error(format!(
@@ -1506,19 +1484,19 @@ pub(super) fn run_rounds<'a>(
                 }
                 cursor.output_continuations += 1;
                 if empty_cut {
-                    images::omit_images(&mut pending);
+                    images::omit_images(pending);
                 }
-                push_user_continuation(&mut pending, continuation);
+                push_user_continuation(pending, continuation);
 
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
-                state.refresh_dynamic_tools(&mut cursor);
+                state.refresh_dynamic_tools(cursor);
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(NonToolStop::Continue);
             }
             if exhausted {
                 if cancel.is_cancelled() {
@@ -1536,7 +1514,7 @@ pub(super) fn run_rounds<'a>(
                             &request.events,
                             index,
                             (conversation, cancel, CompactionMode::ContextRecovery),
-                            &cursor,
+                            cursor,
                             &format!("context-recovery-{index}"),
                         )
                         .await?,
@@ -1549,15 +1527,15 @@ pub(super) fn run_rounds<'a>(
                     )
                     .into(),
                 );
-                pending = conversation.packed_messages();
-                previous_message_id = conversation.previous_message_id.clone();
+                *pending = conversation.packed_messages();
+                *previous_message_id = conversation.previous_message_id.clone();
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(NonToolStop::Continue);
             }
             if response.stop_reason == Some(StopReason::EndTurn)
                 && !has_tool_calls
@@ -1575,13 +1553,13 @@ pub(super) fn run_rounds<'a>(
                     pending.pop();
                 }
                 pending.push(Message::text(Role::User, NO_VISIBLE_OUTPUT).into());
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
-                state.defer_cursor(&mut cursor, conversation, journal)
+                state.defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(NonToolStop::Continue);
             }
             if has_tool_calls || response.stop_reason != Some(StopReason::EndTurn) {
                 return Err(provider_error(format!(
@@ -1589,12 +1567,35 @@ pub(super) fn run_rounds<'a>(
                     response.stop_reason
                 )));
             }
+
+        Ok(NonToolStop::EndTurn)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn finish_turn_round<'a>(
+    state: &'a State,
+    request: &'a BackendPrompt,
+    index: u32,
+    response: &'a crate::MessageResponse,
+    text: String,
+    has_server_effects: bool,
+    cancel: &'a Cancellation,
+    cursor: &'a mut Cursor,
+    conversation: &'a mut Conversation,
+    pending: &'a mut history::History,
+    previous_message_id: &'a mut Option<String>,
+    journal: &'a mut Journal,
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<TurnEnd>> {
+    Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(NanocodeError::TurnCancelled);
             }
             let mut resumed = false;
             while let Some(held) =
-                super::async_tools::hold(state, &cursor, &request.events, cancel).await
+                super::async_tools::hold(state, cursor, &request.events, cancel).await
             {
                 if cancel.is_cancelled() {
                     return Err(NanocodeError::TurnCancelled);
@@ -1614,7 +1615,7 @@ pub(super) fn run_rounds<'a>(
                     )
                     .await?;
                 for steer in steered {
-                    State::read_steers(&mut cursor, &mut pending, steer);
+                    State::read_steers(cursor, pending, steer);
                     resumed = true;
                 }
                 if resumed {
@@ -1622,16 +1623,16 @@ pub(super) fn run_rounds<'a>(
                 }
             }
             if resumed {
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 conversation.summary.clear();
                 conversation.advance_boundary();
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(TurnEnd::Continue);
             }
             let fresh_attempt_left = state
                 .finish_retries
@@ -1661,7 +1662,7 @@ pub(super) fn run_rounds<'a>(
                     }
                     message.content.push(ContentBlock::text(notice));
                 }
-                let superseded = std::mem::take(&mut pending);
+                let superseded = std::mem::take(pending);
                 if state.archives_compacted() {
                     conversation.compacted.extend(
                         superseded
@@ -1670,15 +1671,15 @@ pub(super) fn run_rounds<'a>(
                     );
                 }
                 pending.extend(brief.into_iter().map(HistoryMessage::from));
-                pending.extend(state.tool_changes(&pending));
+                pending.extend(state.tool_changes(pending));
                 if cursor.tool_search {
-                    let references = state.discovered_tools(&pending);
+                    let references = state.discovered_tools(pending);
                     state.discovered.update(|discovered| {
                         discovered.retain(|name| references.contains(name.as_str()));
                     });
                 }
-                state.load_all(&[&pending]).await?;
-                conversation.messages.clone_from(&pending);
+                state.load_all(&[pending]).await?;
+                conversation.messages.clone_from(pending);
                 if !state.archives_compacted() {
                     conversation.admitted_tool_ids = conversation
                         .admitted_tool_ids
@@ -1686,7 +1687,7 @@ pub(super) fn run_rounds<'a>(
                 }
                 conversation.summary.clear();
                 conversation.previous_message_id = None;
-                previous_message_id = None;
+                *previous_message_id = None;
                 conversation.active_context_tokens = estimate_text_tokens(
                     &json!({"system": cursor.template.system, "tools": state.available_tools(), "messages": pending})
                         .to_string(),
@@ -1695,12 +1696,12 @@ pub(super) fn run_rounds<'a>(
                 cursor.finish_checked = false;
                 cursor.output_continuations = 0;
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(TurnEnd::Continue);
             }
             if state.headless
                 && !cursor.finish_checked
@@ -1732,19 +1733,19 @@ pub(super) fn run_rounds<'a>(
                     cursor.index = index + 1;
                     cursor.output_continuations = 0;
                     state
-                        .consume_steering(request, &mut cursor, &mut pending, false)
+                        .consume_steering(request, cursor, pending, false)
                         .await?;
-                    conversation.messages.clone_from(&pending);
+                    conversation.messages.clone_from(pending);
                     conversation.previous_message_id = previous_message_id.clone();
                     conversation.summary.clear();
                     conversation.advance_boundary();
                     cursor.index = index + 1;
-                    state.retain_pending(&mut cursor, &pending);
+                    state.retain_pending(cursor, pending);
                     cursor.usage = usage.clone();
                     state
-                        .defer_cursor(&mut cursor, conversation, journal)
+                        .defer_cursor(cursor, conversation, journal)
                         .await?;
-                    continue;
+                    return Ok(TurnEnd::Continue);
                 }
                 if state.finish_check
                     && state
@@ -1775,15 +1776,15 @@ pub(super) fn run_rounds<'a>(
                         }),
                     );
                     pending.push(Message::text(Role::User, notice).into());
-                    conversation.messages.clone_from(&pending);
+                    conversation.messages.clone_from(pending);
                     cursor.output_continuations = 0;
                     cursor.index = index + 1;
-                    state.retain_pending(&mut cursor, &pending);
+                    state.retain_pending(cursor, pending);
                     cursor.usage = usage.clone();
                     state
-                        .defer_cursor(&mut cursor, conversation, journal)
+                        .defer_cursor(cursor, conversation, journal)
                         .await?;
-                    continue;
+                    return Ok(TurnEnd::Continue);
                 }
             }
             if state.persistence_nudge
@@ -1804,24 +1805,24 @@ pub(super) fn run_rounds<'a>(
                     }),
                 );
                 pending.push(Message::text(Role::User, notice).into());
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 cursor.output_continuations = 0;
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(TurnEnd::Continue);
             }
 
-            conversation.messages.clone_from(&pending);
+            conversation.messages.clone_from(pending);
             conversation.previous_message_id = previous_message_id.clone();
             conversation.summary.clear();
             conversation.pending_continuation = false;
             let outcome = state
                 .lifecycle(
-                    &cursor,
+                    cursor,
                     cancel,
                     &format!("stop-{index}"),
                     match state
@@ -1861,12 +1862,12 @@ pub(super) fn run_rounds<'a>(
 
                 cursor.output_continuations = 0;
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(TurnEnd::Continue);
             }
 
             state.hold_turn(&request.key, cancel).await?;
@@ -1876,6 +1877,7 @@ pub(super) fn run_rounds<'a>(
                 control.ttl = state.cache_ttl();
                 cursor.template.apply_cache_ttl();
             }
+            let key = request.key.clone();
             let more_instructions = state
                 .steering()
                 .call(move |turns| {
@@ -1894,28 +1896,28 @@ pub(super) fn run_rounds<'a>(
 
                 cursor.output_continuations = 0;
                 state
-                    .consume_steering(request, &mut cursor, &mut pending, false)
+                    .consume_steering(request, cursor, pending, false)
                     .await?;
-                conversation.messages.clone_from(&pending);
+                conversation.messages.clone_from(pending);
                 conversation.previous_message_id = previous_message_id.clone();
                 conversation.summary.clear();
                 conversation.advance_boundary();
                 cursor.index = index + 1;
-                state.retain_pending(&mut cursor, &pending);
+                state.retain_pending(cursor, pending);
                 cursor.usage = usage.clone();
                 state
-                    .defer_cursor(&mut cursor, conversation, journal)
+                    .defer_cursor(cursor, conversation, journal)
                     .await?;
-                continue;
+                return Ok(TurnEnd::Continue);
             }
-            conversation.messages.refill(&pending);
-            state.round_lists.put(pending);
+            conversation.messages.refill(pending);
+            state.round_lists.put(std::mem::take(pending));
             let mut cp = std::mem::take(&mut cursor.pending);
             if cp.len() > 1024 {
                 cp = Default::default();
             }
             state.cursor_lists.put(cp);
-            conversation.previous_message_id = previous_message_id;
+            conversation.previous_message_id = previous_message_id.take();
             conversation.summary.clear();
             conversation.pending_continuation = false;
             if !has_server_effects {
@@ -1927,14 +1929,257 @@ pub(super) fn run_rounds<'a>(
                 .saturating_add(response.usage.cache_read_input_tokens)
                 .saturating_add(response.usage.cache_creation_input_tokens)
                 .saturating_add(response.usage.output_tokens);
-            return Ok(TurnResult::from_backend(
+            return Ok(TurnEnd::Done(TurnResult::from_backend(
                 request.request_id.clone(),
                 text,
                 Some(turn_usage(usage)),
                 None,
-            ));
+            )));
+
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn try_recover_refusal(
+    state: &State,
+    index: u32,
+    error: &NanocodeError,
+    cursor: &mut Cursor,
+    conversation: &mut Conversation,
+    pending: &mut history::History,
+    stripped_thinking: &mut bool,
+    stripped_binding: &mut bool,
+    plain_summary: &mut bool,
+    fresh_tools: &mut bool,
+) -> bool {
+    if !*stripped_thinking
+        && unsigned_thinking(error)
+        && pending.iter().any(|message| {
+            message.mentions("thinking")
+                && message.any_block(|block| {
+                    matches!(
+                        block,
+                        ContentBlock::Thinking { .. } | ContentBlock::RedactedThinking { .. }
+                    )
+                })
+        })
+    {
+        nanocode_trace::warn!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            "Claude refused the history's thinking signatures, which belong to another API key's organization; dropping thinking blocks from the session's history and retrying once"
+        );
+        history::strip_thinking(pending);
+        history::strip_thinking(&mut conversation.messages);
+        *stripped_thinking = true;
+        return true;
+    }
+    if !*stripped_binding
+        && refused_thinking_binding(error)
+        && strip_thinking_binding(&mut cursor.template.thinking)
+    {
+        nanocode_trace::warn!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            error = %error,
+            "Claude refused thinking-binding-controls; dropping block_binding and retrying once"
+        );
+        *stripped_binding = true;
+        return true;
+    }
+    if !*plain_summary
+        && refused_summary(error)
+        && error.to_string().contains("compaction")
+        && pending.iter().any(|message| {
+            message.mentions("compaction")
+                && message.any_block(|block| matches!(block, ContentBlock::Compaction { .. }))
+        })
+    {
+        nanocode_trace::warn!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            error = %error,
+            "Claude refused the history's compaction block; sending its summary as text and retrying once"
+        );
+        state.summary_refused.store(true, Ordering::SeqCst);
+        plain_summaries(pending);
+        plain_summaries(&mut conversation.messages);
+        *plain_summary = true;
+        return true;
+    }
+    if !*fresh_tools
+        && refused_tool_changes(error)
+        && pending
+            .iter()
+            .any(|message| message.mentions("tool_") && message.any_block(tool_change))
+    {
+        nanocode_trace::warn!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            error = %error,
+            "Claude refused the tool changes appended to the history; sending the current tool list instead and retrying once"
+        );
+        state.kept_prefix.set(None);
+        state.sent_prefix.update(super::SentPrefix::clear);
+        strip_tool_changes(pending);
+        strip_tool_changes(&mut conversation.messages);
+        cursor.template.tools = state.available_tools();
+        cursor.dynamic_tool_names = cursor
+            .template
+            .tools
+            .iter()
+            .filter_map(|tool| match tool {
+                ClaudeToolSpec::Client(tool)
+                    if !state.tools.iter().any(|fixed| fixed.name == tool.name) =>
+                {
+                    Some(tool.name.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        *fresh_tools = true;
+        return true;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn compact_request_too_large<'a>(
+    state: &'a State,
+    request: &'a BackendPrompt,
+    index: u32,
+    error: &'a NanocodeError,
+    cancel: &'a Cancellation,
+    cursor: &'a mut Cursor,
+    conversation: &'a mut Conversation,
+    pending: &'a mut history::History,
+    previous_message_id: &'a mut Option<String>,
+    journal: &'a mut Journal,
+    usage: &'a mut Usage,
+) -> AgentFuture<'a, Result<()>> {
+    Box::pin(async move {
+        nanocode_trace::warn!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            error = %error,
+            "Claude refused the request as larger than the Messages API accepts; compacting the conversation without its images and documents and retrying once"
+        );
+        cursor.context_recovery_attempted = true;
+        conversation.messages.clone_from(pending);
+        conversation.pending_continuation = false;
+        state.flush_journal(journal).await?;
+        add_usage(
+            usage,
+            &state
+                .compact_in_turn(
+                    &request.events,
+                    index,
+                    (conversation, cancel, CompactionMode::ContextRecovery),
+                    cursor,
+                    &format!("size-recovery-{index}"),
+                )
+                .await?,
+        );
+        state.load_all(&[&conversation.messages]).await?;
+        *pending = conversation.packed_messages();
+        *previous_message_id = conversation.previous_message_id.clone();
+        state.retain_pending(cursor, pending);
+        cursor.usage = usage.clone();
+        state.defer_cursor(cursor, conversation, journal).await?;
+        Ok(())
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn handle_steer_preempt<'a>(
+    state: &'a State,
+    index: u32,
+    step: &'a str,
+    attempted_scope: &'a str,
+    cursor: &'a mut Cursor,
+    conversation: &'a mut Conversation,
+    pending: &'a history::History,
+    journal: &'a mut Journal,
+    usage: &'a Usage,
+) -> AgentFuture<'a, Result<()>> {
+    Box::pin(async move {
+        nanocode_trace::debug!(
+            target: "nanocode_claude",
+            session_id = %state.session_id,
+            model_call_index = index.saturating_add(1),
+            "a steer preempted the model call; sending the request again with the steer"
+        );
+        if let Some(effect) = cursor.effect(state, step) {
+            let effect = if attempted_scope.is_empty() {
+                effect
+            } else {
+                effect.scoped(attempted_scope)
+            };
+            journal.complete(effect.completion(
+                &serde_json::json!({"refused": "a steer preempted this model call"}),
+            )?);
         }
-        Err(provider_error("Claude model-call ordinal exhausted"))
+        if cursor.model_step_offset == 0 {
+            cursor.model_step_offset = 1;
+            cursor.model_receipt_start = Some(index.saturating_add(2));
+        }
+        conversation.messages.clone_from(pending);
+        cursor.index = index + 1;
+        state.retain_pending(cursor, pending);
+        cursor.usage = usage.clone();
+        state.defer_cursor(cursor, conversation, journal).await?;
+        Ok(())
+    })
+}
+
+#[inline(never)]
+fn handle_model_failure<'a>(
+    state: &'a State,
+    failure: ResponseFailure,
+    cancel: &'a Cancellation,
+    cursor: &'a Cursor,
+    conversation: &'a mut Conversation,
+    mut pending: history::History,
+) -> AgentFuture<'a, Result<TurnResult>> {
+    Box::pin(async move {
+        if let Some(recovery) = failure.recovery {
+            state.load_all(&[&pending, &conversation.messages]).await?;
+            state.recover_server_turn(conversation, &mut pending).await;
+            let notice = recovery.notice();
+            conversation.recovery_notices.push(notice.clone());
+            pending.push(Message::text(Role::User, notice).into());
+            if let Some(container) = recovery.container {
+                conversation.container = Some(container);
+            }
+            conversation.messages = pending;
+            conversation.summary.clear();
+            conversation.advance_boundary();
+            conversation.active_context_tokens = estimate_text_tokens(
+                &json!({
+                    "system": cursor.template.system,
+                    "tools": cursor.template.tools,
+                    "messages": conversation.packed_messages(),
+                })
+                .to_string(),
+            );
+        } else if matches!(failure.error, NanocodeError::TurnCancelled)
+            && !cancel.stopped()
+            && !state.life.closing()
+        {
+            pending.push(Message::text(Role::User, INTERRUPTED_BY_USER).into());
+            conversation.messages = pending;
+            conversation.summary.clear();
+            conversation.pending_continuation = false;
+        }
+        Err(failure.error)
     })
 }
 

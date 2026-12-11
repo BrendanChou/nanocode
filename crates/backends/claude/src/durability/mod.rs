@@ -32,6 +32,7 @@ mod facts;
 pub(crate) mod fold;
 mod format;
 mod prefetch;
+mod prefix;
 mod referenced;
 mod resume;
 mod spliced;
@@ -44,14 +45,15 @@ pub use fold::check_spliced_wire_body_literal;
 pub use fold::{ClaudeCourse, ClaudeDecision, ClaudeFold};
 pub(crate) use fold::{ColdBlock, Rendering, Restored, RestoredMessage, Standing};
 pub(crate) use fold::{tool_output, tool_output_raw};
-pub(crate) use format::{Prefix, keep_prefix, prefix};
+pub(crate) use prefix::{Prefix, keep_prefix, prefix};
 #[doc(hidden)]
 pub use prefetch::{Prefetch, Prefetches};
 pub(crate) use referenced::{Referenced, content_ref};
 pub use resume::{Resumed, pending_wire, recovered, recovered_session, resumed, resumed_wire};
 pub use spliced::{spliced, spliced_resumable, spliced_session};
 
-pub use format::{ClaudeCheckpointFormat, forget_templates};
+pub use format::ClaudeCheckpointFormat;
+pub use prefix::forget_templates;
 
 const MAINTENANCE_KINDS: &[&str] = &["compact", "session_end"];
 
@@ -86,6 +88,12 @@ impl DurableBackendRegistration for Claude {
 
 impl DurableAgentExt for ClaudeBuilder {
     async fn durability(self, state: DurableSession) -> AgentResult<Self> {
+        #[cfg(nanocode_gates_only)]
+        {
+            return self.folded(state).await;
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
         if state.facts_only() {
             return self.folded(state).await;
         }
@@ -292,6 +300,7 @@ impl DurableAgentExt for ClaudeBuilder {
                 builder.deferred_execution_policy(policy, head, messages)
             }
             (checkpoint, _) => builder.paged_execution_policy(policy, checkpoint, pages),
+        }
         }
     }
 }
@@ -733,6 +742,18 @@ impl LazyClaudeExecution {
         let policy = self
             .ready
             .get_or_try_init(|| async {
+                #[cfg(nanocode_gates_only)]
+                {
+                    let folded = self.folded.take().ok_or_else(|| {
+                        agent_error(nanocode_durability::Error::InvalidState(
+                            "a facts-only deferred session opens its scratch journal once"
+                                .to_owned(),
+                        ))
+                    })?;
+                    return self.folded_acquired(folded, initial, &committed).await;
+                }
+                #[cfg(not(nanocode_gates_only))]
+                {
                 if self.facts_only {
                     let folded = self.folded.take().ok_or_else(|| {
                         agent_error(nanocode_durability::Error::InvalidState(
@@ -848,6 +869,7 @@ impl LazyClaudeExecution {
                     },
                     reopened,
                 })
+                }
             })
             .await?;
         Ok((policy, committed.load(Ordering::SeqCst)))
@@ -1034,18 +1056,42 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
     }
 
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.continuation(id).await })
     }
 
     fn continuation_model(&self, id: String) -> PolicyFuture<'_, Option<String>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.continuation_model(id).await })
     }
 
     fn continuation_paged(&self, id: String) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.continuation_paged(id).await })
     }
 
     fn prefetch_continuation(&self, id: String) -> PolicyFuture<'_, bool> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(false)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
             match self.acquired() {
                 Some(execution) => execution.prefetch_continuation(id).await,
@@ -1059,6 +1105,12 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         id: String,
         ahead: BackendFuture<Option<ContinuationAhead>>,
     ) -> PolicyFuture<'_, Prefetched> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = (id, ahead);
+            Box::pin(std::future::ready(Ok(Prefetched::Nothing)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
             if let Some(execution) = self.acquired() {
                 return execution.prefetch_continuation_ahead(id, ahead).await;
@@ -1155,6 +1207,12 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         &self,
         sequence: nanocode_durability::Sequence,
     ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = sequence;
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.load_sequence(sequence).await })
     }
 
@@ -1163,14 +1221,32 @@ impl ClaudeExecutionPolicy for LazyClaudeExecution {
         sequence: nanocode_durability::Sequence,
         from: usize,
     ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = (sequence, from);
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.sequence_references(sequence, from).await })
     }
 
     fn load_records(&self, records: Vec<EncodedPayload>) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = records;
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.load_records(records).await })
     }
 
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = payload;
+            Box::pin(std::future::ready(Ok(false)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move { self.get().await?.pool(payload).await })
     }
 
@@ -1348,6 +1424,18 @@ impl ClaudeExecution {
         self.facts.as_ref().filter(|facts| facts.facts_only())
     }
 
+    #[inline(always)]
+    const fn uses_pages(&self) -> bool {
+        #[cfg(nanocode_gates_only)]
+        {
+            false
+        }
+        #[cfg(not(nanocode_gates_only))]
+        {
+            self.pages
+        }
+    }
+
     async fn read_continuation(
         &self,
         value: EncodedPayload,
@@ -1410,22 +1498,31 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
                     .map_err(agent_error)?;
                 (id, admission)
             };
-            let reader = PayloadReader::from(self.owner().await?);
             let admission = match admission {
-                Admission::Completed { checkpoint, output } => ClaudeAdmission::Completed {
-                    // None: the durable head with nothing in flight, which the
-                    // live conversation already holds; Null tells the agent to
-                    // reuse it rather than hydrate a second full copy.
-                    checkpoint: match checkpoint {
-                        Some(checkpoint) if self.pages => {
-                            hydrate(reader, checkpoint, &mut HashSet::new()).await?
-                        }
-                        _ => Value::Null,
-                    },
-                    output: format::hydrate_output(reader, output)
-                        .await
-                        .map_err(agent_error)?,
-                },
+                Admission::Completed { checkpoint, output } => {
+                    #[cfg(nanocode_gates_only)]
+                    let (checkpoint, output) = {
+                        let _ = checkpoint;
+                        (Value::Null, output)
+                    };
+                    #[cfg(not(nanocode_gates_only))]
+                    let (checkpoint, output) = if self.uses_pages() {
+                        let reader = PayloadReader::from(self.owner().await?);
+                        let checkpoint = match checkpoint {
+                            Some(checkpoint) => {
+                                hydrate(reader, checkpoint, &mut HashSet::new()).await?
+                            }
+                            None => Value::Null,
+                        };
+                        let output = format::hydrate_output(reader, output)
+                            .await
+                            .map_err(agent_error)?;
+                        (checkpoint, output)
+                    } else {
+                        (Value::Null, output)
+                    };
+                    ClaudeAdmission::Completed { checkpoint, output }
+                }
                 // Nothing reads a failed request's checkpoint: replay only
                 // reports its error.
                 Admission::Failed { error, .. } => ClaudeAdmission::Failed {
@@ -1658,7 +1755,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         })
     }
     fn continuation(&self, id: String) -> PolicyFuture<'_, Option<Value>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(None);
+            }
             let Some(continuation) = self.continuation_paged(id).await? else {
                 return Ok(None);
             };
@@ -1672,7 +1778,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn continuation_paged(&self, id: String) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(None);
+            }
             let span = nanocode_trace::info_span!(
                 target: "nanocode",
                 "agent.continuation",
@@ -1708,7 +1823,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn continuation_model(&self, id: String) -> PolicyFuture<'_, Option<String>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(None);
+            }
             let span = nanocode_trace::info_span!(
                 target: "nanocode",
                 "agent.continuation",
@@ -1751,7 +1875,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn prefetch_continuation(&self, id: String) -> PolicyFuture<'_, bool> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = id;
+            Box::pin(std::future::ready(Ok(false)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(false);
+            }
             let _prefetch = self.prefetching.claim(&id);
             let Some(value) = self
                 .owner()
@@ -1782,6 +1915,12 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         id: String,
         ahead: BackendFuture<Option<ContinuationAhead>>,
     ) -> PolicyFuture<'_, Prefetched> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = (id, ahead);
+            Box::pin(std::future::ready(Ok(Prefetched::Nothing)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
             let _prefetch = self.prefetching.claim(&id);
             let ahead = ahead.await;
@@ -1838,8 +1977,14 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         kind: String,
         input: Box<RawValue>,
     ) -> PolicyFuture<'_, Step> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = input;
+            Box::pin(std::future::ready(self.begin_kept(&id, step_id, &kind, None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 return self.begin_kept(&id, step_id, &kind, None);
             }
             let begun = self
@@ -1857,8 +2002,21 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         writes: Vec<JournalWrite>,
         begin: Option<BeginRequest<'a>>,
     ) -> PolicyFuture<'a, Option<Step>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let result = (|| {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                begin
+                    .map(|begin| self.begin_kept(&id, begin.step_id, &begin.kind, None))
+                    .transpose()
+            })();
+            Box::pin(std::future::ready(result))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 for write in writes {
                     self.keep_write(&id, write)?;
                 }
@@ -1932,8 +2090,19 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn defer_writes(&self, id: String, writes: Vec<JournalWrite>) -> PolicyFuture<'_, ()> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let result = (|| {
+                for write in writes {
+                    self.keep_write(&id, write)?;
+                }
+                Ok(())
+            })();
+            Box::pin(std::future::ready(result))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 for write in writes {
                     self.keep_write(&id, write)?;
                 }
@@ -1980,8 +2149,15 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         kind: String,
         input: Value,
     ) -> PolicyFuture<'_, Step> {
+        #[cfg(nanocode_gates_only)]
+        {
+            Box::pin(std::future::ready(
+                self.begin_kept(&id, step_id, &kind, Some(input)),
+            ))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 return self.begin_kept(&id, step_id, &kind, Some(input));
             }
             let begun = self
@@ -1994,8 +2170,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn complete_step(&self, id: String, step_id: String, output: Value) -> PolicyFuture<'_, ()> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let result = serde_json::value::to_raw_value(&output)
+                .map_err(|error| agent_error(nanocode_durability::Error::InvalidPayload(error)))
+                .map(|output| self.complete_kept(&id, step_id, Arc::from(output)));
+            Box::pin(std::future::ready(result))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 let output = serde_json::value::to_raw_value(&output).map_err(|error| {
                     agent_error(nanocode_durability::Error::InvalidPayload(error))
                 })?;
@@ -2057,15 +2241,15 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn pages_messages(&self) -> bool {
-        self.pages
+        self.uses_pages()
     }
 
     fn journals_continuation(&self) -> bool {
-        self.pages
+        self.uses_pages()
     }
 
     fn passed(&self, id: &str, round: u32) {
-        if self.pages {
+        if self.uses_pages() {
             return;
         }
         let passed = |step: &str| {
@@ -2095,7 +2279,15 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn restored_conversation(&self) -> PolicyFuture<'_, Option<ClaudeContinuation>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            Box::pin(std::future::ready(Ok(None)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(None);
+            }
             let Some(stored) = self.deferred.clone() else {
                 return Ok(None);
             };
@@ -2144,7 +2336,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         &self,
         sequence: nanocode_durability::Sequence,
     ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = sequence;
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(Vec::new());
+            }
             nanocode_durability::load_sequence_payloads(
                 PayloadReader::from(self.owner().await?),
                 sequence,
@@ -2160,7 +2361,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
         sequence: nanocode_durability::Sequence,
         from: usize,
     ) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = (sequence, from);
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(Vec::new());
+            }
             let mut read = HashSet::new();
             let references = nanocode_durability::sequence_references_from(
                 PayloadReader::from(self.owner().await?),
@@ -2184,7 +2394,16 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn load_records(&self, records: Vec<EncodedPayload>) -> PolicyFuture<'_, Vec<EncodedPayload>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = records;
+            Box::pin(std::future::ready(Ok(Vec::new())))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
+            if !self.uses_pages() {
+                return Ok(Vec::new());
+            }
             PayloadReader::from(self.owner().await?)
                 .take_payloads(records)
                 .await
@@ -2195,11 +2414,17 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     fn memory_budget(&self) -> Option<nanocode_sync::Budget> {
         self.durable
             .ready()
-            .filter(|_| self.pages)
+            .filter(|_| self.uses_pages())
             .map(|(session, _)| session.memory_budget())
     }
 
     fn pool(&self, payload: EncodedPayload) -> PolicyFuture<'_, bool> {
+        #[cfg(nanocode_gates_only)]
+        {
+            let _ = payload;
+            Box::pin(std::future::ready(Ok(false)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
             self.session()
                 .await?
@@ -2290,8 +2515,13 @@ impl ClaudeExecutionPolicy for ClaudeExecution {
     }
 
     fn developer_notices(&self, id: String) -> PolicyFuture<'_, Vec<(String, String)>> {
+        #[cfg(nanocode_gates_only)]
+        {
+            Box::pin(std::future::ready(self.kept_notices(&id)))
+        }
+        #[cfg(not(nanocode_gates_only))]
         Box::pin(async move {
-            if !self.pages {
+            if !self.uses_pages() {
                 return self.kept_notices(&id);
             }
             let operation = if crate::sim::mutated(crate::sim::Mutation::FirstTurnRestoresHistory) {

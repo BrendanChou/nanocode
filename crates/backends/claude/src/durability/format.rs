@@ -13,30 +13,7 @@ use nanocode_durability::{
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Debug, PartialEq, Deserialize)]
-pub(crate) struct Prefix {
-    #[serde(default)]
-    pub(crate) system: Option<std::sync::Arc<Value>>,
-    #[serde(default)]
-    pub(crate) tools: Vec<crate::ClaudeToolSpec>,
-}
-
-static PREFIXES: std::sync::LazyLock<nanocode_sync::AtomMap<String, std::sync::Arc<Prefix>>> =
-    std::sync::LazyLock::new(nanocode_sync::AtomMap::default);
-
-pub(crate) fn prefix(key: &str) -> Option<std::sync::Arc<Prefix>> {
-    PREFIXES.get(key)
-}
-
-pub fn forget_templates() {
-    PREFIXES.update(|prefixes| *prefixes = nanocode_sync::Map::default());
-}
-
-pub(crate) fn keep_prefix(key: &str, prefix: &std::sync::Arc<Prefix>) {
-    if PREFIXES.get(key).is_none() {
-        PREFIXES.insert(key.to_owned(), std::sync::Arc::clone(prefix));
-    }
-}
+pub(crate) use super::prefix::{Prefix, keep_prefix, prefix};
 
 pub struct ClaudeCheckpointFormat;
 
@@ -1151,6 +1128,48 @@ fn seed(turn: &str, decision: super::ClaudeDecision) -> Result<SeedFact> {
     )
 }
 
+#[cfg(nanocode_gates_only)]
+impl CheckpointFormat for ClaudeCheckpointFormat {
+    fn family(&self) -> HarnessFamily {
+        HarnessFamily::Claude
+    }
+
+    fn owns(&self, checkpoint: &Value) -> bool {
+        checkpoint.get("provider").and_then(Value::as_str) == Some("claude")
+    }
+
+    fn hydrate<'a>(
+        &'a self,
+        _reader: PayloadReader<'a>,
+        stored: Value,
+    ) -> FormatFuture<'a, Result<Value>> {
+        Box::pin(async move { Ok(stored) })
+    }
+
+    fn session_checkpoint(
+        &self,
+        record: &SessionRecord,
+        checkpoint: Value,
+    ) -> Result<SessionCheckpoint> {
+        crate::session_checkpoint(&record.session_id, record.lineage.clone(), checkpoint)
+            .map_err(|error| Error::InvalidState(error.to_string()))
+    }
+
+    fn thinking(
+        &self,
+        _record: &SessionRecord,
+        checkpoint: &Value,
+    ) -> Result<nanocode_agent_core::Thinking> {
+        crate::agent::checkpoint_thinking(checkpoint)
+            .map_err(|error| Error::InvalidState(error.to_string()))
+    }
+
+    fn transcript(&self, _checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
+        Vec::new()
+    }
+}
+
+#[cfg(not(nanocode_gates_only))]
 impl CheckpointFormat for ClaudeCheckpointFormat {
     fn family(&self) -> HarnessFamily {
         HarnessFamily::Claude

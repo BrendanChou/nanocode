@@ -132,6 +132,7 @@ impl SessionEvent {
                     ..
                 }),
             ) => left_root == right_root && left == right,
+            #[cfg(feature = "full")]
             _ => false,
         }
     }

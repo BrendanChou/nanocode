@@ -987,119 +987,8 @@ async fn spliced_inner(
             names.push(name.clone());
         }
     }
-    if !crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped)
-        && let Some((snapshot, route_bytes)) = gates.held_exact_fold(
-            <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FAMILY,
-            <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FORMAT,
-            digest,
-        )
-    {
-        let mut rendered = Vec::new();
-        let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
-            &snapshot,
-            template.thinking_kept,
-            &mut rendered,
-        );
-        let fast_has_system = match direct {
-            Some(has_system) => Some(has_system),
-            None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
-                Some(snapshot),
-                Vec::new(),
-                |_| {
-                    Err(nanocode_durability_core::FoldError::Decode {
-                        seq: 0,
-                        reason: String::new(),
-                    })
-                },
-            )
-            .ok()
-            .and_then(|(folded, _)| {
-                rendered.clear();
-                folded
-                    .state()
-                    .render_spliced(template.thinking_kept, &mut rendered)
-            }),
-        };
-        if let Some(has_system) = fast_has_system {
-            let route = route_bytes
-                .as_deref()
-                .and_then(|bytes| std::str::from_utf8(bytes).ok());
-            let total_tokens = template.total_tokens_reminder
-                && route.is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
-            let identity = SubscriptionIdentity {
-                install_id: template.install.clone(),
-                account_uuid: template.account.clone(),
-                ..SubscriptionIdentity::default()
-            };
-            let user_id = identity
-                .api_user_id(&template.profile_session)
-                .map_err(|error| error.to_string())?;
-            let size = template.head.len()
-                + template.system.map_or(0, <[u8]>::len)
-                + template.tools.as_ref().map_or(0, Vec::len)
-                + rendered.len()
-                + instruction.len()
-                + user_id.len()
-                + 384;
-            let mut out = Vec::with_capacity(size);
-            match route {
-                None => out.extend_from_slice(template.head),
-                Some(model) => {
-                    out.extend_from_slice(&template.head[..template.model.start]);
-                    quoted(&mut out, model).ok_or("the routed model does not encode")?;
-                    out.extend_from_slice(&template.head[template.model.end..]);
-                }
-            }
-            if let Some(system) = template.system {
-                out.extend_from_slice(b",\"system\":");
-                out.extend_from_slice(system);
-            }
-            out.extend_from_slice(b",\"messages\":[");
-            out.extend_from_slice(&rendered);
-            out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
-            quoted(&mut out, instruction).ok_or("the prompt does not encode")?;
-            out.extend_from_slice(b"}]}");
-            if total_tokens {
-                out.extend_from_slice(
-                    format!(
-                        r#",{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
-                        crate::environment::TOKEN_BUDGET
-                    )
-                    .as_bytes(),
-                );
-            }
-            out.extend_from_slice(b"],");
-            if let Some(tools) = &template.tools {
-                out.extend_from_slice(b"\"tools\":");
-                out.extend_from_slice(tools);
-                out.push(b',');
-            }
-            out.extend_from_slice(b"\"metadata\":{\"user_id\":");
-            quoted(&mut out, &user_id).ok_or("the metadata does not encode")?;
-            out.extend_from_slice(b"},\"stream\":true}");
-            let body = String::from_utf8(out).map_err(|error| error.to_string())?;
-            let wire = PreparedWire::spliced(
-                String::new(),
-                SplicedWire {
-                    agent: template.agent,
-                    compaction: first_message_compacted(&rendered),
-                    context_management: template.context_management,
-                    effort_updates: template.effort_updates,
-                    mid_conversation_system: has_system || total_tokens,
-                    structured_outputs: template.structured_outputs,
-                    thinking: template.thinking,
-                    thinking_binding: template.thinking_binding,
-                    thinking_updates: template.thinking_updates,
-                },
-            );
-            let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
-                .map_err(|error| error.to_string())?;
-            headers
-                .entry("anthropic-version")
-                .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-            headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-            return Ok((Resumed::Rendered { body, headers }, gates));
-        }
+    if let Some(rendered) = try_fast_spliced(&gates, digest, &template, instruction, &session_id)? {
+        return Ok((rendered, gates));
     }
     gates
         .tool_table(&crate::durability::ClaudeExtract::new(names.clone()))
@@ -1131,24 +1020,196 @@ async fn spliced_inner(
     if log.thinking && !template.thinking_kept {
         return Ok((Resumed::Declined(SHAPE), gates));
     }
-    let system_markers = template.system_markers;
-    let system_bytes = template.system;
-    let tools_bytes = if template.cache_control.is_some() && system_markers + 2 > CACHE_BREAKPOINTS
-    {
-        template.raw_tools
-    } else {
-        template.tools.as_deref()
-    };
+    let resumed = finish_walked_spliced(&template, &mut log, instruction, &session_id)?;
+    Ok((resumed, gates))
+}
+
+#[inline(never)]
+fn finalize_spliced_wire(
+    template: &Template<'_>,
+    out: Vec<u8>,
+    compaction: bool,
+    mid_conversation_system: bool,
+    session_id: &str,
+) -> Result<Resumed, String> {
+    let body = String::from_utf8(out).map_err(|error| error.to_string())?;
+    let wire = PreparedWire::spliced(
+        String::new(),
+        SplicedWire {
+            agent: template.agent,
+            compaction,
+            context_management: template.context_management,
+            effort_updates: template.effort_updates,
+            mid_conversation_system,
+            structured_outputs: template.structured_outputs,
+            thinking: template.thinking,
+            thinking_binding: template.thinking_binding,
+            thinking_updates: template.thinking_updates,
+        },
+    );
+    let mut headers = messages_headers(HeaderMap::new(), &wire, None, session_id, false)
+        .map_err(|error| error.to_string())?;
+    headers
+        .entry("anthropic-version")
+        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
+    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    Ok(Resumed::Rendered { body, headers })
+}
+
+#[inline(never)]
+fn write_spliced_head(
+    out: &mut Vec<u8>,
+    template: &Template<'_>,
+    route: Option<&str>,
+) -> Result<(), String> {
+    match route {
+        None => out.extend_from_slice(template.head),
+        Some(model) => {
+            out.extend_from_slice(&template.head[..template.model.start]);
+            quoted(out, model).ok_or("the routed model does not encode")?;
+            out.extend_from_slice(&template.head[template.model.end..]);
+        }
+    }
+    if let Some(system) = template.system {
+        out.extend_from_slice(b",\"system\":");
+        out.extend_from_slice(system);
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn write_spliced_tail(
+    out: &mut Vec<u8>,
+    tools: Option<&[u8]>,
+    user_id: &str,
+) -> Result<(), String> {
+    out.extend_from_slice(b"],");
+    if let Some(tools) = tools {
+        out.extend_from_slice(b"\"tools\":");
+        out.extend_from_slice(tools);
+        out.push(b',');
+    }
+    out.extend_from_slice(b"\"metadata\":{\"user_id\":");
+    quoted(out, user_id).ok_or("the metadata does not encode")?;
+    out.extend_from_slice(b"},\"stream\":true}");
+    Ok(())
+}
+
+#[inline(never)]
+fn spliced_user_id(template: &Template<'_>) -> Result<String, String> {
     let identity = SubscriptionIdentity {
         install_id: template.install.clone(),
         account_uuid: template.account.clone(),
         ..SubscriptionIdentity::default()
     };
-    let user_id = identity
+    identity
         .api_user_id(&template.profile_session)
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())
+}
+
+#[inline(never)]
+fn try_fast_spliced(
+    gates: &GateSession,
+    digest: nanocode_gatelog::Hash,
+    template: &Template<'_>,
+    instruction: &str,
+    session_id: &str,
+) -> Result<Option<Resumed>, String> {
+    if crate::sim::mutated(crate::sim::Mutation::SplicedPromptDropped) {
+        return Ok(None);
+    }
+    let Some((snapshot, route_bytes)) = gates.held_exact_fold(
+        <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FAMILY,
+        <crate::durability::ClaudeFold as nanocode_durability_core::DurableFold>::FORMAT,
+        digest,
+    ) else {
+        return Ok(None);
+    };
+    let mut rendered = Vec::new();
+    let direct = crate::durability::ClaudeFold::render_spliced_snapshot(
+        &snapshot,
+        template.thinking_kept,
+        &mut rendered,
+    );
+    let fast_has_system = match direct {
+        Some(has_system) => Some(has_system),
+        None => nanocode_durability_core::Folded::<crate::durability::ClaudeFold>::open(
+            Some(snapshot),
+            Vec::new(),
+            |_| {
+                Err(nanocode_durability_core::FoldError::Decode {
+                    seq: 0,
+                    reason: String::new(),
+                })
+            },
+        )
+        .ok()
+        .and_then(|(folded, _)| {
+            rendered.clear();
+            folded
+                .state()
+                .render_spliced(template.thinking_kept, &mut rendered)
+        }),
+    };
+    let Some(has_system) = fast_has_system else {
+        return Ok(None);
+    };
+    let route = route_bytes
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok());
+    let total_tokens = template.total_tokens_reminder
+        && route.is_none_or(|model| crate::environment::total_tokens_reminder(model, true));
+    let user_id = spliced_user_id(template)?;
     let size = template.head.len()
-        + system_bytes.map_or(0, <[u8]>::len)
+        + template.system.map_or(0, <[u8]>::len)
+        + template.tools.as_ref().map_or(0, Vec::len)
+        + rendered.len()
+        + instruction.len()
+        + user_id.len()
+        + 384;
+    let mut out = Vec::with_capacity(size);
+    write_spliced_head(&mut out, template, route)?;
+    out.extend_from_slice(b",\"messages\":[");
+    out.extend_from_slice(&rendered);
+    out.extend_from_slice(br#",{"role":"user","content":[{"type":"text","text":"#);
+    quoted(&mut out, instruction).ok_or("the prompt does not encode")?;
+    out.extend_from_slice(b"}]}");
+    if total_tokens {
+        out.extend_from_slice(
+            format!(
+                r#",{{"role":"system","content":[{{"type":"text","text":"<total_tokens>{} tokens left</total_tokens>"}}]}}"#,
+                crate::environment::TOKEN_BUDGET
+            )
+            .as_bytes(),
+        );
+    }
+    write_spliced_tail(&mut out, template.tools.as_deref(), &user_id)?;
+    finalize_spliced_wire(
+        template,
+        out,
+        first_message_compacted(&rendered),
+        has_system || total_tokens,
+        session_id,
+    )
+    .map(Some)
+}
+
+#[inline(never)]
+fn finish_walked_spliced(
+    template: &Template<'_>,
+    log: &mut Log<'_>,
+    instruction: &str,
+    session_id: &str,
+) -> Result<Resumed, String> {
+    let tools_bytes =
+        if template.cache_control.is_some() && template.system_markers + 2 > CACHE_BREAKPOINTS {
+            template.raw_tools
+        } else {
+            template.tools.as_deref()
+        };
+    let user_id = spliced_user_id(template)?;
+    let size = template.head.len()
+        + template.system.map_or(0, <[u8]>::len)
         + tools_bytes.map_or(0, <[u8]>::len)
         + log
             .messages
@@ -1159,18 +1220,7 @@ async fn spliced_inner(
         + user_id.len()
         + 256;
     let mut out = Vec::with_capacity(size);
-    match &log.route {
-        None => out.extend_from_slice(template.head),
-        Some(model) => {
-            out.extend_from_slice(&template.head[..template.model.start]);
-            quoted(&mut out, model).ok_or("the routed model does not encode")?;
-            out.extend_from_slice(&template.head[template.model.end..]);
-        }
-    }
-    if let Some(system) = system_bytes {
-        out.extend_from_slice(b",\"system\":");
-        out.extend_from_slice(system);
-    }
+    write_spliced_head(&mut out, template, log.route.as_deref())?;
     let total_tokens = template.total_tokens_reminder
         && log
             .route
@@ -1202,35 +1252,12 @@ async fn spliced_inner(
         }
         out.extend_from_slice(&log.arena[log.messages[at].clone()]);
     }
-    out.extend_from_slice(b"],");
-    if let Some(tools) = tools_bytes {
-        out.extend_from_slice(b"\"tools\":");
-        out.extend_from_slice(tools);
-        out.push(b',');
-    }
-    out.extend_from_slice(b"\"metadata\":{\"user_id\":");
-    quoted(&mut out, &user_id).ok_or("the metadata does not encode")?;
-    out.extend_from_slice(b"},\"stream\":true}");
-    let body = String::from_utf8(out).map_err(|error| error.to_string())?;
-    let wire = PreparedWire::spliced(
-        String::new(),
-        SplicedWire {
-            agent: template.agent,
-            compaction: first_message_compacted(&log.arena[log.messages[0].clone()]),
-            context_management: template.context_management,
-            effort_updates: template.effort_updates,
-            mid_conversation_system: log.speakers.contains(&Speaker::System),
-            structured_outputs: template.structured_outputs,
-            thinking: template.thinking,
-            thinking_binding: template.thinking_binding,
-            thinking_updates: template.thinking_updates,
-        },
-    );
-    let mut headers = messages_headers(HeaderMap::new(), &wire, None, &session_id, false)
-        .map_err(|error| error.to_string())?;
-    headers
-        .entry("anthropic-version")
-        .or_insert(HeaderValue::from_static(ANTHROPIC_VERSION));
-    headers.append(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    Ok((Resumed::Rendered { body, headers }, gates))
+    write_spliced_tail(&mut out, tools_bytes, &user_id)?;
+    finalize_spliced_wire(
+        template,
+        out,
+        first_message_compacted(&log.arena[log.messages[0].clone()]),
+        log.speakers.contains(&Speaker::System),
+        session_id,
+    )
 }

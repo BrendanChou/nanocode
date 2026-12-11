@@ -38,6 +38,14 @@ pub use agent::{
     session_checkpoint, web_search_tool,
 };
 
+#[cfg(nanocode_gates_only)]
+pub(crate) use nanocode_agent_config::gates_durability as durability_rt;
+#[cfg(not(nanocode_gates_only))]
+pub(crate) use nanocode_durability as durability_rt;
+#[cfg(not(nanocode_gates_only))]
+pub mod durability;
+#[cfg(nanocode_gates_only)]
+#[path = "durability/gates_mod.rs"]
 pub mod durability;
 pub mod formats;
 #[doc(hidden)]
