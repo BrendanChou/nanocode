@@ -178,7 +178,7 @@ pub(super) fn prepare<'a>(
             runners: runner_configs.runners,
             runner_servers: runner_configs.servers,
             gateway,
-            google: args.google.resolved_config().await?,
+            google: args.google.clone(),
             clients,
             headless,
             cyber_access_program: args.cyber_access_program.map(Into::into),

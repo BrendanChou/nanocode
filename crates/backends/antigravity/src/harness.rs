@@ -16,11 +16,33 @@ pub const FAMILY: &str = "antigravity";
 pub const DEFAULT_MODEL: &str = "gemini-4-neon";
 
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
+type ResolveGoogle = Arc<dyn Fn() -> BackendFuture<Result<GoogleConfig>> + Send + Sync>;
+
+#[derive(Clone)]
+enum Google {
+    Fixed(GoogleConfig),
+    Deferred(ResolveGoogle),
+}
+
+impl Default for Google {
+    fn default() -> Self {
+        Self::Fixed(GoogleConfig::default())
+    }
+}
+
+impl Google {
+    async fn resolve(&self) -> Result<GoogleConfig> {
+        match self {
+            Self::Fixed(config) => Ok(config.clone()),
+            Self::Deferred(resolve) => resolve().await,
+        }
+    }
+}
 
 #[derive(Clone, Default)]
 pub struct AntigravityHarness {
     endpoint: Option<Endpoint>,
-    google: GoogleConfig,
+    google: Google,
     retry: Option<RetryPolicy>,
     model: Option<String>,
     workspace: Option<Arc<Path>>,
@@ -60,7 +82,16 @@ impl AntigravityHarness {
 
     #[must_use]
     pub fn google(mut self, google: GoogleConfig) -> Self {
-        self.google = google;
+        self.google = Google::Fixed(google);
+        self
+    }
+
+    #[must_use]
+    pub fn resolve_google(
+        mut self,
+        resolve: impl Fn() -> BackendFuture<Result<GoogleConfig>> + Send + Sync + 'static,
+    ) -> Self {
+        self.google = Google::Deferred(Arc::new(resolve));
         self
     }
 
@@ -289,7 +320,7 @@ impl AntigravityHarness {
                 let endpoint = match self.endpoint.clone() {
                     Some(endpoint) => endpoint,
                     None => Endpoint::discover(
-                        &self.google,
+                        &self.google.resolve().await?,
                         &|name: &str| std::env::var(name).ok(),
                         Arc::clone(&sender),
                         model.as_str(),

@@ -6,10 +6,10 @@ use std::{
 };
 
 use nanocode::{
-    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, HarnessFamily, ModelSelection,
-    PromptRequest, PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer,
-    RunnerServerConfig, RunnerStatus, ScopedAgentUpdate, ServiceTier, SessionCheckpoint, Thinking,
-    TurnControl, TurnResult,
+    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, PromptRequest,
+    PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig,
+    RunnerStatus, ScopedAgentUpdate, ServiceTier, SessionCheckpoint, Thinking, TurnControl,
+    TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},
@@ -58,6 +58,8 @@ pub(crate) enum Redraw {
     Streaming,
     Immediate,
 }
+pub(crate) use crate::models::family_label;
+
 pub const SPINNER_FRAME: Duration = Duration::from_millis(80);
 pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(3);
 pub const ESCAPE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
@@ -3785,16 +3787,6 @@ pub fn subagent_status(status: &AgentStatus) -> (NodeStatus, String) {
         AgentStatus::Interrupted => (NodeStatus::Idle, "interrupted".into()),
         AgentStatus::Failed { error } => (NodeStatus::Failed, error.clone()),
         AgentStatus::Closing | AgentStatus::Closed => (NodeStatus::Closed, String::new()),
-    }
-}
-
-pub fn family_label(family: &HarnessFamily) -> &'static str {
-    if *family == HarnessFamily::Claude {
-        "Claude"
-    } else if family.as_str() == nanocode::antigravity::FAMILY {
-        "Antigravity"
-    } else {
-        "Codex"
     }
 }
 
