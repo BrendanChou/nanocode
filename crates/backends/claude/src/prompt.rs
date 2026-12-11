@@ -4,6 +4,7 @@ use nanocode_agent_core::{
     input::{Prompt, PromptInput, PromptMessageRole, UserInput},
 };
 use crate::durability_rt::BlobUrl;
+#[cfg(not(nanocode_gates_only))]
 use nanocode_image::prepare_base64_images;
 use nanocode_sys::base64::STANDARD;
 use nanocode_tool_host::image::ImageHistory;
@@ -52,6 +53,7 @@ impl ImageResolution {
             && u64::from(columns) * u64::from(rows) <= u64::from(self.max_tokens)
     }
 
+    #[cfg(not(nanocode_gates_only))]
     fn fit(self, width: u32, height: u32) -> (u32, u32) {
         if self.fits(width, height) {
             return (width, height);
@@ -78,8 +80,66 @@ impl ImageResolution {
     }
 }
 
+#[cfg(not(nanocode_gates_only))]
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     nanocode_image::dimensions(bytes)
+}
+
+#[cfg(nanocode_gates_only)]
+fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    let be16 = |at: usize| {
+        Some(u32::from(u16::from_be_bytes(
+            bytes.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let le16 = |at: usize| {
+        Some(u32::from(u16::from_le_bytes(
+            bytes.get(at..at + 2)?.try_into().ok()?,
+        )))
+    };
+    let le24 = |at: usize| {
+        let b = bytes.get(at..at + 3)?;
+        Some(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16)
+    };
+    let dimensions = match image_type(bytes).ok()? {
+        "image/png" if bytes.get(12..16) == Some(b"IHDR") => (
+            u32::from_be_bytes(bytes.get(16..20)?.try_into().ok()?),
+            u32::from_be_bytes(bytes.get(20..24)?.try_into().ok()?),
+        ),
+        "image/gif" => (le16(6)?, le16(8)?),
+        "image/webp" => match bytes.get(12..16)? {
+            b"VP8 " if bytes.get(23..26) == Some(b"\x9d\x01\x2a") => {
+                (le16(26)? & 0x3fff, le16(28)? & 0x3fff)
+            }
+            b"VP8L" if bytes.get(20) == Some(&0x2f) => {
+                let bits = u32::from_le_bytes(bytes.get(21..25)?.try_into().ok()?);
+                ((bits & 0x3fff) + 1, (bits >> 14 & 0x3fff) + 1)
+            }
+            b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
+            _ => return None,
+        },
+        "image/jpeg" => {
+            let mut at = 2;
+            loop {
+                while bytes.get(at) == Some(&0xff) && bytes.get(at + 1) == Some(&0xff) {
+                    at += 1;
+                }
+                if bytes.get(at) != Some(&0xff) {
+                    return None;
+                }
+                let marker = *bytes.get(at + 1)?;
+                match marker {
+                    0x01 | 0xd0..=0xd8 => at += 2,
+                    0xc0..=0xcf if !matches!(marker, 0xc4 | 0xc8 | 0xcc) => {
+                        break (be16(at + 7)?, be16(at + 5)?);
+                    }
+                    _ => at += 2 + usize::try_from(be16(at + 2)?).ok()?,
+                }
+            }
+        }
+        _ => return None,
+    };
+    (dimensions.0 > 0 && dimensions.1 > 0).then_some(dimensions)
 }
 
 pub(crate) const IMAGE_UNPROCESSABLE: &str =
@@ -92,6 +152,21 @@ pub(crate) const IMAGE_FILE_UNSUPPORTED: &str =
     "image content omitted because Claude cannot use OpenAI image file references";
 pub(crate) const AUDIO_UNSUPPORTED: &str = "audio content omitted because Claude cannot use audio";
 
+#[cfg(nanocode_gates_only)]
+pub(crate) async fn prepare_base64(
+    payload: &str,
+    resolution: ImageResolution,
+) -> std::result::Result<(String, &'static str), &'static str> {
+    let bytes = STANDARD.decode(payload).map_err(|_| IMAGE_UNPROCESSABLE)?;
+    let media_type = image_type(&bytes).map_err(|_| IMAGE_UNPROCESSABLE)?;
+    let (width, height) = image_dimensions(&bytes).ok_or(IMAGE_UNPROCESSABLE)?;
+    if !resolution.fits(width, height) || bytes.len() > MAX_IMAGE_BYTES {
+        return Err(IMAGE_TOO_LARGE);
+    }
+    Ok((STANDARD.encode(&bytes), media_type))
+}
+
+#[cfg(not(nanocode_gates_only))]
 pub(crate) async fn prepare_base64(
     payload: &str,
     resolution: ImageResolution,

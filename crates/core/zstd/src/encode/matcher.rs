@@ -558,7 +558,7 @@ impl Matcher {
     }
 
     fn lazy(&mut self, data: &[u8], start: usize, end: usize, emitter: &mut Emitter) {
-        const MAX_DEPTH: usize = 48;
+        const MAX_DEPTH: usize = 16;
         let data = &data[..end];
         let mut anchor = start;
         let mut position = start;

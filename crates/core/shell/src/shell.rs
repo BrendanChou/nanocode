@@ -22,15 +22,12 @@ use std::{
     task::{Context, Poll, Waker},
 };
 
-fn with_host(bundled: &[UtilEntry]) -> Vec<UtilEntry> {
+fn with_host(bundled: &[UtilEntry], git: Option<UtilEntry>) -> Vec<UtilEntry> {
     let mut all: Vec<UtilEntry> = bundled
         .iter()
-        .map(|entry| {
-            if entry.names == crate::net::GIT.names {
-                crate::net::GIT
-            } else {
-                *entry
-            }
+        .map(|entry| match git {
+            Some(git) if entry.names == git.names => git,
+            _ => *entry,
         })
         .collect();
     all.extend_from_slice(psh_utils::HOST_FACTS);
@@ -40,12 +37,12 @@ fn with_host(bundled: &[UtilEntry]) -> Vec<UtilEntry> {
 
 fn utilities() -> &'static [UtilEntry] {
     static ALL: OnceLock<Vec<UtilEntry>> = OnceLock::new();
-    ALL.get_or_init(|| with_host(psh_utils::REGISTRY))
+    ALL.get_or_init(|| with_host(psh_utils::REGISTRY, Some(crate::net::GIT)))
 }
 
 fn utilities_without_git() -> &'static [UtilEntry] {
     static ALL: OnceLock<Vec<UtilEntry>> = OnceLock::new();
-    ALL.get_or_init(|| with_host(psh_utils::WITHOUT_GIT))
+    ALL.get_or_init(|| with_host(psh_utils::WITHOUT_GIT, None))
 }
 
 #[must_use]
