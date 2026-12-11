@@ -149,7 +149,7 @@ class stat_result(tuple):
 def _stat_result(mode, path, size, mtime_ns, follow=True):
     seconds = mtime_ns // 1000000000
     ino, nlink = (hash(path) & 0x7FFFFFFFFFFFFFFF) or 1, 1
-    if mode & 0o170000 == 0o100000 and isinstance(path, bytes):
+    if _has_links and mode & 0o170000 == 0o100000 and isinstance(path, bytes):
         found = _host.links(path, follow)
         if found is not None:
             ino, nlink = (hash((b'link', found[0])) & 0x7FFFFFFFFFFFFFFF) or 1, found[1]
@@ -172,6 +172,7 @@ class uname_result(tuple):
 
 
 _cwd = _host.cwd()
+_has_links = _host.has_links()
 _uid = 1000
 _umask = 0o022
 _inline_depth = 0
@@ -421,16 +422,24 @@ def rmdir(path, *, dir_fd=None):
 @_named
 def unlink(path, *, dir_fd=None):
     target = _abs(path, dir_fd)
+    saved = None
+    for file in _files.values():
+        if isinstance(file, _File) and file.path == target and not file.gone and file.data is None and not file.dir:
+            try:
+                saved = _host.read(target)
+            except OSError:
+                saved = None
+            break
     _host.remove(target, False)
     _bump_fs()
     for file in _files.values():
         if isinstance(file, _File) and file.path == target and not file.gone:
-            _forget(file)
+            _forget(file, saved)
 
 
-def _forget(file):
+def _forget(file, saved=None):
     if file.data is None:
-        file.data = bytearray()
+        file.data = bytearray(saved) if saved is not None else bytearray()
     elif not isinstance(file.data, bytearray):
         file.data = bytearray(file.data)
     if file.base >= 0:
@@ -534,6 +543,7 @@ def symlink(src, dst, target_is_directory=False, *, dir_fd=None):
 
 @_named2
 def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
+    global _has_links
     source = _abs(src, src_dir_fd)
     kind = _host.lstat(source)[0]
     if kind == 1:
@@ -543,6 +553,7 @@ def link(src, dst, *, src_dir_fd=None, dst_dir_fd=None, follow_symlinks=True):
             _host.symlink(_host.readlink(source), _abs(dst, dst_dir_fd))
         else:
             _host.link(source, _abs(dst, dst_dir_fd))
+            _has_links = True
         _bump_fs()
     except OSError as error:
         if error.errno == _errno.ENOTSUP:
@@ -603,6 +614,11 @@ def _file(fd):
         raise _fail(_errno.EBADF) from None
 
 
+def _is_dir(fd):
+    entry = _files.get(fd)
+    return bool(isinstance(entry, _File) and entry.dir)
+
+
 @_named
 def open(path, flags, mode=0o777, *, dir_fd=None):
     global _next
@@ -626,7 +642,11 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
                 raise _fail(_errno.ENOTDIR if _under_file(path, dir_fd) else _errno.ENOENT, path) from None
             _host.write(target, b'', 2)
             _bump_fs()
-            file.data = bytearray()
+            if access == O_WRONLY:
+                file.data = None
+                file.size = 0
+            else:
+                file.data = bytearray()
         else:
             if flags & O_NOFOLLOW and kind == 2:
                 raise _fail(_errno.ELOOP, path)
@@ -641,7 +661,11 @@ def open(path, flags, mode=0o777, *, dir_fd=None):
                 raise _fail(_errno.ENOTDIR, path)
             elif flags & O_TRUNC and access != O_RDONLY:
                 _host.write(target, b'', 0)
-                file.data = bytearray()
+                if access == O_WRONLY:
+                    file.data = None
+                    file.size = 0
+                else:
+                    file.data = bytearray()
             elif flags & O_APPEND and access == O_WRONLY:
                 file.base = size
                 file.data = bytearray()
@@ -669,7 +693,7 @@ def _store(file):
 
 
 def _reset():
-    global _cwd, _umask, _run, _inline_depth
+    global _cwd, _has_links, _umask, _run, _inline_depth
     _files.clear()
     _fd_redirect.clear()
     _programs.clear()
@@ -677,6 +701,7 @@ def _reset():
     _inline_depth = 0
     _run += 1
     _cwd = _host.cwd()
+    _has_links = _host.has_links()
     _umask = 0o022
     environ.clear()
     environ.update(_host.env())
@@ -807,6 +832,17 @@ def write(fd, data):
         _host.write(file.path, data, 1)
         file.base += size
         return size
+    if file.data is None:
+        if file.flags & O_APPEND:
+            file.pos = file.size
+        if file.pos == file.size and not file.gone:
+            if file.size + size > _host.file_limit():
+                raise _fail(_errno.EFBIG)
+            _host.write(file.path, data, 1)
+            file.size += size
+            file.pos += size
+            return size
+        file.data = bytearray() if file.gone else bytearray(_host.read(file.path))
     end = len(file.data)
     if file.flags & O_APPEND:
         file.pos = end
@@ -851,6 +887,12 @@ def ftruncate(fd, length):
     file = entry
     if file.base >= 0 or file.flags & O_ACCMODE == O_RDONLY:
         raise _fail(_errno.EINVAL)
+    if file.data is None:
+        if length == 0 and not file.gone:
+            _host.write(file.path, b'', 0)
+            file.size = 0
+            return
+        file.data = bytearray() if file.gone else bytearray(_host.read(file.path))
     if length < len(file.data):
         del file.data[length:]
     else:

@@ -218,11 +218,10 @@ impl Kept {
                 // no command, runs again with that path (or its small directory)
                 // fetched, until it touches nothing new.
                 let mut fetched: Vec<Vec<u8>> = Vec::new();
+                let mut base_tree = copy(&files, base.clone(), &call.cwd, shell.file).await?;
                 let mut tries = 0;
                 loop {
-                    let mut wanted = base.clone();
-                    wanted.extend(fetched.iter().cloned());
-                    let tree = Rc::new(copy(&files, nested(wanted), &call.cwd, shell.file).await?);
+                    let tree = Rc::new(base_tree.clone());
                     let mixed = Mixed {
                         tree: tree.clone(),
                         real: files.clone(),
@@ -249,6 +248,11 @@ impl Kept {
                         apply(&tree, &files).await?;
                         break ran;
                     }
+                    let added = fetched[before..].to_vec();
+                    let mut wanted = base.clone();
+                    wanted.extend(fetched.iter().cloned());
+                    base_tree.set_roots(nested(wanted));
+                    copy_into(&files, &base_tree, added, &call.cwd, shell.file).await?;
                 }
             }
         };
@@ -695,6 +699,10 @@ impl Files for Direct {
         self.now(&[existing, link], self.files.hard_link(existing, link))
     }
 
+    fn has_links(&self) -> bool {
+        true
+    }
+
     fn links(&self, path: &[u8], follow: bool) -> Option<(u64, u64)> {
         self.files
             .links(path, follow)
@@ -877,6 +885,17 @@ async fn copy(
     limit: u64,
 ) -> io::Result<Tree> {
     let tree = Tree::new(roots.clone());
+    copy_into(files, &tree, roots, cwd, limit).await?;
+    Ok(tree)
+}
+
+async fn copy_into(
+    files: &Rc<dyn FileSystem>,
+    tree: &Tree,
+    roots: Vec<Vec<u8>>,
+    cwd: &[u8],
+    limit: u64,
+) -> io::Result<()> {
     let mut dirs = Vec::new();
     for root in roots {
         match files.stat(&root, true).get().await {
@@ -909,12 +928,12 @@ async fn copy(
     }
     while let Some((dir, mode)) = dirs.pop() {
         let strict = inside(&dir, cwd) || inside(cwd, &dir);
-        match copy_dir(files, &tree, &dir, mode, limit, &mut dirs).await {
+        match copy_dir(files, tree, &dir, mode, limit, &mut dirs).await {
             Err(_) if !strict => {}
             done => done?,
         }
     }
-    Ok(tree)
+    Ok(())
 }
 
 async fn copy_dir(

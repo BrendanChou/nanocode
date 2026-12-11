@@ -48,9 +48,11 @@ class FileIO(_io._RawIOBase):
                 raise ValueError('Cannot use closefd=False with file name')
             if opener is None:
                 self._fd = posix.open(file, flags, 0o666)
+                is_dir = posix._is_dir(self._fd)
             else:
                 self._fd = opener(file, flags)
-            if posix.fstat(self._fd).st_mode & 0o170000 == 0o040000:
+                is_dir = posix.fstat(self._fd).st_mode & 0o170000 == 0o040000
+            if is_dir:
                 posix.close(self._fd)
                 self._fd = -1
                 raise IsADirectoryError(posix._errno.EISDIR, 'Is a directory', file)
@@ -636,6 +638,7 @@ def _signals():
     module.SIGUSR1, module.SIGUSR2 = 10, 12
     module.SIGCHLD, module.SIGCONT, module.SIGSTOP, module.SIGTSTP = 17, 18, 19, 20
     module.NSIG = 65
+    module._handlers = handlers
     module.signal = signal
     module.getsignal = getsignal
     module.alarm = lambda seconds=0: 0
@@ -705,10 +708,10 @@ def _is_core(name, module):
 
 
 def _run_pth(directory):
-    try:
-        names = sorted(name for name in posix.listdir(directory) if name.endswith('.pth'))
-    except OSError:
+    entries = _dir_entries(directory)
+    if not isinstance(entries, frozenset):
         return
+    names = sorted(name for name in entries if name.endswith('.pth'))
     for name in names:
         path = directory.rstrip('/') + '/' + name
         try:
@@ -777,6 +780,10 @@ _gc_collect_fn = None
 _gc_enable_fn = None
 _gc_threshold_fn = None
 _gc_runs = 0
+_np_hooked = False
+_np_dirty = False
+_pd_hooked = False
+_pd_dirty = False
 
 
 def _start(argv, first, flags=0):
@@ -851,17 +858,56 @@ def _start(argv, first, flags=0):
         warnings.showwarning = warnings._showwarning_orig
     elif warnings is not None:
         warnings._showwarning_orig = warnings.showwarning
+    global _np_hooked, _np_dirty, _pd_hooked, _pd_dirty
+    sig = sys.modules.get('_signal')
+    if sig is not None:
+        handlers = getattr(sig, '_handlers', None)
+        if isinstance(handlers, dict):
+            handlers.clear()
     np = sys.modules.get('numpy')
     if np is not None:
         try:
-            np.seterr(divide='warn', over='warn', under='ignore', invalid='warn')
-            np.set_printoptions()
+            if not _np_hooked:
+                _np_hooked = True
+                _orig_seterr = np.seterr
+                _orig_print = np.set_printoptions
+                def _tracked_seterr(*args, **kwargs):
+                    global _np_dirty
+                    _np_dirty = True
+                    return _orig_seterr(*args, **kwargs)
+                def _tracked_print(*args, **kwargs):
+                    global _np_dirty
+                    _np_dirty = True
+                    return _orig_print(*args, **kwargs)
+                np.seterr = _tracked_seterr
+                np.set_printoptions = _tracked_print
+                _orig_seterr(divide='warn', over='warn', under='ignore', invalid='warn')
+                _orig_print()
+                _np_dirty = False
+            elif _np_dirty:
+                np.seterr(divide='warn', over='warn', under='ignore', invalid='warn')
+                np.set_printoptions()
+                _np_dirty = False
         except Exception:
             pass
     pd = sys.modules.get('pandas')
     if pd is not None:
         try:
-            pd.reset_option('all')
+            if not _pd_hooked:
+                cfg = getattr(getattr(pd, '_config', None), 'config', None)
+                orig_set = getattr(cfg, '_set_option', None)
+                if callable(orig_set):
+                    _pd_hooked = True
+                    def _tracked_pd_set(*args, **kwargs):
+                        global _pd_dirty
+                        _pd_dirty = True
+                        return orig_set(*args, **kwargs)
+                    cfg._set_option = _tracked_pd_set
+                pd.reset_option('all')
+                _pd_dirty = False
+            elif _pd_dirty:
+                pd.reset_option('all')
+                _pd_dirty = False
         except Exception:
             pass
     sys.excepthook = sys.__excepthook__
@@ -871,7 +917,11 @@ def _start(argv, first, flags=0):
     logging = sys.modules.get('logging')
     if logging is not None:
         logging.disable(logging.NOTSET)
-        for logger in [logging.root, *logging.Logger.manager.loggerDict.values()]:
+        logger_dict = logging.Logger.manager.loggerDict
+        for name in list(logger_dict):
+            if name.split('.', 1)[0] not in sys.modules:
+                logger_dict.pop(name, None)
+        for logger in [logging.root, *logger_dict.values()]:
             if isinstance(logger, logging.Logger):
                 for handler in logger.handlers[:]:
                     logger.removeHandler(handler)

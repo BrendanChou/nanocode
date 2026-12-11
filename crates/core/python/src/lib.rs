@@ -128,6 +128,10 @@ pub trait Files {
         Err(io::ErrorKind::Unsupported.into())
     }
 
+    fn has_links(&self) -> bool {
+        false
+    }
+
     /// The hard-link group of the file at `path` and how many names it has, or
     /// `None` when it has only its own.
     fn links(&self, _path: &[u8], _follow: bool) -> Option<(u64, u64)> {
@@ -610,19 +614,22 @@ impl Python {
             }
             Prepared::Exited(code) => return Ended::Exited(code),
         };
-        let names = imports::top_level(&source)
-            .into_iter()
-            .map(|name| vm.ctx.new_str(name).into())
-            .collect();
-        let missing = self.missing(vm, "_missing", vm.ctx.new_list(names).into());
-        // A budget that stopped while looking for the imports (a file the host has
-        // yet to fetch, a cancel, a limit) ends the run here: the script must not
-        // start on a machine that refuses every step.
-        if vm.stopped.borrow().is_some() {
-            return Ended::Exited(1);
-        }
-        if !missing.is_empty() {
-            return Ended::Needs(missing);
+        let top_level = imports::top_level(&source);
+        if !top_level.is_empty() {
+            let names = top_level
+                .into_iter()
+                .map(|name| vm.ctx.new_str(name).into())
+                .collect();
+            let missing = self.missing(vm, "_missing", vm.ctx.new_list(names).into());
+            // A budget that stopped while looking for the imports (a file the host has
+            // yet to fetch, a cancel, a limit) ends the run here: the script must not
+            // start on a machine that refuses every step.
+            if vm.stopped.borrow().is_some() {
+                return Ended::Exited(1);
+            }
+            if !missing.is_empty() {
+                return Ended::Needs(missing);
+            }
         }
         let result = vm.new_scope_with_main().and_then(|scope| {
             if let Program::File(_) = &invocation.program {
@@ -686,13 +693,14 @@ impl Python {
         }
         // CPython 3.12 runs a directory by its __main__.py with the directory
         // first on sys.path, and a module from -m with the working directory there.
-        let directory = match &invocation.program {
-            Program::File(path) => matches!(
-                host::source(path),
-                Err(error) if error.kind() == io::ErrorKind::IsADirectory
-            ),
-            _ => false,
+        let initial_source = match &invocation.program {
+            Program::File(path) => Some(host::source(path)),
+            _ => None,
         };
+        let directory = matches!(
+            &initial_source,
+            Some(Err(error)) if error.kind() == io::ErrorKind::IsADirectory
+        );
         let first = match &invocation.program {
             Program::File(path) if directory => path.as_str(),
             Program::File(path) => path.rfind('/').map_or(".", |cut| &path[..cut.max(1)]),
@@ -741,7 +749,7 @@ impl Python {
                     }
                 }
             }
-            Program::File(path) => match host::source(path) {
+            Program::File(path) => match initial_source.unwrap_or_else(|| host::source(path)) {
                 // A zip archive runs its __main__ with the archive first on sys.path.
                 Ok(source) if source.starts_with(b"PK\x03\x04") => Prepared::Source(
                     format!(

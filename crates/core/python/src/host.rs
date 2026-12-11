@@ -601,13 +601,23 @@ mod _host {
     }
 
     #[pyfunction]
+    fn has_links(vm: &VirtualMachine) -> PyResult<bool> {
+        state(vm, |state| Ok(state.files.has_links()))
+    }
+
+    #[pyfunction]
     fn links(
         path: ArgBytesLike,
         follow: bool,
         vm: &VirtualMachine,
     ) -> PyResult<Option<(u64, u64)>> {
         let path = path.borrow_buf();
-        state(vm, |state| Ok(state.files.links(&path, follow)))
+        state(vm, |state| {
+            if !state.files.has_links() {
+                return Ok(None);
+            }
+            Ok(state.files.links(&path, follow))
+        })
     }
 
     #[pyfunction]

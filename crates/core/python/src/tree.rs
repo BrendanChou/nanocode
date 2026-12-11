@@ -31,6 +31,7 @@ pub struct Delta {
     pub hard_linked: Vec<(Vec<u8>, Vec<u8>)>,
 }
 
+#[derive(Clone)]
 enum Node {
     File {
         data: Vec<u8>,
@@ -58,6 +59,7 @@ impl Node {
     }
 }
 
+#[derive(Clone)]
 pub struct Tree {
     roots: Vec<Vec<u8>>,
     first: RefCell<BTreeMap<Vec<u8>, Kind>>,
@@ -127,6 +129,10 @@ fn missing() -> io::Error {
 }
 
 impl Tree {
+    pub fn set_roots(&mut self, roots: Vec<Vec<u8>>) {
+        self.roots = roots;
+    }
+
     pub const fn new(roots: Vec<Vec<u8>>) -> Self {
         Self {
             roots,
@@ -746,6 +752,10 @@ impl Files for Tree {
             .borrow_mut()
             .push((existing.to_vec(), link.to_vec()));
         Ok(())
+    }
+
+    fn has_links(&self) -> bool {
+        !self.groups.borrow().is_empty()
     }
 
     fn links(&self, path: &[u8], follow: bool) -> Option<(u64, u64)> {
