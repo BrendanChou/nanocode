@@ -67,6 +67,7 @@ pub enum CrossProviderParityMutation {
     CodexAnthropicCacheDrift,
     CodexAnthropicFreeformDrift,
     CodexAnthropicFirstPartyRetarget,
+    UnpricedAsZero,
 }
 
 impl CrossProviderParityMutation {
@@ -80,6 +81,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_cache_drift" => Some(Self::CodexAnthropicCacheDrift),
             "codex_anthropic_freeform_drift" => Some(Self::CodexAnthropicFreeformDrift),
             "codex_anthropic_first_party_retarget" => Some(Self::CodexAnthropicFirstPartyRetarget),
+            "unpriced_as_zero" => Some(Self::UnpricedAsZero),
             _ => None,
         }
     }
@@ -94,6 +96,7 @@ impl CrossProviderParityMutation {
             Self::CodexAnthropicCacheDrift => "codex_anthropic_cache_drift",
             Self::CodexAnthropicFreeformDrift => "codex_anthropic_freeform_drift",
             Self::CodexAnthropicFirstPartyRetarget => "codex_anthropic_first_party_retarget",
+            Self::UnpricedAsZero => "unpriced_as_zero",
         }
     }
 
@@ -106,6 +109,7 @@ impl CrossProviderParityMutation {
             "codex_anthropic_cache_drift",
             "codex_anthropic_freeform_drift",
             "codex_anthropic_first_party_retarget",
+            "unpriced_as_zero",
         ]
         .join("|")
     }
@@ -2671,6 +2675,137 @@ async fn check_codex_anthropic_headless_refusal_recovery(
     Ok(digest)
 }
 
+async fn codex_pricing_turn(
+    seed: u64,
+    clock: &Arc<Clock>,
+    model: &str,
+    reported: Option<f64>,
+) -> Result<nanocode::TurnUsage, String> {
+    let usage = json!({ "input_tokens": 1000, "output_tokens": 100, "total_tokens": 1100 });
+    let item = json!({
+        "id": "msg_price", "type": "message", "role": "assistant",
+        "content": [{ "type": "output_text", "text": "done" }]
+    });
+    let mut completed = json!({
+        "type": "response.completed",
+        "response": { "id": "resp_price", "model": model, "status": "completed",
+            "usage": usage, "output": [item] }
+    });
+    if let Some(cost) = reported {
+        completed["response"]["usage"]["cost"] = json!(cost);
+    }
+    let sender = Arc::new(ScriptedCodexSender::new(vec![openai_sse(&[
+        json!({ "type": "response.created", "response": { "id": "resp_price", "model": model } }),
+        json!({ "type": "response.output_text.delta", "delta": "done" }),
+        json!({ "type": "response.output_item.done", "item": item }),
+        completed,
+    ])]));
+    let client = OpenAi::builder(OpenAiAuth::api_key("sk-sim"))
+        .api_base_url("https://pricing.invalid/v1")
+        .host_transport(ScriptedCodexHostTransport(sender))
+        .transport(ResponsesTransport::Https)
+        .model(model.parse::<Model>().map_err(|error| error.to_string())?)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let store = nanocode::session_store(SimSql::open(seed, clock).store())
+        .map_err(|error| error.to_string())?;
+    let runtime = Nanocode::builder()
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .openai(CodexHarness::new(client).headless(true))
+        .durability(store)
+        .build()
+        .map_err(|error| error.to_string())?;
+    let (agent, events) = runtime
+        .spawn()
+        .harness_model(ModelSelection::new(HarnessFamily::Codex, model))
+        .build()
+        .await
+        .map_err(|error| error.to_string())?;
+    drop(events);
+    let done = agent
+        .prompt(PromptRequest::new("Finish the pricing probe"))
+        .await
+        .map_err(|error| error.to_string())?
+        .result()
+        .await
+        .map_err(|error| error.to_string())?;
+    agent.shutdown().await.map_err(|error| error.to_string())?;
+    runtime
+        .shutdown()
+        .await
+        .map_err(|error| error.to_string())?;
+    if done.final_message() != "done" {
+        return Err(format!("pricing probe received {:?}", done.final_message()));
+    }
+    done.usage()
+        .cloned()
+        .ok_or("pricing probe lost reported tokens".to_owned())
+}
+
+struct PricingCase {
+    model: &'static str,
+    reported: Option<f64>,
+    status: &'static str,
+    nano_usd: Option<u64>,
+}
+
+async fn check_codex_pricing(seed: u64, clock: &Arc<Clock>) -> Result<(), String> {
+    let cases = [
+        PricingCase {
+            model: "gpt-6-luna",
+            reported: None,
+            status: "estimated_from_usage",
+            nano_usd: Some(150_000),
+        },
+        PricingCase {
+            model: "sim/custom-model",
+            reported: None,
+            status: "unpriced",
+            nano_usd: None,
+        },
+        PricingCase {
+            model: "sim/custom-model",
+            reported: Some(0.42),
+            status: "reported_by_provider",
+            nano_usd: Some(420_000_000),
+        },
+        PricingCase {
+            model: "sim/custom-model",
+            reported: Some(0.0),
+            status: "reported_by_provider",
+            nano_usd: Some(0),
+        },
+    ];
+    let mut totals = nanocode_agent_core::AgentUsage::default();
+    for PricingCase {
+        model,
+        reported,
+        status: expected_status,
+        nano_usd: expected_cost,
+    } in cases
+    {
+        let usage = codex_pricing_turn(seed, clock, model, reported).await?;
+        let status = usage.cost_status().as_str();
+        let cost = usage.estimated_cost().map(|cost| cost.amount().nano_usd());
+        if status != expected_status || cost != expected_cost || usage.total_tokens() != 1100 {
+            return Err(format!(
+                "{model} pricing probe expected {expected_status} {expected_cost:?}, got {status} {cost:?} and {} tokens",
+                usage.total_tokens()
+            ));
+        }
+        totals.record(&usage);
+    }
+    if totals.unpriced_turns != 1
+        || totals.cost_usd.map(|cost| cost.nano_usd()) != Some(420_150_000)
+    {
+        return Err(format!(
+            "pricing total did not flag one unpriced turn: {totals:?}"
+        ));
+    }
+    Ok(())
+}
+
 async fn run_codex_anthropic_e2e_one(
     seed: u64,
     clock: &Arc<Clock>,
@@ -2946,7 +3081,13 @@ fn run_checks(
     mutation: CrossProviderParityMutation,
 ) -> Result<(u64, CrossProviderParityStats), String> {
     claude_client_sim::mutate(mutation.claude_client_rule());
+    use nanocode_backend_codex::sim::{self, Mutation};
+
+    if mutation == CrossProviderParityMutation::UnpricedAsZero {
+        sim::mutate(Mutation::UnpricedAsZero);
+    }
     let checked = run_checks_mutated(seed, mutation);
+    sim::mutate(Mutation::None);
     claude_client_sim::mutate(ClaudeClientRule::None);
     checked
 }
@@ -2973,6 +3114,7 @@ fn run_checks_mutated(
         let task: Task<'_> = Box::pin(async {
             let outcome = async {
                 let mut inner_digest = 0xcbf29ce484222325_u64;
+                check_codex_pricing(seed, &clock).await?;
                 let (d1, c_stream) = check_claude_openai_streams(seed, mutation).await?;
                 inner_digest = fnv(inner_digest, &d1.to_le_bytes());
 

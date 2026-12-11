@@ -3,7 +3,7 @@ use std::time::Duration;
 use crate::client::{
     __private::ModelConfig,
     Thinking,
-    pricing::ServiceTier,
+    pricing::{EstimatedUsdCost, ServiceTier, estimate_for_model, try_estimate_for_model},
     responses::Usage,
     tower::{ResponsePipelineStats, ResponseTiming},
     transport::TransportStatsDelta,
@@ -265,65 +265,71 @@ pub(super) struct UsageTotals {
 pub(super) enum UsageCost {
     #[default]
     Unreported,
-    Reported {
+    Unpriced,
+    Priced {
         rate_estimated: bool,
-        estimated: Option<crate::client::pricing::EstimatedUsdCost>,
+        estimated: EstimatedUsdCost,
     },
 }
 
 impl UsageCost {
-    pub(super) const fn restored(
-        reported: bool,
-        estimated: Option<crate::client::pricing::EstimatedUsdCost>,
-    ) -> Self {
-        if reported {
-            Self::Reported {
+    pub(super) const fn restored(reported: bool, estimated: Option<EstimatedUsdCost>) -> Self {
+        match (reported, estimated) {
+            (false, _) => Self::Unreported,
+            (true, None) => Self::Unpriced,
+            (true, Some(estimated)) => Self::Priced {
                 rate_estimated: false,
                 estimated,
-            }
-        } else {
-            Self::Unreported
+            },
         }
     }
 
     pub(super) const fn reported(&self) -> bool {
-        matches!(self, Self::Reported { .. })
+        !matches!(self, Self::Unreported)
     }
 
-    pub(super) const fn estimated(&self) -> Option<&crate::client::pricing::EstimatedUsdCost> {
+    pub(super) const fn estimated(&self) -> Option<&EstimatedUsdCost> {
         match self {
-            Self::Reported {
-                estimated: Some(estimated),
-                ..
-            } => Some(estimated),
-            Self::Reported {
-                estimated: None, ..
-            }
-            | Self::Unreported => None,
+            Self::Priced { estimated, .. } => Some(estimated),
+            Self::Unpriced | Self::Unreported => None,
         }
     }
 
-    fn merged(
-        &self,
-        other: &Self,
-    ) -> (Option<crate::client::pricing::EstimatedUsdCost>, CostStatus) {
-        let estimated = match (self.estimated().cloned(), other.estimated().cloned()) {
-            (Some(left), Some(right)) => Some(left.saturating_add(right)),
-            (left, right) => left.or(right),
-        };
-        let rate_estimated = [self, other].into_iter().any(|cost| {
-            matches!(
-                cost,
-                Self::Reported {
-                    rate_estimated: true,
-                    ..
-                }
-            )
-        });
-        match (self.reported() || other.reported(), rate_estimated) {
-            (false, _) => (None, CostStatus::UsageNotReported),
-            (true, true) => (estimated, CostStatus::EstimatedFromUsage),
-            (true, false) => (estimated, CostStatus::ReportedByProvider),
+    fn merge(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Unpriced, _) | (_, Self::Unpriced) => Self::Unpriced,
+            (Self::Unreported, cost) | (cost, Self::Unreported) => cost,
+            (
+                Self::Priced {
+                    rate_estimated: left,
+                    estimated,
+                },
+                Self::Priced {
+                    rate_estimated: right,
+                    estimated: additional,
+                },
+            ) => Self::Priced {
+                rate_estimated: left || right,
+                estimated: estimated.saturating_add(additional),
+            },
+        }
+    }
+
+    fn into_parts(self) -> (Option<EstimatedUsdCost>, CostStatus) {
+        match self {
+            Self::Unreported => (None, CostStatus::UsageNotReported),
+            Self::Unpriced => (None, CostStatus::Unpriced),
+            Self::Priced {
+                rate_estimated,
+                estimated,
+            } => {
+                let status = if rate_estimated {
+                    CostStatus::EstimatedFromUsage
+                } else {
+                    CostStatus::ReportedByProvider
+                };
+                (Some(estimated), status)
+            }
         }
     }
 }
@@ -350,20 +356,18 @@ impl UsageTotals {
             .as_ref()
             .map_or(0, |details| details.reasoning_tokens);
         self.total_tokens += usage.total_tokens;
-        let estimate = crate::client::pricing::estimate_for_model(usage, model, service_tier);
-        let (rate_estimated, estimated) = match std::mem::take(&mut self.cost) {
-            UsageCost::Unreported => (false, None),
-            UsageCost::Reported {
-                rate_estimated,
+        let estimate = try_estimate_for_model(usage, model, service_tier).or_else(|| {
+            crate::sim::mutated(crate::sim::Mutation::UnpricedAsZero)
+                .then(|| estimate_for_model(usage, model, service_tier))
+        });
+        let additional = match estimate {
+            Some(estimated) => UsageCost::Priced {
+                rate_estimated: usage.provider_cost().is_none(),
                 estimated,
-            } => (rate_estimated, estimated),
+            },
+            None => UsageCost::Unpriced,
         };
-        self.cost = UsageCost::Reported {
-            rate_estimated: rate_estimated || usage.provider_cost().is_none(),
-            estimated: Some(
-                estimated.map_or(estimate.clone(), |total| total.saturating_add(estimate)),
-            ),
-        };
+        self.cost = std::mem::take(&mut self.cost).merge(additional);
     }
 }
 
@@ -402,7 +406,12 @@ impl RunStats {
     }
 
     pub(super) fn turn_usage(&self) -> TurnUsage {
-        let (estimated_cost, cost_status) = self.usage.cost.merged(&self.warmup_usage.cost);
+        let (estimated_cost, cost_status) = self
+            .usage
+            .cost
+            .clone()
+            .merge(self.warmup_usage.cost.clone())
+            .into_parts();
         TurnUsage::from_reported(crate::usage::ReportedTurnUsage {
             input_tokens: self.usage.input_tokens + self.warmup_usage.input_tokens,
             cached_input_tokens: self.usage.cached_input_tokens

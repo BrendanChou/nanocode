@@ -673,10 +673,12 @@ impl App {
                             .model
                             .as_ref()
                             .map_or_else(String::new, |model| format!(" · {model}"));
-                        let cost = entry.usage.cost_usd.map_or_else(String::new, |cost| {
-                            let reported = entry.usage.estimated_cost_turns == 0;
-                            format!(" · {}", crate::events::dollars(cost.as_f64(), reported))
-                        });
+                        let reported = entry.usage.estimated_cost_turns == 0;
+                        let cost = crate::events::cost_label(
+                            entry.usage.cost_usd.map(|cost| (cost.as_f64(), reported)),
+                            entry.usage.unpriced_turns != 0,
+                        )
+                        .map_or_else(String::new, |label| format!(" · {label}"));
                         format!(
                             "#{} {} · {state}{model}{cost}{parent}",
                             entry.agent_id, entry.role

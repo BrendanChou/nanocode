@@ -869,21 +869,21 @@ pub(super) fn estimate_cost(
     Option<crate::client::EstimatedUsdCost>,
     crate::client::CostStatus,
 ) {
-    match usage {
-        Some(usage) => (
-            Some(crate::client::pricing::estimate_for_model(
-                usage,
-                model,
-                service_tier,
-            )),
-            if usage.provider_cost().is_some() {
-                crate::client::CostStatus::ReportedByProvider
-            } else {
-                crate::client::CostStatus::EstimatedFromUsage
-            },
-        ),
-        None => (None, crate::client::CostStatus::UsageNotReported),
-    }
+    use crate::client::CostStatus;
+
+    let Some(usage) = usage else {
+        return (None, CostStatus::UsageNotReported);
+    };
+    let Some(cost) = crate::client::pricing::try_estimate_for_model(usage, model, service_tier)
+    else {
+        return (None, CostStatus::Unpriced);
+    };
+    let status = if usage.provider_cost().is_some() {
+        CostStatus::ReportedByProvider
+    } else {
+        CostStatus::EstimatedFromUsage
+    };
+    (Some(cost), status)
 }
 
 pub(super) fn output_text(items: &[ResponseItem]) -> String {

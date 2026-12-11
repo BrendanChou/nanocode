@@ -904,13 +904,11 @@ fn status_field(app: &App, field: crate::slash::Field, first: bool) -> Vec<Span<
             }
             muted(text)
         }
-        Field::Cost => app
-            .mapper
-            .session_usage()
-            .cost
-            .map_or_else(Vec::new, |(cost, reported)| {
-                muted(format!(" · {}", crate::events::dollars(cost, reported)))
-            }),
+        Field::Cost => {
+            let usage = app.mapper.session_usage();
+            crate::events::cost_label(usage.cost, usage.unpriced)
+                .map_or_else(Vec::new, |label| muted(format!(" · {label}")))
+        }
         Field::Session => app.session_id().map_or_else(Vec::new, |session| {
             muted(format!(
                 " · {}",

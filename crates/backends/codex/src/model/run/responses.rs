@@ -693,10 +693,11 @@ pub(super) fn record_usage(
     span.record("output_tokens", usage.output_tokens);
     span.record("reasoning_output_tokens", reasoning_output_tokens);
     span.record("total_tokens", usage.total_tokens);
-    let estimate = estimate_for_model(usage, model, service_tier);
-    let amount = estimate.amount().decimal();
-    span.record("cost.usd", amount.as_str());
-    span.record("cost.service_tier", estimate.service_tier().as_str());
+    if let Some(estimate) = try_estimate_for_model(usage, model, service_tier) {
+        let amount = estimate.amount().decimal();
+        span.record("cost.usd", amount.as_str());
+        span.record("cost.service_tier", estimate.service_tier().as_str());
+    }
 }
 
 pub(super) fn record_turn_usage(span: &nanocode_trace::Span, usage: &TurnUsage) {

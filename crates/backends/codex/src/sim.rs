@@ -39,6 +39,7 @@ pub enum Mutation {
     FactsContextUnreinjected,
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
+    UnpricedAsZero,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);

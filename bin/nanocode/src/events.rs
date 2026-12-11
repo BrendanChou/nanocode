@@ -296,6 +296,7 @@ pub struct Usage {
     pub tool_calls: u64,
     pub turns: u64,
     pub cost: Option<(f64, bool)>,
+    pub unpriced: bool,
 }
 
 fn retry_reason(payload: &Value, error: &str) -> String {
@@ -783,6 +784,7 @@ impl EventMapper {
                 self.session.output += self.usage.output;
                 self.session.tool_calls += self.usage.tool_calls;
                 self.session.turns += 1;
+                self.session.unpriced |= payload["cost_status"] == "unpriced";
                 if let Some(cost) = payload["cost_usd"].as_f64() {
                     let reported = payload["cost_status"] == "reported_by_provider";
                     let (total, all) = self.session.cost.unwrap_or((0.0, true));
@@ -1805,12 +1807,13 @@ fn agent_lines(value: &Value, lines: &mut Vec<String>) {
                 line.push_str(&format!(" · {error}"));
             }
             let usage = &value["usage"];
-            if let Some(cost) = usage["cost_usd"]
+            let reported = usage["estimated_cost_turns"].as_u64().is_none();
+            let cost = usage["cost_usd"]
                 .as_str()
-                .and_then(|cost| cost.parse::<f64>().ok())
-            {
-                let reported = usage["estimated_cost_turns"].as_u64().is_none();
-                line.push_str(&format!(" · {}", dollars(cost, reported)));
+                .and_then(|cost| cost.parse::<f64>().ok());
+            let unpriced = usage["unpriced_turns"].as_u64().unwrap_or_default() != 0;
+            if let Some(label) = cost_label(cost.map(|cost| (cost, reported)), unpriced) {
+                line.push_str(&format!(" · {label}"));
             }
             lines.push(line);
         }
@@ -1877,16 +1880,24 @@ fn summary(payload: &Value, status: &str, observed: Usage, recap: &str) -> Strin
         }
         parts.push(usage_text);
     }
-    if let Some(cost) = payload["cost_usd"].as_f64() {
-        parts.push(dollars(
-            cost,
-            payload["cost_status"] == "reported_by_provider",
-        ));
+    let reported = payload["cost_status"] == "reported_by_provider";
+    let cost = payload["cost_usd"].as_f64().map(|cost| (cost, reported));
+    if let Some(label) = cost_label(cost, payload["cost_status"] == "unpriced") {
+        parts.push(label);
     }
     parts.join(" · ")
 }
 
-pub(crate) fn dollars(cost: f64, reported: bool) -> String {
+pub(crate) fn cost_label(cost: Option<(f64, bool)>, unpriced: bool) -> Option<String> {
+    match (cost, unpriced) {
+        (Some((cost, reported)), false) => Some(dollars(cost, reported)),
+        (Some((cost, reported)), true) => Some(format!("{} (partial)", dollars(cost, reported))),
+        (None, true) => Some("cost unknown".to_owned()),
+        (None, false) => None,
+    }
+}
+
+fn dollars(cost: f64, reported: bool) -> String {
     match reported {
         true => format!("{}{cost:.6}", '$'),
         false => format!("~{}{cost:.4}", '$'),
