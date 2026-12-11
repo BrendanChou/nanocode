@@ -7,10 +7,36 @@ use crate::client::{
 
 const SOL_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol.md");
 const SOL_62_SYSTEM_PROMPT: &str = include_str!("../../prompts/sol-6.2.md");
+const ASTRA_63_SYSTEM_PROMPT: &str = include_str!("../../prompts/astra-6.3.md");
 const LUNA_SYSTEM_PROMPT: &str = include_str!("../../prompts/luna.md");
 const GLM_SYSTEM_PROMPT: &str = include_str!("../../prompts/glm.md");
 const ASTRA_SYSTEM_PROMPT: &str = include_str!("../../prompts/astra.md");
 const UNKNOWN_MODEL_SYSTEM_PROMPT: &str = include_str!("../../prompts/codex-unknown-model.md");
+const ASTRA_63_PERSISTENT_INSTRUCTIONS: &str =
+    include_str!("../../prompts/astra-6.3-persistent.md");
+const ASTRA_63_PERSISTENT_TURN_BUDGET: &str =
+    include_str!("../../prompts/astra-6.3-persistent-turn-budget.json");
+
+static ASTRA_63_TURN_BUDGET: std::sync::LazyLock<PersistentTurnBudget> =
+    std::sync::LazyLock::new(|| {
+        serde_json::from_str(ASTRA_63_PERSISTENT_TURN_BUDGET)
+            .expect("the pinned persistent turn budget is valid JSON")
+    });
+
+#[derive(Debug, serde::Deserialize)]
+pub struct PersistentTurnBudget {
+    pub instructions: String,
+    pub deadline_template: String,
+    pub budget_seconds: u32,
+    pub refresh_interval_seconds: Option<u32>,
+}
+
+impl PersistentTurnBudget {
+    #[must_use]
+    pub fn effective_refresh_interval_seconds(&self) -> Option<u32> {
+        self.refresh_interval_seconds.filter(|seconds| *seconds > 0)
+    }
+}
 
 pub(crate) fn prefixed_model_id(prefix: Option<&str>, model: Model) -> Cow<'static, str> {
     let name = match model {
@@ -243,9 +269,28 @@ impl ModelConfig {
 
     #[must_use]
     #[doc(hidden)]
+    pub const fn persistent_instructions(model: Model) -> Option<&'static str> {
+        match model {
+            Model::Astra63 => Some(ASTRA_63_PERSISTENT_INSTRUCTIONS),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[doc(hidden)]
+    pub fn persistent_turn_budget(model: Model) -> Option<&'static PersistentTurnBudget> {
+        match model {
+            Model::Astra63 => Some(&ASTRA_63_TURN_BUDGET),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    #[doc(hidden)]
     pub fn base_system_prompt(&self) -> Cow<'_, str> {
         let base = self.system_prompt.as_deref().unwrap_or(match self.model {
-            Model::Sol62 | Model::Astra63 | Model::Astra62 => SOL_62_SYSTEM_PROMPT,
+            Model::Astra63 => ASTRA_63_SYSTEM_PROMPT,
+            Model::Sol62 | Model::Astra62 => SOL_62_SYSTEM_PROMPT,
             Model::Astra | Model::Terra => ASTRA_SYSTEM_PROMPT,
             Model::Glm53 | Model::Kimi | Model::Mimo => GLM_SYSTEM_PROMPT,
             Model::Custom(_) => UNKNOWN_MODEL_SYSTEM_PROMPT,

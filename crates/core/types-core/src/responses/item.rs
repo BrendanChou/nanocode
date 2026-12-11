@@ -12,7 +12,25 @@ use crate::Thinking;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct ConfigurationUpdateReasoning {
+    #[serde(
+        serialize_with = "serialize_request_effort",
+        deserialize_with = "deserialize_request_effort"
+    )]
     pub effort: Thinking,
+}
+
+fn serialize_request_effort<S: serde::Serializer>(
+    effort: &Thinking,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    serializer.serialize_str(effort.request_value())
+}
+
+fn deserialize_request_effort<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Thinking, D::Error> {
+    Thinking::from_request_value(&String::deserialize(deserializer)?)
+        .map_err(serde::de::Error::custom)
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, Hash, Ord, PartialEq, PartialOrd, Serialize)]

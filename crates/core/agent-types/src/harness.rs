@@ -278,7 +278,10 @@ impl ModelSelection {
                     let mut bits = 0;
                     let mut index = 0;
                     while index < Thinking::ALL.len() {
-                        if model.supports_thinking(Thinking::ALL[index]) {
+                        if model.supports_thinking(Thinking::ALL[index])
+                            && (Thinking::ALL[index] != Thinking::Persistent
+                                || self.backend == BackendId::Codex)
+                        {
                             bits |= thinking_bit(Thinking::ALL[index]);
                         }
                         index += 1;
@@ -367,7 +370,13 @@ impl ModelSelection {
                     };
                     (thinking, default_thinking, false, false, false)
                 }
-                _ => (set(&Thinking::ALL), Medium, false, false, false),
+                _ => (
+                    set(&Thinking::ALL) & !thinking_bit(Thinking::Persistent),
+                    Medium,
+                    false,
+                    false,
+                    false,
+                ),
             };
         ModelCapabilities {
             model: self.clone(),

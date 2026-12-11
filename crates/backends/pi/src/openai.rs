@@ -165,6 +165,7 @@ fn reasoning_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
                 Some("xhigh")
             }
         }
+        Thinking::Persistent => Some(Thinking::Persistent.request_value()),
     }
 }
 

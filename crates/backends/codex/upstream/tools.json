@@ -1,6 +1,6 @@
 {
   "repository": "https://github.com/openai/codex",
-  "revision": "bc2c328483ee60e82e08ad48f3a5efbb5712f914",
+  "revision": "219674a394f68f29af6b2a10225c5bd176c9b74c",
   "profile": {
     "platform": "non-Windows schema profile, also used by WASM hosts",
     "exec_permission_approvals_enabled": false,
@@ -11,11 +11,11 @@
   "sources": [
     {
       "path": "codex-rs/models-manager/models.json",
-      "sha256": "1384625c0b6b3e67d3c60da29becea2b017f2c283fc1e2d05b8edafb4698eb10"
+      "sha256": "46a084eb29fd60c0c70794695f30cf0a427f02622e5c5888001bd010de64d8cb"
     },
     {
       "path": "codex-rs/core/src/tools/handlers/shell_spec.rs",
-      "sha256": "9790b02f52f1b05d37362e8766859e0049c2e386e575e3356efb0369a8a41a27"
+      "sha256": "b8892c08fa5aa78a8bfcc99c43fb35b9d33173d5ff79579f0593cbb97921df8e"
     },
     {
       "path": "codex-rs/core/src/tools/handlers/apply_patch_spec.rs",
@@ -27,7 +27,7 @@
     },
     {
       "path": "codex-rs/core/src/tools/handlers/view_image_spec.rs",
-      "sha256": "a54cb2ee992c34f6993c993c8efd16d5b91aa49bff8c5737bb4ffb64e977d413"
+      "sha256": "cf14bc701410f00dfac31f071e23129f96e9e1adf9b1f8d5a3b559c3a8e9c0b0"
     },
     {
       "path": "codex-rs/core/assets/tools/apply_patch.lark",
@@ -35,15 +35,15 @@
     },
     {
       "path": "codex-rs/tools/src/responses_api.rs",
-      "sha256": "9a58a70c4992cedce5c2292e6e6f145b7174b2eeb730c181cb8e84ac8e44c069"
+      "sha256": "6a2dece5f2f091dff1560ad9831f845be065b57f95c080b84774ca17463b9a96"
     },
     {
       "path": "codex-rs/tools/src/tool_spec.rs",
-      "sha256": "af8b5286fb6d2eb3574c484b25076f515bca2d4350ecb5059e436966ecdd519d"
+      "sha256": "518db2b4cbdcf8876ac65061469995f3b1378bdcdc052f103953f20dcdb45eff"
     },
     {
       "path": "codex-rs/tools/src/json_schema/types.rs",
-      "sha256": "20e6c81ed17bb75110d3b8ea224b975ce8266a0d23411854ce3f5522365be1a5"
+      "sha256": "c93f440f7723a7cad3d28ea0726e84d49d2662b29c36ab41567a5662e0525d2c"
     }
   ],
   "local_artifacts": [
@@ -57,23 +57,23 @@
     },
     {
       "path": "client/src/openai/config.rs",
-      "sha256": "a7287202993de7505ab3b0162435480fd8da133b2091ea0182292d4bd560a24d"
+      "sha256": "1d8696db9cb9d671c4ef2eba7820d1847143887c37effb4b7d20373eb56146b8"
     },
     {
       "path": "src/model/input.rs",
-      "sha256": "e7ce9b455a56d9ff309ea53effb7104f2a9e2cd6adc0f9bbef6729ed80b41792"
+      "sha256": "af36086ebc07df51fc377f8499ae91afd55a4055956f9a7b7fac1d18024dc0d4"
     },
     {
       "path": "src/model/run/mod.rs",
-      "sha256": "18a6d09f3bf3a826c9f0705f2721d39b3438a0616126b095a0dbe8d04122553b"
+      "sha256": "0c941246efbe12a4379a24909f81841f2f1665012e1e2e4f8bd192741c14a61b"
     },
     {
       "path": "src/model/run/turn.rs",
-      "sha256": "19642c5ab5181bc92b588c4264ded2b805d835dff82efc544513656295f14a50"
+      "sha256": "8f23a68144d70e702c528ba129e1877fbbf4c663f8cd88ffe1e93c27f1bf1ad3"
     },
     {
       "path": "src/model/run/lifecycle.rs",
-      "sha256": "081e99f15b3b44881a24842dd689321bbe0ad3b655936432aff599244b552fec"
+      "sha256": "136bc787b8fc2383840a37a57a0b73f00c71aae5bbf759b10f9223f9d4e305d9"
     }
   ],
   "scope": "Reviewed StandardTool definitions only, before host routing or Code Mode exposure. Tool source and implementation hashes certify the reviewed artifacts; they are not an automatic Rust semantic equivalence proof. Input names, descriptions, schemas, strict=false and apply_patch grammar match the selected upstream profile. Output schemas remain host metadata and are skipped on the Responses wire, as upstream does. Host handlers, availability, Code Mode, remote routing, permission policy, output budgets and result rendering are SDK behavior.",

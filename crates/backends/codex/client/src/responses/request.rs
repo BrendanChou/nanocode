@@ -1132,7 +1132,7 @@ impl RenderTemplate {
             effort: policy
                 .model
                 .wire_thinking(policy.thinking)
-                .as_str()
+                .request_value()
                 .to_owned(),
             summary: policy
                 .model

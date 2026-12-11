@@ -190,14 +190,14 @@ impl Model {
             Self::Glm53 | Self::Mimo => {
                 matches!(thinking, Thinking::Low | Thinking::Medium | Thinking::High)
             }
-            Self::Luna | Self::Custom(_) => !matches!(thinking, Thinking::Ultra),
-            Self::Terra => true,
-            Self::Astra63
-            | Self::Astra62
-            | Self::Sol62
-            | Self::Astra
-            | Self::Sol
-            | Self::DaybreakBlue => !matches!(thinking, Thinking::None),
+            Self::Luna | Self::Custom(_) => {
+                !matches!(thinking, Thinking::Ultra | Thinking::Persistent)
+            }
+            Self::Terra => !matches!(thinking, Thinking::Persistent),
+            Self::Astra63 => !matches!(thinking, Thinking::None),
+            Self::Astra62 | Self::Sol62 | Self::Astra | Self::Sol | Self::DaybreakBlue => {
+                !matches!(thinking, Thinking::None | Thinking::Persistent)
+            }
         }
     }
 
@@ -222,7 +222,7 @@ impl Model {
         if self.supports_thinking(Thinking::Max) {
             return Thinking::Max;
         }
-        let mut index = Thinking::ALL.len() - 1;
+        let mut index = Thinking::Ultra as usize;
         while index > 0 {
             index -= 1;
             if self.supports_thinking(Thinking::ALL[index]) {
@@ -796,10 +796,12 @@ pub enum Thinking {
     Max,
 
     Ultra,
+
+    Persistent,
 }
 
 impl Thinking {
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::None,
         Self::Low,
         Self::Medium,
@@ -807,6 +809,7 @@ impl Thinking {
         Self::Xhigh,
         Self::Max,
         Self::Ultra,
+        Self::Persistent,
     ];
 
     #[must_use]
@@ -819,6 +822,22 @@ impl Thinking {
             Self::Xhigh => "xhigh",
             Self::Max => "max",
             Self::Ultra => "ultra",
+            Self::Persistent => "persistent",
+        }
+    }
+
+    #[must_use]
+    pub const fn request_value(self) -> &'static str {
+        match self {
+            Self::Persistent => "disabled",
+            _ => self.as_str(),
+        }
+    }
+
+    pub fn from_request_value(value: &str) -> Result<Self, String> {
+        match value {
+            "disabled" => Ok(Self::Persistent),
+            _ => value.parse(),
         }
     }
 }
@@ -841,8 +860,9 @@ impl FromStr for Thinking {
             "xhigh" => Ok(Self::Xhigh),
             "max" => Ok(Self::Max),
             "ultra" => Ok(Self::Ultra),
+            "persistent" => Ok(Self::Persistent),
             _ => Err(format!(
-                "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, or ultra"
+                "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, ultra, or persistent"
             )),
         }
     }

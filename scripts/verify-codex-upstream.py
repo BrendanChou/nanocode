@@ -53,6 +53,8 @@ for entry in prompts['prompts']:
     value = models
     for part in entry['json_pointer'].strip('/').split('/'):
         value = value[int(part)] if isinstance(value, list) else value[part]
+    if not isinstance(value, str):
+        value = json.dumps(value, ensure_ascii=False, indent=2) + '\n'
     extracted = value.encode('utf-8')
     local = (backend / 'client/prompts' / entry['file']).read_bytes()
     require_hash(local, entry['sha256'], entry['file'])

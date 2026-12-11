@@ -4,6 +4,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 mod tzif;
 
 const SECONDS_PER_DAY: i128 = 86_400;
+const SECONDS_PER_HOUR: i128 = 3_600;
+const SECONDS_PER_MINUTE: i128 = 60;
 const DAYS_PER_ERA: i64 = 146_097;
 const YEARS_PER_ERA: i64 = 400;
 const DAYS_PER_YEAR: i64 = 365;
@@ -77,6 +79,31 @@ fn date(seconds: i128) -> String {
 
 pub fn utc_date(at: SystemTime) -> String {
     date(unix_seconds(at))
+}
+
+pub fn parse_utc_date_time(text: &str) -> Option<SystemTime> {
+    let (date, time) = text.split_once(' ')?;
+    let mut date = date.splitn(3, '-').map(str::parse::<i64>);
+    let mut time = time.splitn(3, ':').map(str::parse::<i128>);
+    let days = days_from_civil(date.next()?.ok()?, date.next()?.ok()?, date.next()?.ok()?);
+    let seconds = i128::from(days) * SECONDS_PER_DAY
+        + time.next()?.ok()? * SECONDS_PER_HOUR
+        + time.next()?.ok()? * SECONDS_PER_MINUTE
+        + time.next()?.ok()?;
+    let seconds = u64::try_from(seconds).ok()?;
+    UNIX_EPOCH.checked_add(std::time::Duration::from_secs(seconds))
+}
+
+pub fn utc_date_time(at: SystemTime) -> String {
+    let seconds = unix_seconds(at);
+    let second_of_day = seconds.rem_euclid(SECONDS_PER_DAY);
+    format!(
+        "{} {:02}:{:02}:{:02}",
+        date(seconds),
+        second_of_day / SECONDS_PER_HOUR,
+        second_of_day % SECONDS_PER_HOUR / SECONDS_PER_MINUTE,
+        second_of_day % SECONDS_PER_MINUTE
+    )
 }
 
 pub fn local_date(at: SystemTime) -> String {

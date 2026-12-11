@@ -41,6 +41,8 @@ pub(crate) struct ContextState {
     selected_agents_md: Option<Arc<str>>,
     visible: Option<ContextSnapshot>,
     host_instructions: Option<String>,
+    persistent_mode: Option<String>,
+    persistent_deadline: Option<std::time::SystemTime>,
 }
 
 pub(crate) struct ContextUpdate {
@@ -57,6 +59,8 @@ impl ContextState {
                 ContextBaseline::Known(snapshot) => Some(snapshot),
             },
             host_instructions: None,
+            persistent_mode: None,
+            persistent_deadline: None,
         }
     }
 
@@ -93,6 +97,21 @@ impl ContextState {
         self.host_instructions = None;
     }
 
+    pub(crate) fn observe_persistent_mode(&mut self, current: Option<String>) -> Option<String> {
+        std::mem::replace(&mut self.persistent_mode, current)
+    }
+
+    pub(crate) const fn persistent_deadline(&self) -> Option<std::time::SystemTime> {
+        self.persistent_deadline
+    }
+
+    pub(crate) const fn set_persistent_deadline(
+        &mut self,
+        deadline: Option<std::time::SystemTime>,
+    ) {
+        self.persistent_deadline = deadline;
+    }
+
     pub(crate) fn observe_host_instructions(&mut self, current: &str) -> bool {
         if self.host_instructions.as_deref() == Some(current) {
             return false;
@@ -124,12 +143,32 @@ impl ContextState {
                     return None;
                 };
                 let id = id.as_ref();
-                if id.is_some_and(|id| managed.client_authored().contains(id.as_str())) {
+                if id.is_some_and(|id| managed.client_authored().contains(id.as_str()))
+                    || super::input::is_persistent_message(text)
+                {
                     return None;
                 }
                 Some((text.as_ref(), id))
             })
             .last();
+        self.persistent_mode = managed
+            .history()
+            .filter_map(|item| {
+                let ResponseItem::Message {
+                    role: MessageRole::Developer,
+                    content,
+                    ..
+                } = item
+                else {
+                    return None;
+                };
+                let [ContentItem::InputText { text }] = content.as_slice() else {
+                    return None;
+                };
+                super::input::visible_persistent_mode(text)
+            })
+            .last()
+            .flatten();
         let current = config.host_instructions();
         let legacy_identity = config.codesign && !matches!(config.model, Model::Custom(_));
         let already_visible = latest.is_some_and(|(text, id)| {
@@ -158,6 +197,11 @@ impl ContextState {
 
 fn canonical_host_instructions(text: &str) -> Option<&str> {
     let tail = text.strip_prefix(&permissions_instructions())?;
+    let tail = tail
+        .strip_suffix(super::input::PERSISTENT_MODE_CLOSE)
+        .and_then(|tail| tail.rsplit_once(super::input::PERSISTENT_MODE_OPEN))
+        .and_then(|(tail, _)| tail.strip_suffix("\n\n"))
+        .unwrap_or(tail);
     let tail = super::input::MULTI_AGENT_MODES
         .iter()
         .find_map(|mode| tail.strip_suffix(mode)?.strip_suffix("\n\n"))

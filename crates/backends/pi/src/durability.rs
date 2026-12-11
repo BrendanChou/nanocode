@@ -46,6 +46,7 @@ pub const fn thinking_str(thinking: Thinking) -> &'static str {
         Thinking::High => "high",
         Thinking::Xhigh => "xhigh",
         Thinking::Max | Thinking::Ultra => "max",
+        Thinking::Persistent => "persistent",
     }
 }
 
@@ -59,6 +60,7 @@ pub fn parse_thinking(raw: &str) -> Option<Thinking> {
         "xhigh" => Some(Thinking::Xhigh),
         "max" => Some(Thinking::Max),
         "ultra" => Some(Thinking::Ultra),
+        "persistent" => Some(Thinking::Persistent),
         _ => None,
     }
 }

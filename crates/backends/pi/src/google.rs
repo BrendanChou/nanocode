@@ -132,7 +132,7 @@ fn thinking_config(model: &str, thinking: Thinking) -> Value {
             Thinking::Low => json!({ "includeThoughts": true, "thinkingLevel": "LOW" }),
             Thinking::Medium => json!({ "includeThoughts": true, "thinkingLevel": "MEDIUM" }),
             Thinking::High => json!({ "includeThoughts": true, "thinkingLevel": "HIGH" }),
-            Thinking::Xhigh | Thinking::Max | Thinking::Ultra => {
+            Thinking::Xhigh | Thinking::Max | Thinking::Ultra | Thinking::Persistent => {
                 let level = if supports_xhigh_level(&lower) {
                     "XHIGH"
                 } else {
@@ -146,7 +146,11 @@ fn thinking_config(model: &str, thinking: Thinking) -> Value {
             Thinking::None => json!({ "thinkingBudget": 0 }),
             Thinking::Low => json!({ "includeThoughts": true, "thinkingBudget": 2048 }),
             Thinking::Medium => json!({ "includeThoughts": true, "thinkingBudget": 8192 }),
-            Thinking::High | Thinking::Xhigh | Thinking::Max | Thinking::Ultra => {
+            Thinking::High
+            | Thinking::Xhigh
+            | Thinking::Max
+            | Thinking::Ultra
+            | Thinking::Persistent => {
                 let budget = if lower.contains("2.5-pro") {
                     32_768
                 } else {

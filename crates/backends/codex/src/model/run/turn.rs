@@ -522,6 +522,12 @@ impl ModelRun {
                 session
                     .context
                     .observe_host_instructions(&host_instructions);
+                session
+                    .context
+                    .observe_persistent_mode(persistent_mode_instructions(
+                        &self.config,
+                        self.thinking,
+                    ));
             } else {
                 session.conversation.append([update.item]);
                 if session
@@ -612,6 +618,8 @@ impl ModelRun {
                 .map_err(nanocode_durability::agent_store_error)?;
             let mut context = ContextState::new(selected_agents_md, ContextBaseline::Missing);
             context.observe_host_instructions(&self.config.host_instructions());
+            context
+                .observe_persistent_mode(persistent_mode_instructions(&self.config, self.thinking));
             let context_snapshot = context.capture(
                 &tools.context_directory(),
                 &tools.context_shell(),
@@ -926,6 +934,35 @@ impl ModelRun {
         }
     }
 
+    fn append_persistent_context(
+        &self,
+        session: &mut ModelSessionState,
+        new_turn: bool,
+    ) -> Result<()> {
+        let current = persistent_mode_instructions(&self.config, self.thinking);
+        let previous = session.context.observe_persistent_mode(current.clone());
+        if let Some(item) = persistent_mode_update(previous.as_deref(), current.as_deref()) {
+            session.conversation.append([item]);
+        }
+        let Some(budget) = ModelConfig::persistent_turn_budget(self.model).filter(|_| self.root)
+        else {
+            return Ok(());
+        };
+        let update = persistent_budget_update(
+            budget,
+            self.thinking == Thinking::Persistent,
+            session.conversation.managed.history(),
+            new_turn,
+            session.context.persistent_deadline(),
+            nanocode_platform::system_time(),
+        )?;
+        if let Some(update) = update {
+            session.context.set_persistent_deadline(update.deadline);
+            session.conversation.append([update.item]);
+        }
+        Ok(())
+    }
+
     pub(super) async fn drive_session(
         &mut self,
         session: &mut ModelSessionState,
@@ -996,6 +1033,7 @@ impl ModelRun {
                 if let Some(update) = update {
                     session.conversation.append([update]);
                 }
+                self.append_persistent_context(session, first_batch && !resumed)?;
                 admitted = self.retain_before_model_call(session, call_index).await?;
             }
             first_batch = false;

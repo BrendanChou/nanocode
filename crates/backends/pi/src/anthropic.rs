@@ -183,7 +183,7 @@ fn map_effort(model: &str, thinking: Thinking) -> Option<&'static str> {
                 Some("high")
             }
         }
-        Thinking::Max | Thinking::Ultra => Some("max"),
+        Thinking::Max | Thinking::Ultra | Thinking::Persistent => Some("max"),
     }
 }
 
@@ -193,7 +193,7 @@ fn budget_tokens_for_thinking(thinking: Thinking, max_tokens: u32) -> Option<u32
         Thinking::Low => 4_096,
         Thinking::Medium => 10_240,
         Thinking::High => 16_384,
-        Thinking::Xhigh | Thinking::Max | Thinking::Ultra => 32_768,
+        Thinking::Xhigh | Thinking::Max | Thinking::Ultra | Thinking::Persistent => 32_768,
     };
     let cap = max_tokens.saturating_sub(1_024).max(1_024);
     Some(raw.min(cap))

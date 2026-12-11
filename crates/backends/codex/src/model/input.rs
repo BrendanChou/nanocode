@@ -1,5 +1,7 @@
+use std::time::{Duration, SystemTime};
+
 use crate::client::{
-    ModelConfig, Prompt, PromptMessageRole, Thinking,
+    ModelConfig, PersistentTurnBudget, Prompt, PromptMessageRole, Thinking,
     responses::{
         ContentItem, FunctionOutputBody, FunctionOutputContent, MessageRole, ResponseItem,
     },
@@ -109,6 +111,234 @@ pub(in crate::model) const MULTI_AGENT_MODES: [&str; 2] = [
     PROACTIVE_MULTI_AGENT_MODE,
 ];
 
+const PERSISTENT_MODE_REPLACEMENT_NOTICE: &str = "These persistent-mode instructions replace all previously provided persistent-mode instructions.";
+const PERSISTENT_MODE_REMOVAL_NOTICE: &str =
+    "The previously provided persistent-mode instructions no longer apply.";
+const PERSISTENT_MODE_ASYNC_MESSAGE_TOOL: &str = "functions.send_user_message_async";
+pub(in crate::model) const PERSISTENT_MODE_OPEN: &str = "<persistent_mode>\n";
+pub(in crate::model) const PERSISTENT_MODE_CLOSE: &str = "\n</persistent_mode>";
+
+pub(in crate::model) fn persistent_mode_instructions(
+    config: &ModelConfig,
+    thinking: Thinking,
+) -> Option<String> {
+    if thinking != Thinking::Persistent {
+        return None;
+    }
+    Some(
+        ModelConfig::persistent_instructions(config.model)?
+            .trim()
+            .replace("{{ approval_request_channel }}", "")
+            .replace(
+                "{{ async_message_tool }}",
+                PERSISTENT_MODE_ASYNC_MESSAGE_TOOL,
+            ),
+    )
+}
+
+fn persistent_mode_section(instructions: &str) -> String {
+    format!("{PERSISTENT_MODE_OPEN}{instructions}{PERSISTENT_MODE_CLOSE}")
+}
+
+pub(in crate::model) fn persistent_mode_update(
+    previous: Option<&str>,
+    current: Option<&str>,
+) -> Option<ResponseItem> {
+    let instructions = match (previous, current) {
+        (previous, current) if previous == current => return None,
+        (Some(_), None) => PERSISTENT_MODE_REMOVAL_NOTICE.to_owned(),
+        (Some(_), Some(current)) => format!("{PERSISTENT_MODE_REPLACEMENT_NOTICE}\n\n{current}"),
+        (None, Some(current)) => current.to_owned(),
+        (None, None) => return None,
+    };
+    Some(ResponseItem::message(
+        MessageRole::Developer,
+        [ContentItem::input_text(persistent_mode_section(
+            &instructions,
+        ))],
+    ))
+}
+
+pub(in crate::model) const PERSISTENT_BUDGET_OPEN: &str = "<developer_instructions>";
+const PERSISTENT_BUDGET_CLOSE: &str = "</developer_instructions>";
+const PERSISTENT_BUDGET_RENEWAL: &str = " This replaces the previous task deadline.";
+const PERSISTENT_BUDGET_REMOVAL: &str =
+    "The previous reasoning budget and deadline no longer apply.";
+const PERSISTENT_DEADLINE_PLACEHOLDER: &str = "{{ deadline }}";
+const UTC_SUFFIX: &str = " UTC";
+
+enum VisibleBudget {
+    Absent,
+    Removed,
+    Deadline(SystemTime),
+}
+
+fn persistent_deadline_message(budget: &PersistentTurnBudget, deadline: SystemTime) -> String {
+    budget.deadline_template.replace(
+        PERSISTENT_DEADLINE_PLACEHOLDER,
+        &format!("{}{UTC_SUFFIX}", nanocode_platform::utc_date_time(deadline)),
+    )
+}
+
+fn parse_persistent_deadline(
+    budget: &PersistentTurnBudget,
+    message: &str,
+) -> crate::Result<SystemTime> {
+    let invalid =
+        || crate::NanocodeError::InvalidCheckpoint("persistent task deadline is unreadable".into());
+    let (prefix, suffix) = budget
+        .deadline_template
+        .split_once(PERSISTENT_DEADLINE_PLACEHOLDER)
+        .ok_or_else(invalid)?;
+    let stamp = message
+        .strip_prefix(prefix)
+        .and_then(|message| message.strip_suffix(suffix))
+        .and_then(|message| message.strip_suffix(UTC_SUFFIX))
+        .ok_or_else(invalid)?;
+    nanocode_platform::parse_utc_date_time(stamp).ok_or_else(invalid)
+}
+
+fn visible_budget<'a>(
+    budget: &PersistentTurnBudget,
+    history: impl Iterator<Item = &'a ResponseItem>,
+) -> crate::Result<VisibleBudget> {
+    let latest = history
+        .filter_map(|item| {
+            let ResponseItem::Message {
+                role: MessageRole::Developer,
+                content,
+                ..
+            } = item
+            else {
+                return None;
+            };
+            let [ContentItem::InputText { text }] = content.as_slice() else {
+                return None;
+            };
+            (text.as_ref() == PERSISTENT_BUDGET_REMOVAL || text.starts_with(PERSISTENT_BUDGET_OPEN))
+                .then_some(text.as_ref())
+        })
+        .last();
+    let Some(text) = latest else {
+        return Ok(VisibleBudget::Absent);
+    };
+    if text == PERSISTENT_BUDGET_REMOVAL {
+        return Ok(VisibleBudget::Removed);
+    }
+    let message = match text
+        .strip_prefix(PERSISTENT_BUDGET_OPEN)
+        .and_then(|text| text.strip_suffix(PERSISTENT_BUDGET_CLOSE))
+        .and_then(|text| text.strip_suffix(PERSISTENT_BUDGET_RENEWAL))
+    {
+        Some(message) => message,
+        None => text
+            .rsplit_once(&format!("{PERSISTENT_BUDGET_CLOSE}\n\n"))
+            .map(|(_, message)| message)
+            .ok_or_else(|| {
+                crate::NanocodeError::InvalidCheckpoint(
+                    "persistent turn budget message is unreadable".into(),
+                )
+            })?,
+    };
+    parse_persistent_deadline(budget, message).map(VisibleBudget::Deadline)
+}
+
+pub(in crate::model) struct PersistentBudgetUpdate {
+    pub(in crate::model) item: ResponseItem,
+    pub(in crate::model) deadline: Option<SystemTime>,
+}
+
+pub(in crate::model) fn persistent_budget_update<'a>(
+    budget: &PersistentTurnBudget,
+    active: bool,
+    history: impl Iterator<Item = &'a ResponseItem>,
+    new_turn: bool,
+    carried: Option<SystemTime>,
+    now: SystemTime,
+) -> crate::Result<Option<PersistentBudgetUpdate>> {
+    let visible = visible_budget(budget, history)?;
+    let developer = |text: String| {
+        ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)])
+    };
+    if !active {
+        return Ok(
+            matches!(visible, VisibleBudget::Deadline(_)).then(|| PersistentBudgetUpdate {
+                item: developer(PERSISTENT_BUDGET_REMOVAL.to_owned()),
+                deadline: None,
+            }),
+        );
+    }
+    let span = Duration::from_secs(u64::from(budget.budget_seconds));
+    let previous = match (new_turn, visible) {
+        (true, _) => None,
+        (false, VisibleBudget::Deadline(deadline)) => Some((deadline, true)),
+        (false, VisibleBudget::Absent | VisibleBudget::Removed) => {
+            carried.map(|deadline| (deadline, false))
+        }
+    };
+    let (deadline, renewed, visible) = match previous {
+        None => (now + span, false, false),
+        Some((deadline, visible)) => {
+            let due = budget
+                .effective_refresh_interval_seconds()
+                .zip(deadline.checked_sub(span))
+                .is_some_and(|(refresh, start)| {
+                    now >= start + Duration::from_secs(u64::from(refresh))
+                });
+            if due {
+                (now + span, true, visible)
+            } else {
+                (deadline, false, visible)
+            }
+        }
+    };
+    if visible && !renewed {
+        return Ok(None);
+    }
+    let message = persistent_deadline_message(budget, deadline);
+    let text = if visible {
+        format!(
+            "{PERSISTENT_BUDGET_OPEN}{message}{PERSISTENT_BUDGET_RENEWAL}{PERSISTENT_BUDGET_CLOSE}"
+        )
+    } else {
+        format!(
+            "{PERSISTENT_BUDGET_OPEN}{}{PERSISTENT_BUDGET_CLOSE}\n\n{message}",
+            budget.instructions
+        )
+    };
+    Ok(Some(PersistentBudgetUpdate {
+        item: developer(text),
+        deadline: Some(deadline),
+    }))
+}
+
+pub(in crate::model) fn is_persistent_message(text: &str) -> bool {
+    (text.starts_with(PERSISTENT_MODE_OPEN) && text.ends_with(PERSISTENT_MODE_CLOSE))
+        || text.starts_with(PERSISTENT_BUDGET_OPEN)
+        || text == PERSISTENT_BUDGET_REMOVAL
+}
+
+pub(in crate::model) fn visible_persistent_mode(text: &str) -> Option<Option<String>> {
+    if let Some(section) = text
+        .strip_prefix(PERSISTENT_MODE_OPEN)
+        .and_then(|text| text.strip_suffix(PERSISTENT_MODE_CLOSE))
+    {
+        return Some((section != PERSISTENT_MODE_REMOVAL_NOTICE).then(|| {
+            section
+                .strip_prefix(PERSISTENT_MODE_REPLACEMENT_NOTICE)
+                .and_then(|section| section.strip_prefix("\n\n"))
+                .unwrap_or(section)
+                .to_owned()
+        }));
+    }
+    let tail = text.strip_prefix(&permissions_instructions())?;
+    Some(
+        tail.strip_suffix(PERSISTENT_MODE_CLOSE)
+            .and_then(|tail| tail.rsplit_once(&format!("\n\n{PERSISTENT_MODE_OPEN}")))
+            .map(|(_, section)| section.to_owned()),
+    )
+}
+
 pub(in crate::model) fn developer_context(
     config: &ModelConfig,
     thinking: Thinking,
@@ -128,6 +358,10 @@ pub(in crate::model) fn developer_context(
         };
         text.push_str("\n\n");
         text.push_str(mode);
+    }
+    if let Some(instructions) = persistent_mode_instructions(config, thinking) {
+        text.push_str("\n\n");
+        text.push_str(&persistent_mode_section(&instructions));
     }
     ResponseItem::message(
         MessageRole::Developer,

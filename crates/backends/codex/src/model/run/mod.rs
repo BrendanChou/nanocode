@@ -57,7 +57,8 @@ use super::{
     display_endpoint, elapsed_ns,
     input::{
         context_notice, custom_tool_notification, custom_tool_output, developer_context,
-        empty_response, function_tool_output, host_context, prompt_messages, task_input,
+        empty_response, function_tool_output, host_context, persistent_budget_update,
+        persistent_mode_instructions, persistent_mode_update, prompt_messages, task_input,
         tool_search_output, turn_aborted,
     },
     terminal_payload,
@@ -113,6 +114,7 @@ pub(crate) struct ModelRun {
     before_tool_call: Option<Arc<dyn crate::execution::BeforeToolCall>>,
     deadline: Option<nanocode_tool_host::deadline::Reminders>,
     finish_check: bool,
+    root: bool,
     images: ImageHistory,
     compaction_thinking: Option<Thinking>,
     defaults: Option<crate::durability::Settings>,
@@ -354,6 +356,7 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            root: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -444,6 +447,7 @@ impl ModelRun {
             before_tool_call: None,
             deadline: None,
             finish_check: false,
+            root: false,
             images: ImageHistory::default(),
             compaction_thinking: None,
             defaults: None,
@@ -459,6 +463,7 @@ impl ModelRun {
 
     pub(crate) fn set_deadline(&mut self, deadline: Option<crate::Deadline>, root: bool) {
         self.finish_check = root && deadline.is_some();
+        self.root = root;
         self.deadline = deadline.map(nanocode_tool_host::deadline::Reminders::new);
     }
 

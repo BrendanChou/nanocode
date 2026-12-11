@@ -44,6 +44,8 @@ pub use events::{AgentEventKind, EventError, monotonic_now_ns};
 
 #[doc(hidden)]
 pub use openai::ModelConfig;
+#[doc(hidden)]
+pub use openai::PersistentTurnBudget;
 
 pub use openai::OpenAiError;
 
