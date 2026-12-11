@@ -1363,6 +1363,15 @@ impl<'a> Checker<'a> {
         None
     }
 
+    fn lookup_mut(&mut self, name: &str) -> Option<&mut Binding> {
+        for scope in self.scopes.iter_mut().rev() {
+            if let Some(b) = scope.iter_mut().find(|b| b.name.as_ref() == name) {
+                return Some(b);
+            }
+        }
+        None
+    }
+
     fn lookup_type_alias(&self, name: &str) -> Option<Ty> {
         self.type_aliases
             .iter()
@@ -1982,6 +1991,22 @@ impl<'a> Checker<'a> {
         } else {
             None
         };
+        let target_prop = if let TokKind::Ident(name) = self.peek().clone()
+            && matches!(self.peek_at(1), TokKind::Dot)
+            && let TokKind::Ident(prop) = self.peek_at(2).clone()
+            && matches!(self.peek_at(3), TokKind::Eq)
+        {
+            Some((name, prop))
+        } else if let TokKind::Ident(name) = self.peek().clone()
+            && matches!(self.peek_at(1), TokKind::LBracket)
+            && let TokKind::Str(prop) = self.peek_at(2).clone()
+            && matches!(self.peek_at(3), TokKind::RBracket)
+            && matches!(self.peek_at(4), TokKind::Eq)
+        {
+            Some((name, prop))
+        } else {
+            None
+        };
         let lhs = self.check_ternary(depth + 1)?;
         if self.eat(&TokKind::Eq) {
             let rhs = self.check_assign(depth + 1)?;
@@ -1995,6 +2020,25 @@ impl<'a> Checker<'a> {
                     rhs.describe(),
                     binding.ty.describe()
                 ));
+            }
+            if let Some((name, prop)) = target_prop
+                && let Some(binding) = self.lookup_mut(&name)
+                && !binding.explicit
+                && let Ty::Object(obj) = &mut binding.ty
+            {
+                if let Some(existing) = obj
+                    .props
+                    .iter_mut()
+                    .find(|p| p.name.as_ref() == prop.as_ref())
+                {
+                    existing.ty = Ty::union(vec![existing.ty.clone(), rhs.clone()]);
+                } else {
+                    obj.props.push(PropTy {
+                        name: prop,
+                        ty: rhs.clone(),
+                        optional: true,
+                    });
+                }
             }
             return Ok(rhs);
         }
@@ -2302,6 +2346,13 @@ impl<'a> Checker<'a> {
                         ty = self.check_array_callback(&prop, &elem_ty, depth + 1)?;
                         continue;
                     }
+                    if !optional_chain
+                        && matches!(self.peek(), TokKind::Eq)
+                        && matches!(ty, Ty::Object(_))
+                    {
+                        ty = Ty::Any;
+                        continue;
+                    }
                     ty = ty.property(&prop, optional_chain, line)?;
                 }
                 TokKind::LBracket => {
@@ -2316,7 +2367,13 @@ impl<'a> Checker<'a> {
                         }
                         (Ty::Array(elem), _, _) => elem.as_ref().clone(),
                         (Ty::Tuple(elems), _, _) => Ty::union(elems.to_vec()),
-                        (Ty::Object(_), TokKind::Str(k), _) => ty.property(k, false, line)?,
+                        (Ty::Object(_), TokKind::Str(k), _) => {
+                            if matches!(self.peek(), TokKind::Eq) {
+                                Ty::Any
+                            } else {
+                                ty.property(k, false, line)?
+                            }
+                        }
                         (Ty::String | Ty::StrLit(_), _, _) => Ty::String,
                         _ => Ty::Any,
                     };
@@ -3089,4 +3146,48 @@ pub fn typecheck_source(source: &str, tools: &CellTools) -> Result<(), String> {
     let toks = Lexer::new(source).tokenize();
     let mut checker = Checker::new(toks, tools);
     checker.check_program()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allows_dynamic_property_assignment_on_object_literal() {
+        let tools = CellTools::encode(&[]).unwrap();
+        let src = r#"
+function build(opts) {
+  const on = { source: opts.source, events: opts.events };
+  if (opts.filter !== undefined && opts.filter !== null) {
+    on.filter = opts.filter;
+  }
+  const f = on.filter;
+  return { on, f };
+}
+"#;
+        assert_eq!(typecheck_source(src, &tools), Ok(()));
+    }
+
+    #[test]
+    fn still_catches_unassigned_property_read_on_object_literal() {
+        let tools = CellTools::encode(&[]).unwrap();
+        let src = r#"
+const on = { source: "sauron", events: ["done"] };
+on.filter = { app: "pyramid" };
+const bad = on.nonexistent;
+"#;
+        let err = typecheck_source(src, &tools).unwrap_err();
+        assert!(err.contains("nonexistent"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn bracket_property_assignment_on_object_literal() {
+        let tools = CellTools::encode(&[]).unwrap();
+        let src = r#"
+const bag = { a: 1 };
+bag["b"] = "ok";
+const b = bag.b;
+"#;
+        assert_eq!(typecheck_source(src, &tools), Ok(()));
+    }
 }
