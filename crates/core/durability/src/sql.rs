@@ -308,7 +308,7 @@ fn answered(
 
 fn lock_timed_out(error: &StoreError) -> bool {
     match error {
-        StoreError::Busy => true,
+        StoreError::Busy | StoreError::NotCommitted(_) => true,
         StoreError::Backend(message) => message.contains(LOCK_NOT_AVAILABLE),
         _ => false,
     }

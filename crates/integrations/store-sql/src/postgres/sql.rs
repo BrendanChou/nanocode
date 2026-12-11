@@ -333,18 +333,20 @@ pub fn unacquired(
     limits: &PgLimits,
     error: PgError,
 ) -> StoreError {
+    use crate::postgres::sim::{Mutation, mutated};
+    let capacity = u32::try_from(connections).expect("a pool's connection count fits in u32");
+    let admit_ms =
+        u64::try_from(limits.acquire.as_millis()).expect("an acquire deadline fits in u64");
     match (access, &error) {
-        (SqlAccess::Read, PgError::Busy)
-            if !crate::postgres::sim::mutated(
-                crate::postgres::sim::Mutation::UnacquiredReadBusy,
-            ) =>
+        (SqlAccess::Read, PgError::Busy) if !mutated(Mutation::UnacquiredReadBusy) => {
+            StoreError::Unadmitted { capacity, admit_ms }
+        }
+        (_, PgError::Busy)
+            if access != SqlAccess::Read && !mutated(Mutation::UnacquiredWriteBusy) =>
         {
-            StoreError::Unadmitted {
-                capacity: u32::try_from(connections)
-                    .expect("a pool's connection count fits in u32"),
-                admit_ms: u64::try_from(limits.acquire.as_millis())
-                    .expect("an acquire deadline fits in u64"),
-            }
+            StoreError::NotCommitted(format!(
+                "no Postgres connection was acquired within the {admit_ms} ms acquire deadline of a {capacity}-connection pool, so the statement did not start"
+            ))
         }
         _ => refused(access, error),
     }

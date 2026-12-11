@@ -981,6 +981,7 @@ impl<F: Resident> Owner<F> {
         let error = match appended {
             Ok(()) => return Ok(carried),
             Err(StoreError::Busy) => return Err(ScopeError::Busy),
+            Err(error @ StoreError::NotCommitted(_)) => return Err(ScopeError::Store(error)),
             Err(error) => error,
         };
         let unknown = !matches!(error, StoreError::Fenced | StoreError::Conflict { .. });

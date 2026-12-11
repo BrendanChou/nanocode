@@ -588,6 +588,7 @@ default_table='
 1 canary_pg_pool_waits_unbounded canary:8 --scenario pg_pool --mutation waits_unbounded
 1 canary_pg_pool_call_bound_skips_cancel canary:20 --scenario pg_pool --mutation call_bound_skips_cancel
 1 canary_pg_pool_unacquired_read_busy canary:8 --scenario pg_pool --mutation unacquired_read_busy
+1 canary_pg_pool_unacquired_write_busy canary:8 --scenario pg_pool --mutation unacquired_write_busy
 1 canary_pg_pool_startup_drops_settings canary:8 --scenario pg_pool --mutation startup_drops_settings
 1 canary_pg_pool_sql_chunks_ord_int4 canary:16 --scenario pg_pool --mutation sql_chunks_ord_int4
 8 slog pass --scenario slog
