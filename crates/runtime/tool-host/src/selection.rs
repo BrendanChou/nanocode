@@ -749,6 +749,12 @@ impl Tools {
     }
 
     #[must_use]
+    pub const fn omit_copy_in_exec_description(mut self, omit: bool) -> Self {
+        self.code_tools_layout.omit_copy = omit;
+        self
+    }
+
+    #[must_use]
     pub fn with_descriptions(mut self, descriptions: &HashMap<String, String>) -> Self {
         for registered in &mut self.registered {
             let definition = registered.handler.definition();

@@ -11,7 +11,6 @@ pub const WIRE_CHUNK_BYTES_MAX: usize = 512 * 1024;
 const WIRE_WINDOW_BYTES_MAX: u64 = 1_u64 << WIRE_WINDOW_LOG;
 const LENGTH_PREFIX_BYTES: usize = 4;
 const PENDING_SHRINK_THRESHOLD: usize = 256 * 1024;
-const BATCH_OUTPUT_MULTIPLIER: usize = 8;
 const BATCH_OUTPUT_FLOOR: usize = 4 * 1024 * 1024;
 
 #[must_use]
@@ -202,12 +201,16 @@ impl WireDecoder {
     }
 
     pub fn decode(&mut self, bytes: &[u8]) -> Result<Vec<String>, CodeModeHostError> {
+        // Bound buffered uncompressed output to one maximum frame plus one chunk (at least
+        // BATCH_OUTPUT_FLOOR for small limits) across both pending bytes and the current decode,
+        // so a small compressed payload cannot inflate past a tight isolate memory budget.
         let max_pending = self
             .max_frame_bytes
-            .saturating_mul(BATCH_OUTPUT_MULTIPLIER)
+            .saturating_add(WIRE_CHUNK_BYTES_MAX)
             .max(BATCH_OUTPUT_FLOOR);
+        let remaining = max_pending.saturating_sub(self.pending.len().saturating_sub(self.pos));
         self.decoder
-            .push_bounded(bytes, max_pending)
+            .push_bounded(bytes, remaining)
             .map_err(|err| CodeModeHostError::new(format!("wire decode failed: {err}")))?;
         let mut frames = Vec::new();
         if self.pending.is_empty() {
@@ -233,5 +236,35 @@ impl WireDecoder {
             self.pos = 0;
         }
         Ok(frames)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decoder_rejects_compressed_inflation_above_one_frame_plus_chunk() {
+        let limit = 4 * 1024 * 1024;
+        let mut encoder = WireEncoder::new();
+        let bomb = "a".repeat(limit + WIRE_CHUNK_BYTES_MAX + 64 * 1024);
+        let compressed = encoder.encode_one(&bomb);
+        let mut decoder = WireDecoder::new(limit);
+        let err = decoder
+            .decode(&compressed)
+            .expect_err("compressed payload above frame + chunk bound must fail");
+        assert!(err.message().contains("wire decode failed"), "{err}");
+    }
+
+    #[test]
+    fn decoder_accepts_full_limit_frame() {
+        let limit = 4 * 1024 * 1024;
+        let mut encoder = WireEncoder::new();
+        let payload = "b".repeat(limit);
+        let compressed = encoder.encode_one(&payload);
+        let mut decoder = WireDecoder::new(limit);
+        let frames = decoder.decode(&compressed).expect("limit frame decodes");
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].len(), limit);
     }
 }

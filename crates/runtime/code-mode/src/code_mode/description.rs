@@ -153,6 +153,7 @@ pub struct ExecLayout {
     pub heading: Option<Arc<str>>,
     pub undeclared: Arc<[String]>,
     pub headless: bool,
+    pub omit_copy: bool,
 }
 
 pub fn exec_description(
@@ -200,6 +201,15 @@ pub fn exec_description_with(
             )
         },
     );
+    if layout.omit_copy {
+        description = description
+            .replace(
+                "\n- `copy(from, to)`: Copies files or directories between hands (or locally) with SHA-256 verification via direct peer tunnel when reachable (`\"hand:path\"`, `\"./path\"`, or `{ hand?, path }`).",
+                "",
+            )
+            .replace("; `copy(from, to)` (`\"hand:path\"` direct tunnel)", "")
+            .replace("; `copy(from, to)`", "");
+    }
     if code_mode_only {
         description.push_str("\n- `ALL_TOOLS` is the catalog of callable nested tools for this execution. All tools must be called through `tools` inside `exec`; only `exec` and `wait` are top-level entrypoints.");
     } else {
@@ -415,4 +425,49 @@ pub fn normalize_identifier(name: &str) -> String {
             if valid { character } else { '_' }
         })
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn omit_copy_removes_copy_helper_in_all_variants() {
+        for compact in [false, true] {
+            for headless in [false, true] {
+                let with_copy = exec_description_with(
+                    &[],
+                    &[],
+                    false,
+                    true,
+                    compact,
+                    &ExecLayout {
+                        headless,
+                        omit_copy: false,
+                        ..ExecLayout::default()
+                    },
+                );
+                assert!(
+                    with_copy.contains("copy(from, to)"),
+                    "compact={compact} headless={headless}"
+                );
+                let without_copy = exec_description_with(
+                    &[],
+                    &[],
+                    false,
+                    true,
+                    compact,
+                    &ExecLayout {
+                        headless,
+                        omit_copy: true,
+                        ..ExecLayout::default()
+                    },
+                );
+                assert!(
+                    !without_copy.contains("copy(from, to)"),
+                    "compact={compact} headless={headless}"
+                );
+            }
+        }
+    }
 }
