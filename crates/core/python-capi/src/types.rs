@@ -74,17 +74,26 @@ type Defining = unsafe extern "C" fn(
     *mut Object,
 ) -> *mut Object;
 
-fn vector(vm: &VirtualMachine, args: &FuncArgs) -> (Vec<*mut Object>, *mut Object) {
+fn vector(
+    vm: &VirtualMachine,
+    args: &FuncArgs,
+) -> (
+    Vec<*mut Object>,
+    Option<rustpython_vm::builtins::PyTupleRef>,
+    *mut Object,
+) {
     let mut items: Vec<*mut Object> = args.args.iter().map(|item| borrowed(vm, item)).collect();
     if args.kwargs.is_empty() {
-        return (items, null_mut());
+        return (items, None, null_mut());
     }
     let mut names = Vec::with_capacity(args.kwargs.len());
     for (key, value) in &args.kwargs {
         items.push(borrowed(vm, value));
         names.push(vm.ctx.new_str(key.clone()).into());
     }
-    (items, borrowed(vm, vm.ctx.new_tuple(names).as_object()))
+    let tuple = vm.ctx.new_tuple(names);
+    let ptr = borrowed(vm, tuple.as_object());
+    (items, Some(tuple), ptr)
 }
 
 pub fn invoke(
@@ -143,8 +152,8 @@ pub fn invoke(
                 }
                 c if c == METH_VARARGS | METH_KEYWORDS => {
                     let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let kwargs = if keywords == 0 {
-                        null_mut()
+                    let dict = if keywords == 0 {
+                        None
                     } else {
                         let dict = vm.ctx.new_dict();
                         for (key, value) in &args.kwargs {
@@ -154,8 +163,11 @@ pub fn invoke(
                                 vm,
                             )?;
                         }
-                        borrowed(vm, dict.as_object())
+                        Some(dict)
                     };
+                    let kwargs = dict
+                        .as_ref()
+                        .map_or(null_mut(), |dict| borrowed(vm, dict.as_object()));
                     call3(
                         transmute::<unsafe extern "C" fn(), Call3>(meth),
                         zelf,
@@ -174,7 +186,7 @@ pub fn invoke(
                     )
                 }
                 c if c == METH_FASTCALL | METH_KEYWORDS => {
-                    let (items, names) = vector(vm, &args);
+                    let (items, _keep, names) = vector(vm, &args);
                     call4(
                         transmute::<unsafe extern "C" fn(), FastKeywords>(meth),
                         zelf,
@@ -189,7 +201,7 @@ pub fn invoke(
                             "{name}() uses METH_METHOD outside a class"
                         )));
                     }
-                    let (items, names) = vector(vm, &args);
+                    let (items, _keep, names) = vector(vm, &args);
                     transmute::<unsafe extern "C" fn(), Defining>(meth)(
                         zelf,
                         class,
@@ -439,15 +451,19 @@ fn one(vm: &VirtualMachine, args: &FuncArgs) -> PyResult<PyObjectRef> {
         .ok_or_else(|| vm.new_type_error("expected one argument".to_owned()))
 }
 
-fn keywords(vm: &VirtualMachine, args: &FuncArgs) -> PyResult<*mut Object> {
+fn keywords(
+    vm: &VirtualMachine,
+    args: &FuncArgs,
+) -> PyResult<(Option<rustpython_vm::builtins::PyDictRef>, *mut Object)> {
     if args.kwargs.is_empty() {
-        return Ok(null_mut());
+        return Ok((None, null_mut()));
     }
     let dict = vm.ctx.new_dict();
     for (key, value) in &args.kwargs {
         dict.set_item(vm.ctx.new_str(key.clone()).as_object(), value.clone(), vm)?;
     }
-    Ok(borrowed(vm, dict.as_object()))
+    let ptr = borrowed(vm, dict.as_object());
+    Ok((Some(dict), ptr))
 }
 
 fn power(
@@ -622,7 +638,7 @@ fn slots(
             method(vm, class, "__call__", move |vm, zelf, args| {
                 enter(vm, || {
                     let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let kwargs = keywords(vm, &args)?;
+                    let (_keep, kwargs) = keywords(vm, &args)?;
                     finish(vm, unsafe {
                         call3(
                             f,
@@ -889,7 +905,7 @@ fn slots(
             method(vm, class, "__init__", move |vm, zelf, args| {
                 enter(vm, || {
                     let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let kwargs = keywords(vm, &args)?;
+                    let (_keep, kwargs) = keywords(vm, &args)?;
                     check(vm, unsafe {
                         call3(
                             f,
@@ -923,7 +939,7 @@ fn slots(
             }
             enter(vm, || {
                 let tuple = vm.ctx.new_tuple(args.args.clone());
-                let kwargs = keywords(vm, &args)?;
+                let (_keep, kwargs) = keywords(vm, &args)?;
                 finish(vm, unsafe {
                     call3(f, target, borrowed(vm, tuple.as_object()), kwargs)
                 })

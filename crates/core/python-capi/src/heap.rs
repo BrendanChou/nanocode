@@ -225,7 +225,10 @@ pub unsafe fn resize(pointer: *mut c_void, size: usize) -> *mut c_void {
         return allocate(size, false);
     }
     let base = unsafe { pointer.cast::<u8>().sub(HEADER) };
-    let old = unsafe { (*base.cast::<Header>()).size };
+    let (old, was_tracked) = unsafe {
+        let header = &*base.cast::<Header>();
+        (header.size, header.tracked.get())
+    };
     let (Some(from), Some(to)) = (layout(old), layout(size)) else {
         return null_mut();
     };
@@ -236,10 +239,14 @@ pub unsafe fn resize(pointer: *mut c_void, size: usize) -> *mut c_void {
     if moved.is_null() {
         return null_mut();
     }
-    unsafe {
+    let next = unsafe {
         (*moved.cast::<Header>()).size = size;
         moved.add(HEADER).cast()
+    };
+    if was_tracked && next != pointer {
+        crate::bridge::retrack_gc(pointer, next);
     }
+    next
 }
 
 #[unsafe(no_mangle)]

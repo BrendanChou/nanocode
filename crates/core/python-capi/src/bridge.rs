@@ -1758,6 +1758,7 @@ fn idle_link(address: usize) -> Option<NonNull<PyObject>> {
 
 thread_local! {
     static SWEEPING: Cell<bool> = const { Cell::new(false) };
+    static COLLECTING_C: Cell<bool> = const { Cell::new(false) };
     static GC_TRACKED: RefCell<std::collections::BTreeSet<usize>> = const { RefCell::new(std::collections::BTreeSet::new()) };
 }
 
@@ -1784,6 +1785,18 @@ pub fn untrack_gc(pointer: *mut c_void) {
     let _ = GC_TRACKED.try_with(|set| {
         if let Ok(mut set) = set.try_borrow_mut() {
             set.remove(&(pointer as usize));
+        }
+    });
+}
+
+pub fn retrack_gc(old: *mut c_void, new: *mut c_void) {
+    if old.is_null() || new.is_null() {
+        return;
+    }
+    let _ = GC_TRACKED.try_with(|set| {
+        if let Ok(mut set) = set.try_borrow_mut() {
+            set.remove(&(old as usize));
+            set.insert(new as usize);
         }
     });
 }
@@ -1820,6 +1833,16 @@ unsafe extern "C" fn mark_reachable(child: *mut Object, arg: *mut c_void) -> c_i
 }
 
 fn collect_c_cycles() {
+    if COLLECTING_C.replace(true) {
+        return;
+    }
+    struct Guard;
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = COLLECTING_C.try_with(|flag| flag.set(false));
+        }
+    }
+    let _guard = Guard;
     let candidates: Vec<usize> = match GC_TRACKED.try_with(|set| {
         set.try_borrow()
             .map(|set| set.iter().copied().collect())
@@ -2088,7 +2111,11 @@ unsafe extern "C" fn visit_cobject_child(child: *mut Object, arg: *mut c_void) -
     if child.is_null() || heap::is_static(child) {
         return 0;
     }
-    let link = unsafe { heap::header(child) }.link.get();
+    let header = unsafe { heap::header(child) };
+    if header.kind.get() != Kind::Proxy || unsafe { (*child).refcnt } != 1 {
+        return 0;
+    }
+    let link = header.link.get();
     if !link.is_null() {
         let tracer = unsafe { &mut *(arg.cast::<&mut rustpython_vm::object::TraverseFn<'_>>()) };
         tracer(unsafe { &*link });
@@ -2100,6 +2127,9 @@ unsafe impl rustpython_vm::object::Traverse for CObject {
     fn traverse(&self, tracer_fn: &mut rustpython_vm::object::TraverseFn<'_>) {
         let pointer = self.pointer();
         if pointer.is_null() || heap::is_static(pointer) {
+            return;
+        }
+        if unsafe { (*pointer).refcnt } != 1 {
             return;
         }
         let ty = unsafe { (*pointer).ty };
@@ -2117,6 +2147,15 @@ unsafe impl rustpython_vm::object::Traverse for CObject {
     fn clear(&mut self, _out: &mut Vec<PyObjectRef>) {
         let pointer = self.pointer();
         if pointer.is_null() || heap::is_static(pointer) {
+            return;
+        }
+        let header = unsafe { heap::header(pointer) };
+        let link = header.link.get();
+        if header.kind.get() != Kind::Instance
+            || link.is_null()
+            || unsafe { (*link).strong_count() } == 0
+            || unsafe { (*pointer).refcnt } != 1
+        {
             return;
         }
         let ty = unsafe { (*pointer).ty };
