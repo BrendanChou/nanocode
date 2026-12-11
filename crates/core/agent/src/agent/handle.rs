@@ -140,13 +140,6 @@ enum Settlement {
     Retry = 2,
 }
 
-#[doc(hidden)]
-#[derive(Clone, Copy, Eq, PartialEq)]
-pub enum RequestOutcome {
-    Settled,
-    Retry,
-}
-
 struct Admitted {
     key: BackendTurnKey,
     settled: Signal,
@@ -377,12 +370,6 @@ async fn running(
 
 fn finished(id: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(format!("request ID `{id}` already finished"))
-}
-
-pub(super) fn is_terminal_outcome(outcome: &Result<TurnResult>) -> bool {
-    outcome
-        .as_ref()
-        .map_or_else(|error| failure(error).is_some(), |_| true)
 }
 
 async fn refused(
@@ -987,30 +974,22 @@ impl Agent {
     pub fn active_request_settled(
         &self,
         request_id: &str,
-    ) -> Option<impl std::future::Future<Output = RequestOutcome> + Send + 'static> {
+    ) -> Option<impl std::future::Future<Output = bool> + Send + 'static> {
         let admitted = self.requests.active.load().get(request_id).cloned()?;
         Some(async move {
             admitted.settled.wait().await;
-            if admitted.settlement.load(Ordering::Acquire) == Settlement::Retry as u8 {
-                RequestOutcome::Retry
-            } else {
-                RequestOutcome::Settled
-            }
+            admitted.settlement.load(Ordering::Acquire) == Settlement::Retry as u8
         })
     }
 
-    pub fn mark_request_cancelled(&self, request_id: &str) -> Result<()> {
+    #[doc(hidden)]
+    pub async fn cancel_request(&self, request_id: &str) -> Result<bool> {
         if request_id.trim().is_empty() {
             return Err(NanocodeError::InvalidRequest(
                 "request ID must not be empty".to_owned(),
             ));
         }
         self.requests.mark_cancelled(request_id);
-        Ok(())
-    }
-
-    pub async fn cancel_request(&self, request_id: &str) -> Result<bool> {
-        self.mark_request_cancelled(request_id)?;
         let active = self.requests.active.load().get(request_id).cloned();
         let Some(admitted) = active else {
             return Ok(false);
@@ -1031,6 +1010,7 @@ impl Agent {
         self.requests.clear_cancelled(request_id);
     }
 
+    #[doc(hidden)]
     #[must_use]
     pub fn is_request_cancelled(&self, request_id: &str) -> bool {
         self.requests.is_cancelled(request_id)

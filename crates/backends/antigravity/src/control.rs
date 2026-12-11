@@ -396,8 +396,14 @@ impl Inner {
             return self.settle_local(ended).await;
         };
         if turn.cancel.is_fired() {
-            self.retire(owner, &turn.id).await;
-            return Err(NanocodeError::TurnCancelled);
+            if crate::sim::mutated(crate::sim::Mutation::CancelAdmissionSkipsAttempt) {
+                self.retire(owner, &turn.id).await;
+                return Err(NanocodeError::TurnCancelled);
+            }
+            if !(turn.pending && self.facts_only()) && self.cancel_unstarted(owner, &turn.id).await
+            {
+                return Err(NanocodeError::TurnCancelled);
+            }
         }
         if self.life() != OPEN {
             let _ = owner.release_claim(turn.id.clone()).await;
@@ -416,7 +422,7 @@ impl Inner {
             }
             return Err(error);
         }
-        if !turn.carried.is_empty() {
+        if !turn.carried.is_empty() && !turn.cancel.is_fired() {
             let accepted = match self.facts_only() {
                 true => crate::steers::accept(owner, &turn.id, &turn.carried).await,
                 false => {
@@ -452,6 +458,10 @@ impl Inner {
                 return Err(recovery_error(error));
             }
         };
+        if turn.cancel.is_fired() {
+            self.save(&state);
+            return self.settle(owner, turn, Ended::Cancelled).await;
+        }
         if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
             let started = match owner.model_calls_started(turn.id.clone()).await {
                 Ok(started) => started,

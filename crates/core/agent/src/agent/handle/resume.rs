@@ -20,14 +20,10 @@ pub(super) fn resume_turn<'a>(
             }
             Some(turns) => match super::begun(turns, &id, &prompt, false).await? {
                 super::Begun::Run(turns, id) => Some((turns, id)),
-                super::Begun::AlreadyFinished(_) => {
-                    this.requests.clear_cancelled(&id);
-                    return Ok(());
-                }
+                super::Begun::AlreadyFinished(_) => return Ok(()),
             },
             None => None,
         };
-        let cancel_on_admission = this.is_request_cancelled(&id);
         let (events, _turn_events) = this.events.mirrored_channel();
         let events = events.with_turn_id(id.clone());
         let submitted = this
@@ -37,7 +33,7 @@ pub(super) fn resume_turn<'a>(
                 prompt,
                 request_id: Some(id.clone()),
                 carried_steers: Vec::new(),
-                cancel_on_admission,
+                cancel_on_admission: false,
                 events,
                 begun: None,
             })
@@ -46,13 +42,7 @@ pub(super) fn resume_turn<'a>(
             Ok(turn) => turn,
             Err(error) => return Err(super::refused(durable.as_ref(), &this.requests, error).await),
         };
-        let late_cancel = (!cancel_on_admission && this.is_request_cancelled(&id)).then(|| {
-            TurnControl {
-                key,
-                backend: Arc::clone(&this.backend),
-            }
-        });
-        drop(this.finishing(durable, None, Some(claim), late_cancel, turn.result));
+        drop(this.finishing(durable, None, Some(claim), None, turn.result));
         Ok(())
     })
 }

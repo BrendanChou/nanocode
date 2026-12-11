@@ -2,7 +2,7 @@ use super::backend::{
     BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
     ContinuationAhead, LifecycleBackend, Prefetched, SteerReceiptStatus,
 };
-use super::handle::{Interrupted, OwnershipProbe, Requests, Signal, is_terminal_outcome};
+use super::handle::{Interrupted, OwnershipProbe, Requests, Signal};
 use super::*;
 use nanocode_sync::{Swap, SwapOption};
 use std::sync::atomic::AtomicU8;
@@ -259,39 +259,51 @@ impl Shared {
             }
             None => Vec::new(),
         };
-        if retry
+        for ((id, _), prompt) in turns.into_iter().zip(prompts) {
+            let (turn_events, _turn) = events.mirrored_channel();
+            drop(
+                backend
+                    .submit(BackendPrompt {
+                        key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
+                        prompt,
+                        request_id: Some(id.clone()),
+                        carried_steers: Vec::new(),
+                        cancel_on_admission: false,
+                        events: turn_events.with_turn_id(id),
+                        begun: None,
+                    })
+                    .await?,
+            );
+        }
+        self.interrupted.replace(later);
+        Ok(backend)
+    }
+
+    fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
+        if prompt
             .request_id
             .as_deref()
             .is_some_and(|id| self.requests.is_cancelled(id))
         {
-            retry.cancel_on_admission = true;
+            prompt.cancel_on_admission = true;
         }
-        for ((id, _), prompt) in turns.into_iter().zip(prompts) {
-            let (turn_events, _turn) = events.mirrored_channel();
-            let cancelled = self.requests.is_cancelled(&id);
-            let turn = backend
-                .submit(BackendPrompt {
-                    key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
-                    prompt,
-                    request_id: Some(id.clone()),
-                    carried_steers: Vec::new(),
-                    cancel_on_admission: cancelled,
-                    events: turn_events.with_turn_id(id.clone()),
-                    begun: None,
-                })
-                .await?;
-            if cancelled {
-                let requests = Arc::clone(&self.requests);
-                spawn_detached(async move {
-                    let outcome = turn.result.await;
-                    if is_terminal_outcome(&outcome) {
-                        requests.clear_cancelled(&id);
-                    }
-                });
-            }
+    }
+
+    async fn route_healed(
+        &self,
+        backend: &Arc<dyn LifecycleBackend>,
+        mut prompt: BackendPrompt,
+    ) -> Result<BackendPromptRoute> {
+        self.refresh_cancel(&mut prompt);
+        if !prompt.cancel_on_admission {
+            return backend.route(prompt).await;
         }
-        self.interrupted.replace(later);
-        Ok(backend)
+        let begun = prompt.begun.take();
+        let turn = backend.submit(prompt).await?;
+        if let Some(begun) = begun {
+            begun().await?;
+        }
+        Ok(BackendPromptRoute::Started(turn))
     }
 }
 
@@ -358,6 +370,7 @@ impl LifecycleBackend for Owned {
                 Some(submitted) => (backend, submitted.await),
                 None => {
                     let backend = shared.healed(&mut retry).await;
+                    shared.refresh_cancel(&mut retry);
                     let submitted = backend.submit(retry.clone()).await;
                     (backend, submitted)
                 }
@@ -366,7 +379,10 @@ impl LifecycleBackend for Owned {
                 Err(error) if shared.heals(&error, &retry) => {
                     let events = retry.events.clone();
                     match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => backend.submit(retry).await,
+                        Ok(backend) => {
+                            shared.refresh_cancel(&mut retry);
+                            backend.submit(retry).await
+                        }
                         Err(_) => Err(error),
                     }
                 }
@@ -385,7 +401,7 @@ impl LifecycleBackend for Owned {
                 Some(routed) => (backend, routed.await),
                 None => {
                     let backend = shared.healed(&mut retry).await;
-                    let routed = backend.route(retry.clone()).await;
+                    let routed = shared.route_healed(&backend, retry.clone()).await;
                     (backend, routed)
                 }
             };
@@ -393,7 +409,7 @@ impl LifecycleBackend for Owned {
                 Err(error) if shared.heals(&error, &retry) => {
                     let events = retry.events.clone();
                     match shared.heal(&backend, &events, Some(&mut retry)).await {
-                        Ok(backend) => backend.route(retry).await,
+                        Ok(backend) => shared.route_healed(&backend, retry).await,
                         Err(_) => Err(error),
                     }
                 }

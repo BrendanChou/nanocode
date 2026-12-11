@@ -143,21 +143,26 @@ impl AgentRuntime {
         request_id: &str,
     ) -> Result<bool, NanocodeError> {
         if let Some(turns) = self.gate_turns(session_id).await?
-            && TurnLog::turn(turns.log(), request_id)
+            && let Some(record) = TurnLog::turn(turns.log(), request_id)
                 .await
                 .map_err(gate_error)?
-                .is_some_and(|record| record.state == TurnState::Running)
         {
-            return Ok(true);
+            if record.state == TurnState::Running {
+                return Ok(true);
+            }
+            if record.state.is_terminal() {
+                return Ok(false);
+            }
         }
         let Some(store) = self.inner.durability.as_ref() else {
             return Ok(false);
         };
         Ok(store
-            .turn(session_id, request_id)
+            .pending_turns(session_id)
             .await
             .map_err(catalog_error)?
-            .is_some_and(|turn| turn.status == TurnStatus::Pending))
+            .iter()
+            .any(|turn| turn.id == request_id))
     }
 
     pub async fn pending_turns(&self, session_id: &str) -> Result<Vec<String>, NanocodeError> {

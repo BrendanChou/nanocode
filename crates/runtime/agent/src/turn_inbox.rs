@@ -2020,21 +2020,22 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         &self,
         id: String,
         cancel: bool,
-        settled: impl std::future::Future<Output = nanocode_agent_core::RequestOutcome>,
+        settled: impl std::future::Future<Output = bool>,
     ) -> Result<Driven, InboxError> {
         if cancel && self.agent.cancel_request(&id).await.is_err() {
             return Ok(Driven::Interrupted(id));
         }
-        let outcome = settled.await;
+        let retry = settled.await;
         if self.events.drained().await.is_err() {
             return Ok(Driven::Interrupted(id));
         }
         self.shared.state.update(|state| state.finished(&id));
         Ok(
             if self.runtime.request_pending(self.session_id(), &id).await? {
-                match outcome {
-                    nanocode_agent_core::RequestOutcome::Retry => Driven::Waiting(id),
-                    nanocode_agent_core::RequestOutcome::Settled => Driven::Interrupted(id),
+                if retry {
+                    Driven::Waiting(id)
+                } else {
+                    Driven::Interrupted(id)
                 }
             } else {
                 Driven::Resumed(id)
