@@ -285,28 +285,17 @@ impl Kept {
                 if crate::native::wanted(&run, &*files) {
                     return crate::native::run(run, &*files);
                 }
-                let backup = Run {
-                    argv: run.argv.clone(),
-                    stdio: match &run.stdio {
-                        crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
-                        crate::Stdio::Process => crate::Stdio::Process,
-                    },
-                    cwd: run.cwd.clone(),
-                    env: run.env.clone(),
-                    limits: run.limits,
-                    stop: run.stop.clone(),
-                };
                 let before = crate::host::held();
                 let python = match take_idle_python()? {
                     Some(python) => python,
                     None => Python::new()?,
                 };
-                let ran = {
+                let (ran, blocked) = {
                     let _ = crate::capi::take_extension_blocked();
                     let _guard = ExtensionsGuard(crate::capi::set_extensions_allowed(false));
-                    python.run(run, files.clone())
+                    python.run_recoverable(run, files.clone())
                 };
-                if crate::capi::take_extension_blocked() {
+                if let Some(backup) = blocked {
                     return crate::native::run(backup, &*files);
                 }
                 let bloated = matches!(
@@ -335,19 +324,8 @@ impl Kept {
                 *self.engine.borrow_mut() = Engine::Native;
                 return crate::native::run(run, &*files);
             }
-            let backup = Run {
-                argv: run.argv.clone(),
-                stdio: match &run.stdio {
-                    crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
-                    crate::Stdio::Process => crate::Stdio::Process,
-                },
-                cwd: run.cwd.clone(),
-                env: run.env.clone(),
-                limits: run.limits,
-                stop: run.stop.clone(),
-            };
             let before = crate::host::held();
-            let ran = {
+            let (ran, blocked) = {
                 let mut engine = self.engine.borrow_mut();
                 if matches!(*engine, Engine::Empty) {
                     let python = match take_idle_python()? {
@@ -361,9 +339,9 @@ impl Kept {
                 };
                 let _ = crate::capi::take_extension_blocked();
                 let _guard = ExtensionsGuard(crate::capi::set_extensions_allowed(false));
-                python.run(run, files.clone())
+                python.run_recoverable(run, files.clone())
             };
-            if crate::capi::take_extension_blocked() {
+            if let Some(backup) = blocked {
                 *self.engine.borrow_mut() = Engine::Native;
                 return crate::native::run(backup, &*files);
             }
@@ -902,7 +880,9 @@ async fn copy(
     let mut dirs = Vec::new();
     for root in roots {
         match files.stat(&root, true).get().await {
-            Ok(found) if matches!(found.kind, nanocode_shell::Kind::Dir) => dirs.push(root),
+            Ok(found) if matches!(found.kind, nanocode_shell::Kind::Dir) => {
+                dirs.push((root, found.mode))
+            }
             found => {
                 let parent = parent_of(&root);
                 if let Ok(above) = files.stat(&parent, true).get().await
@@ -927,9 +907,9 @@ async fn copy(
             }
         }
     }
-    while let Some(dir) = dirs.pop() {
+    while let Some((dir, mode)) = dirs.pop() {
         let strict = inside(&dir, cwd) || inside(cwd, &dir);
-        match copy_dir(files, &tree, &dir, limit, &mut dirs).await {
+        match copy_dir(files, &tree, &dir, mode, limit, &mut dirs).await {
             Err(_) if !strict => {}
             done => done?,
         }
@@ -941,15 +921,15 @@ async fn copy_dir(
     files: &Rc<dyn FileSystem>,
     tree: &Tree,
     dir: &[u8],
+    mode: u32,
     limit: u64,
-    dirs: &mut Vec<Vec<u8>>,
+    dirs: &mut Vec<(Vec<u8>, u32)>,
 ) -> io::Result<()> {
-    let mode = files.stat(dir, true).get().await?.mode;
     for name in files.list(dir).get().await? {
         let path = join(dir, &name);
         let found = files.stat(&path, true).get().await?;
         match found.kind {
-            nanocode_shell::Kind::Dir => dirs.push(path),
+            nanocode_shell::Kind::Dir => dirs.push((path, found.mode)),
             nanocode_shell::Kind::File => {
                 if let Some(links) = files.links(&path, true) {
                     tree.join(path.clone(), links.group);

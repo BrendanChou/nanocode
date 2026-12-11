@@ -62,6 +62,7 @@ pub struct Tree {
     roots: Vec<Vec<u8>>,
     first: RefCell<BTreeMap<Vec<u8>, Kind>>,
     nodes: RefCell<BTreeMap<Vec<u8>, Node>>,
+    children: RefCell<BTreeMap<Vec<u8>, std::collections::BTreeSet<Vec<u8>>>>,
     /// Symlinks Python made here, by path, each with its target as given.
     links: RefCell<BTreeMap<Vec<u8>, Vec<u8>>>,
     /// Paths whose modification time Python set.
@@ -131,11 +132,41 @@ impl Tree {
             roots,
             first: RefCell::new(BTreeMap::new()),
             nodes: RefCell::new(BTreeMap::new()),
+            children: RefCell::new(BTreeMap::new()),
             links: RefCell::new(BTreeMap::new()),
             timed: RefCell::new(std::collections::BTreeSet::new()),
             groups: RefCell::new(BTreeMap::new()),
             made: RefCell::new(Vec::new()),
             fresh: Cell::new(1 << 62),
+        }
+    }
+
+    fn add_child(&self, path: &[u8]) {
+        if path == b"/" {
+            return;
+        }
+        self.children
+            .borrow_mut()
+            .entry(parent(path).to_vec())
+            .or_default()
+            .insert(name(path).to_vec());
+    }
+
+    fn remove_child(&self, path: &[u8]) {
+        if path == b"/" {
+            return;
+        }
+        let dir = parent(path);
+        let mut children = self.children.borrow_mut();
+        let empty = match children.get_mut(dir) {
+            Some(entries) => {
+                entries.remove(name(path));
+                entries.is_empty()
+            }
+            None => false,
+        };
+        if empty {
+            children.remove(dir);
         }
     }
 
@@ -216,6 +247,7 @@ impl Tree {
             },
         };
         self.first.borrow_mut().insert(path.clone(), node.kind());
+        self.add_child(&path);
         self.nodes.borrow_mut().insert(path, node);
     }
 
@@ -422,6 +454,7 @@ impl Files for Tree {
                     kept: None,
                 };
                 nodes.insert(path.to_vec(), node);
+                self.add_child(path);
                 Ok(())
             }
         };
@@ -472,12 +505,12 @@ impl Files for Tree {
         self.within(path)?;
         let nodes = self.nodes.borrow();
         match nodes.get(path) {
-            Some(Node::Dir { .. }) => Ok(nodes
-                .keys()
-                .chain(self.links.borrow().keys())
-                .filter(|other| other.len() > path.len() && parent(other) == path)
-                .map(|other| name(other).to_vec())
-                .collect()),
+            Some(Node::Dir { .. }) => Ok(self
+                .children
+                .borrow()
+                .get(path)
+                .map(|entries| entries.iter().cloned().collect())
+                .unwrap_or_default()),
             Some(Node::File { .. }) => Err(io::ErrorKind::NotADirectory.into()),
             None => Err(missing()),
         }
@@ -494,6 +527,7 @@ impl Files for Tree {
         }
         let mtime_ns = now();
         nodes.insert(path.to_vec(), Node::Dir { mode, mtime_ns });
+        self.add_child(path);
         Ok(())
     }
 
@@ -504,6 +538,7 @@ impl Files for Tree {
                 return Err(io::ErrorKind::NotADirectory.into());
             }
             self.links.borrow_mut().remove(path);
+            self.remove_child(path);
             return Ok(());
         }
         let mut nodes = self.nodes.borrow_mut();
@@ -519,9 +554,11 @@ impl Files for Tree {
                 if self.roots.iter().any(|root| root == path) {
                     return Err(io::ErrorKind::ResourceBusy.into());
                 }
-                if nodes
-                    .keys()
-                    .any(|other| other.len() > path.len() && parent(other) == path)
+                if self
+                    .children
+                    .borrow()
+                    .get(path)
+                    .is_some_and(|entries| !entries.is_empty())
                 {
                     return Err(io::ErrorKind::DirectoryNotEmpty.into());
                 }
@@ -529,6 +566,7 @@ impl Files for Tree {
             (Some(Node::File { .. }), Remove::File) => {}
         }
         nodes.remove(path);
+        self.remove_child(path);
         self.groups.borrow_mut().remove(path);
         Ok(())
     }
@@ -542,26 +580,37 @@ impl Files for Tree {
                 self.links.borrow_mut().insert(from.to_vec(), target);
                 return Err(io::ErrorKind::IsADirectory.into());
             }
+            self.remove_child(from);
             self.nodes.borrow_mut().remove(to);
             self.links.borrow_mut().insert(to.to_vec(), target);
+            self.add_child(to);
             return Ok(());
         }
-        self.links.borrow_mut().remove(to);
         let mut nodes = self.nodes.borrow_mut();
-        if !nodes.contains_key(from) {
+        let Some(kind) = nodes.get(from).map(Node::kind) else {
             return Err(missing());
-        }
+        };
         if !matches!(nodes.get(parent(to)), Some(Node::Dir { .. })) {
             return Err(missing());
         }
-        let moved: Vec<Vec<u8>> = nodes
-            .keys()
-            .filter(|path| {
-                path.strip_prefix(from)
-                    .is_some_and(|rest| rest.is_empty() || rest.starts_with(b"/"))
-            })
-            .cloned()
-            .collect();
+        let mut links = self.links.borrow_mut();
+        links.remove(to);
+        let mut moved = vec![from.to_vec()];
+        let mut moved_links = Vec::new();
+        if matches!(kind, Kind::Dir) && from != b"/" {
+            let mut start = Vec::with_capacity(from.len() + 1);
+            start.extend_from_slice(from);
+            start.push(b'/');
+            let mut end = Vec::with_capacity(from.len() + 1);
+            end.extend_from_slice(from);
+            end.push(b'0');
+            for path in nodes.range(start.clone()..end.clone()).map(|(k, _)| k) {
+                moved.push(path.clone());
+            }
+            for path in links.range(start..end).map(|(k, _)| k) {
+                moved_links.push(path.clone());
+            }
+        }
         let mut groups = self.groups.borrow_mut();
         let mut made = self.made.borrow_mut();
         if matches!(nodes.get(to), Some(Node::File { .. })) {
@@ -571,6 +620,7 @@ impl Files for Tree {
             let Some(mut node) = nodes.remove(&path) else {
                 continue;
             };
+            self.remove_child(&path);
             if let Node::File { changed, kept, .. } = &mut node {
                 *changed = true;
                 *kept = None;
@@ -588,7 +638,18 @@ impl Files for Tree {
                     link.clone_from(&placed);
                 }
             }
+            self.add_child(&placed);
             nodes.insert(placed, node);
+        }
+        for path in moved_links {
+            let Some(target) = links.remove(&path) else {
+                continue;
+            };
+            self.remove_child(&path);
+            let mut placed = to.to_vec();
+            placed.extend_from_slice(&path[from.len()..]);
+            self.add_child(&placed);
+            links.insert(placed, target);
         }
         Ok(())
     }
@@ -623,6 +684,7 @@ impl Files for Tree {
         self.links
             .borrow_mut()
             .insert(link.to_vec(), target.to_vec());
+        self.add_child(link);
         Ok(())
     }
 
@@ -669,6 +731,7 @@ impl Files for Tree {
             None => return Err(missing()),
         };
         nodes.insert(link.to_vec(), copy);
+        self.add_child(link);
         let mut groups = self.groups.borrow_mut();
         let group = if let Some(group) = groups.get(existing) {
             *group

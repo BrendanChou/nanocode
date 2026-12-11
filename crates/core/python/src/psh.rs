@@ -75,7 +75,7 @@ impl Files for Shell {
     }
 }
 
-fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
+fn kept(run: Run, files: SyncFiles) -> io::Result<(Ran, Option<Run>)> {
     thread_local! {
         static HAS_PYTHON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
         static PYTHON: RefCell<Option<Python>> = const { RefCell::new(None) };
@@ -90,8 +90,13 @@ fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
         Some(vm) => vm,
         None => Python::new()?,
     };
+    let limit = run
+        .limits
+        .memory
+        .map_or(INLINE_INPUT_LIMIT as u64, |limit| limit / 2);
+    let before = crate::host::held();
     #[cfg(not(target_family = "wasm"))]
-    let ran = {
+    let (ran, blocked) = {
         struct Guard(bool);
         impl Drop for Guard {
             fn drop(&mut self) {
@@ -100,11 +105,16 @@ fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
         }
         let _ = crate::capi::take_extension_blocked();
         let _guard = Guard(crate::capi::set_extensions_allowed(false));
-        vm.run(run, Rc::new(Shell(files)))
+        vm.run_recoverable(run, Rc::new(Shell(files)))
     };
     #[cfg(target_family = "wasm")]
-    let ran = vm.run(run, Rc::new(Shell(files)));
-    if !matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
+    let (ran, blocked) = (vm.run(run, Rc::new(Shell(files))), None);
+    let bloated = matches!(
+        (before, crate::host::held()),
+        (Some(before), Some(after))
+            if after.saturating_sub(before).max(0).cast_unsigned() > limit
+    );
+    if !bloated && blocked.is_none() && !matches!(ran.ended, Ended::Refused(_) | Ended::Cancelled) {
         let _ = PYTHON.try_with(|slot| {
             if let Ok(mut slot) = slot.try_borrow_mut()
                 && slot.is_none()
@@ -114,12 +124,12 @@ fn kept(run: Run, files: SyncFiles) -> io::Result<Ran> {
             }
         });
     }
-    Ok(ran)
+    Ok((ran, blocked))
 }
 
 #[cfg(target_family = "wasm")]
 fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
-    kept(run, files)
+    Ok(kept(run, files)?.0)
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -131,7 +141,7 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     struct Job {
         run: Run,
         native: NativePathFn,
-        reply: mpsc::Sender<io::Result<(Ran, bool)>>,
+        reply: mpsc::Sender<io::Result<(Ran, Option<Run>)>>,
     }
 
     static IDLE: LazyLock<Slot<mpsc::Sender<Job>>> = LazyLock::new(Slot::default);
@@ -140,21 +150,9 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     if crate::native::wanted(&run, &shell) {
         return crate::native::run(run, &shell);
     }
-    let backup = Run {
-        argv: run.argv.clone(),
-        stdio: match &run.stdio {
-            crate::Stdio::Held(bytes) => crate::Stdio::Held(bytes.clone()),
-            crate::Stdio::Process => crate::Stdio::Process,
-        },
-        cwd: run.cwd.clone(),
-        env: run.env.clone(),
-        limits: run.limits,
-        stop: run.stop.clone(),
-    };
     let Shell(files) = shell;
     let Some(native) = files.native() else {
-        let ran = kept(run, files)?;
-        return Ok(ran);
+        return Ok(kept(run, files)?.0);
     };
     let jobs = match IDLE.take() {
         Some(jobs) => jobs,
@@ -163,8 +161,7 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
             let owner = move || {
                 for job in queue {
                     let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        let ran = kept(job.run, SyncFiles::on(job.native))?;
-                        Ok((ran, crate::capi::take_extension_blocked()))
+                        kept(job.run, SyncFiles::on(job.native))
                     }));
                     let _ = job.reply.send(match res {
                         Ok(ran) => ran,
@@ -186,8 +183,8 @@ fn execute(run: Run, files: SyncFiles) -> io::Result<Ran> {
     let ran = ran.recv().map_err(|_| ended())?;
     drop(IDLE.put(jobs));
     match ran {
-        Ok((_, true)) => crate::native::run(backup, &Shell(SyncFiles::on(native))),
-        Ok((ran, false)) => Ok(ran),
+        Ok((_, Some(backup))) => crate::native::run(backup, &Shell(SyncFiles::on(native))),
+        Ok((ran, None)) => Ok(ran),
         Err(error) => Err(error),
     }
 }

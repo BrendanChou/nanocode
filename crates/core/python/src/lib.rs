@@ -480,15 +480,29 @@ impl Python {
     }
 
     pub fn run(&self, run: Run, files: Rc<dyn Files>) -> Ran {
-        let refused = |message: String| Ran {
-            ended: Ended::Exited(2),
-            stdout: Vec::new(),
-            stderr: format!("python3: {message}\n").into_bytes(),
-            order: Vec::new(),
-            changes: Changes::default(),
-            steps: 0,
-            held: Held::default(),
-            kept: Kept::default(),
+        self.run_inner(run, files, false).0
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub(crate) fn run_recoverable(&self, run: Run, files: Rc<dyn Files>) -> (Ran, Option<Run>) {
+        self.run_inner(run, files, true)
+    }
+
+    fn run_inner(&self, run: Run, files: Rc<dyn Files>, recover: bool) -> (Ran, Option<Run>) {
+        let refused = |message: String| {
+            (
+                Ran {
+                    ended: Ended::Exited(2),
+                    stdout: Vec::new(),
+                    stderr: format!("python3: {message}\n").into_bytes(),
+                    order: Vec::new(),
+                    changes: Changes::default(),
+                    steps: 0,
+                    held: Held::default(),
+                    kept: Kept::default(),
+                },
+                None,
+            )
         };
         if !run.cwd.starts_with(b"/") {
             return refused("the working directory is not an absolute path".to_owned());
@@ -519,25 +533,36 @@ impl Python {
                 (ended, left)
             });
         let kept = region::leave();
-        let state = entered.leave();
+        let mut state = entered.leave();
         let steps = state.spent(left);
-        Ran {
+        let ran = Ran {
             ended: match state.refused {
                 _ if state.cancelled => Ended::Cancelled,
                 Some(limit) => Ended::Refused(limit),
-                // A process's status is one byte, as in exit() below.
                 None => state
                     .exited
                     .map_or(ended, |code| Ended::Exited(code & 0xff)),
             },
-            stdout: state.stdout,
-            stderr: state.stderr,
-            order: state.order,
-            changes: state.changes,
+            stdout: std::mem::take(&mut state.stdout),
+            stderr: std::mem::take(&mut state.stderr),
+            order: std::mem::take(&mut state.order),
+            changes: std::mem::take(&mut state.changes),
             steps,
             held: state.held_at_refusal,
             kept,
-        }
+        };
+        #[cfg(not(target_family = "wasm"))]
+        let recovered = if recover && capi::take_extension_blocked() {
+            Some(state.into_run())
+        } else {
+            None
+        };
+        #[cfg(target_family = "wasm")]
+        let recovered = {
+            let _ = recover;
+            None
+        };
+        (ran, recovered)
     }
 
     fn execute(&self, vm: &VirtualMachine, invocation: &Invocation) -> Ended {

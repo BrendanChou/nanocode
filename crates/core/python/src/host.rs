@@ -11,6 +11,8 @@ pub(crate) use _host::module_def;
 
 pub struct State {
     files: Rc<dyn Files>,
+    #[cfg(not(target_family = "wasm"))]
+    argv: Vec<String>,
     stdio: Stdio,
     read: usize,
     written: u64,
@@ -48,6 +50,8 @@ impl State {
     pub fn new(files: Rc<dyn Files>, run: Run) -> Self {
         Self {
             files,
+            #[cfg(not(target_family = "wasm"))]
+            argv: run.argv,
             stdio: run.stdio,
             read: 0,
             written: 0,
@@ -72,6 +76,18 @@ impl State {
             cancelled: false,
             exited: None,
             held_at_refusal: Held::default(),
+        }
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    pub fn into_run(self) -> Run {
+        Run {
+            argv: self.argv,
+            stdio: self.stdio,
+            cwd: self.cwd,
+            env: self.env,
+            limits: self.limits,
+            stop: self.stop,
         }
     }
 
@@ -428,29 +444,45 @@ mod _host {
         builtins::{PyBaseExceptionRef, PyBytesRef},
         function::ArgBytesLike,
     };
-    use std::{io, time::Duration};
+    use std::{
+        io,
+        sync::atomic::{AtomicI32, Ordering},
+        time::Duration,
+    };
+
+    fn errno_code(vm: &VirtualMachine, slot: usize, name: &'static str, fallback: i32) -> i32 {
+        static CODES: [AtomicI32; 13] = [const { AtomicI32::new(0) }; 13];
+        let cached = CODES[slot].load(Ordering::Relaxed);
+        if cached != 0 {
+            return cached;
+        }
+        let value = vm
+            .import("errno", 0)
+            .and_then(|errno| errno.get_attr(name, vm))
+            .and_then(|attr| attr.try_into_value::<i32>(vm))
+            .unwrap_or(fallback);
+        CODES[slot].store(value, Ordering::Relaxed);
+        value
+    }
 
     fn failure(vm: &VirtualMachine, error: &io::Error, path: Option<&[u8]>) -> PyBaseExceptionRef {
         let exceptions = &vm.ctx.exceptions;
-        let (kind, name, code) = match error.kind() {
-            io::ErrorKind::NotFound => (exceptions.file_not_found_error, "ENOENT", 2),
-            io::ErrorKind::PermissionDenied => (exceptions.permission_error, "EACCES", 13),
-            io::ErrorKind::AlreadyExists => (exceptions.file_exists_error, "EEXIST", 17),
-            io::ErrorKind::NotADirectory => (exceptions.not_a_directory_error, "ENOTDIR", 20),
-            io::ErrorKind::IsADirectory => (exceptions.is_a_directory_error, "EISDIR", 21),
-            io::ErrorKind::DirectoryNotEmpty => (exceptions.os_error, "ENOTEMPTY", 39),
-            io::ErrorKind::FileTooLarge => (exceptions.os_error, "EFBIG", 27),
-            io::ErrorKind::ReadOnlyFilesystem => (exceptions.os_error, "EROFS", 30),
-            io::ErrorKind::InvalidInput => (exceptions.os_error, "EINVAL", 22),
-            io::ErrorKind::Unsupported => (exceptions.os_error, "ENOTSUP", 95),
-            io::ErrorKind::ResourceBusy => (exceptions.os_error, "EBUSY", 16),
-            io::ErrorKind::CrossesDevices => (exceptions.os_error, "EXDEV", 18),
-            _ => (exceptions.os_error, "EIO", 5),
+        let (slot, kind, name, code) = match error.kind() {
+            io::ErrorKind::NotFound => (0, exceptions.file_not_found_error, "ENOENT", 2),
+            io::ErrorKind::PermissionDenied => (1, exceptions.permission_error, "EACCES", 13),
+            io::ErrorKind::AlreadyExists => (2, exceptions.file_exists_error, "EEXIST", 17),
+            io::ErrorKind::NotADirectory => (3, exceptions.not_a_directory_error, "ENOTDIR", 20),
+            io::ErrorKind::IsADirectory => (4, exceptions.is_a_directory_error, "EISDIR", 21),
+            io::ErrorKind::DirectoryNotEmpty => (5, exceptions.os_error, "ENOTEMPTY", 39),
+            io::ErrorKind::FileTooLarge => (6, exceptions.os_error, "EFBIG", 27),
+            io::ErrorKind::ReadOnlyFilesystem => (7, exceptions.os_error, "EROFS", 30),
+            io::ErrorKind::InvalidInput => (8, exceptions.os_error, "EINVAL", 22),
+            io::ErrorKind::Unsupported => (9, exceptions.os_error, "ENOTSUP", 95),
+            io::ErrorKind::ResourceBusy => (10, exceptions.os_error, "EBUSY", 16),
+            io::ErrorKind::CrossesDevices => (11, exceptions.os_error, "EXDEV", 18),
+            _ => (12, exceptions.os_error, "EIO", 5),
         };
-        let code = vm
-            .import("errno", 0)
-            .and_then(|errno| errno.get_attr(name, vm))
-            .unwrap_or_else(|_| vm.ctx.new_int(code).into());
+        let code = vm.ctx.new_int(errno_code(vm, slot, name, code)).into();
         let mut args: Vec<PyObjectRef> = vec![code, vm.ctx.new_str(text(error)).into()];
         if let Some(path) = path {
             let path = String::from_utf8_lossy(path).into_owned();
@@ -511,12 +543,15 @@ mod _host {
     }
 
     fn found(path: &[u8], follow: bool, vm: &VirtualMachine) -> PyResult<(u8, u64, u32, i64)> {
-        let site = |error: io::Error| match crate::sitedata::stat(path) {
-            Some(stat) if error.kind() == io::ErrorKind::NotFound => Ok(stat),
-            _ => Err(error),
+        let site = |error: io::Error| {
+            if error.kind() == io::ErrorKind::NotFound
+                && let Some(stat) = crate::sitedata::stat_dir(path)
+            {
+                return Ok(stat);
+            }
+            Err(error)
         };
-        let found = crate::sitedata::stat(path).filter(|stat| stat.kind == Kind::File);
-        let stat = match found {
+        let stat = match crate::sitedata::stat_file(path) {
             Some(stat) => Ok(stat),
             None if follow => files(vm, path, |state| state.files.stat(path).or_else(site)),
             None => files(vm, path, |state| state.files.lstat(path).or_else(site)),

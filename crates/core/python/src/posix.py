@@ -63,7 +63,10 @@ def _named(fn):
             dir_fd = kwargs.get('dir_fd')
             if error.errno == _errno.ENOENT and _under_file(path, dir_fd):
                 raise _fail(_errno.ENOTDIR, fspath(path)) from None
-            raise type(error)(error.errno, error.strerror, fspath(path)) from None
+            orig = fspath(path)
+            if type(error.filename) is type(orig) and error.filename == orig:
+                raise
+            raise type(error)(error.errno, error.strerror, orig) from None
     return _rename_function(call, fn)
 
 
@@ -209,7 +212,9 @@ def _abs(path, dir_fd=None):
                 raise _fail(_errno.ENOTDIR, path)
             path = base.path + b'/' + path
         else:
-            path = _cwd + b'/' + path
+            path = (b'/' if _cwd == b'/' else _cwd + b'/') + path
+    if b'//' not in path and b'/.' not in path and (len(path) == 1 or path[-1] != 47):
+        return path
     parts = []
     for part in path.split(b'/'):
         if part == b'..':
@@ -231,14 +236,20 @@ _BUILTINS = frozenset(
     b'umask unalias unset wait'.split()
 )
 _programs = {}
+_path_raw = None
+_path_dirs = frozenset()
 
 
 def _program(path):
+    global _path_raw, _path_dirs
     head, _, name = path.rpartition(b'/')
     if not name or name in _BUILTINS or not _host.spawns():
         return False
     search = environ.get(b'PATH', b'')
-    if (head or b'/') not in [dir.rstrip(b'/') or b'/' for dir in search.split(b':') if dir]:
+    if search != _path_raw:
+        _path_raw = search
+        _path_dirs = frozenset(dir.rstrip(b'/') or b'/' for dir in search.split(b':') if dir)
+    if (head or b'/') not in _path_dirs:
         return False
     found = _programs.get(name)
     if found is None:
