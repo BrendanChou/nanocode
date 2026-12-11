@@ -20,7 +20,7 @@ pub use nanocode_process_contracts as process;
 
 pub use nanocode_agent::HarnessRequest;
 pub use nanocode_backend_claude::ClaudeHarness;
-#[cfg(not(nanocode_claude_only))]
+#[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
 pub mod antigravity {
     pub use nanocode_backend_antigravity::{
         AntigravityHarness, Auth, AuthMethod, Client, ClientError, DEFAULT_MODEL, Endpoint, FAMILY,
@@ -45,7 +45,7 @@ pub mod antigravity {
         }
     }
 }
-#[cfg(not(nanocode_claude_only))]
+#[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
 pub mod pi {
     pub use nanocode_backend_pi::{
         ADDITIONAL_TOOLS_NOTE, AnthropicEndpoint, AnthropicRequestOptions, BASH_DESCRIPTION,
@@ -146,7 +146,10 @@ pub use nanocode_tool_host::{
 
 pub use nanocode_agent::durability::DurableAgentExt;
 
-#[cfg(all(not(target_family = "wasm"), not(nanocode_claude_only)))]
+#[cfg(all(
+    not(target_family = "wasm"),
+    not(any(nanocode_claude_only, nanocode_claude_codex_only))
+))]
 pub mod hand {
     use std::{net::SocketAddr, path::PathBuf};
 
@@ -253,19 +256,19 @@ type CodexBackend = Absent<ClaudeHarness>;
 pub struct BuiltinExtraFormats;
 
 impl nanocode_agent_config::configuration::BuiltinFormats for BuiltinExtraFormats {
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
         let mut formats = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats();
         formats.extend(<pi::PiHarness as nanocode_agent_config::configuration::BuiltinFormats>::builtin_formats());
         formats
     }
 
-    #[cfg(nanocode_claude_only)]
+    #[cfg(any(nanocode_claude_only, nanocode_claude_codex_only))]
     fn builtin_formats() -> Vec<std::sync::Arc<dyn durability::CheckpointFormat>> {
         Vec::new()
     }
 
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     fn gate_extracts() -> Vec<(BackendId, std::sync::Arc<dyn nanocode_gates::Extract>)> {
         let mut extracts = <antigravity::AntigravityHarness as nanocode_agent_config::configuration::BuiltinFormats>::gate_extracts();
         extracts.extend(
@@ -505,12 +508,12 @@ pub mod gates {
     pub use nanocode_agent_host::{GateLogs, gate_sessions};
     #[cfg(not(target_family = "wasm"))]
     pub use nanocode_store_sqlite::home_gates;
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     pub use nanocode_backend_antigravity::{AntigravityExtract, AntigravityFold};
     pub use nanocode_backend_claude::durability::{ClaudeExtract, ClaudeFold};
     #[cfg(not(nanocode_claude_only))]
     pub use nanocode_backend_codex::durability::{CodexExtract, CodexFold};
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     pub use nanocode_backend_pi::{PiExtract, PiFold};
     pub use nanocode_gatelog as log;
     pub use nanocode_gates::*;
@@ -605,12 +608,12 @@ pub mod prelude {
     pub use crate::{Claude, ClaudeClient};
 
     pub use crate::AgentEvents;
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     pub use crate::antigravity::{AntigravityHarness, GoogleBuilder, GoogleConfig};
     #[cfg(not(nanocode_gates_only))]
     pub use crate::durability::MemoryStore;
     pub use crate::durability::SessionStore;
-    #[cfg(not(nanocode_claude_only))]
+    #[cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))]
     pub use crate::pi::{AnthropicEndpoint, OpenAiEndpoint, PiBuilder, PiHarness};
     #[cfg(not(nanocode_claude_only))]
     pub use crate::{CodexBuilder, OpenAi};

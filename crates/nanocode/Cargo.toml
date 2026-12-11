@@ -63,6 +63,8 @@ nanocode-log-query-runtime.workspace = true
 [target.'cfg(not(nanocode_claude_only))'.dependencies]
 nanocode-backend-codex-client.workspace = true
 nanocode-backend-codex.workspace = true
+
+[target.'cfg(not(any(nanocode_claude_only, nanocode_claude_codex_only)))'.dependencies]
 nanocode-backend-antigravity.workspace = true
 nanocode-backend-pi.workspace = true
 

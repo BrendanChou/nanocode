@@ -291,7 +291,7 @@ unicode-normalization = { path = "crates/core/unicode-normalization" }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nanocode_claude_only)", "cfg(nanocode_gates_only)"] }
+unexpected_cfgs = { level = "warn", check-cfg = ["cfg(nanocode_claude_only)", "cfg(nanocode_claude_codex_only)", "cfg(nanocode_gates_only)"] }
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
