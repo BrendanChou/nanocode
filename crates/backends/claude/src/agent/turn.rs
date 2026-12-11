@@ -304,6 +304,44 @@ pub(super) fn call_tool<'a>(
     })
 }
 
+#[derive(Serialize)]
+struct Packed<'a> {
+    messages: &'a [HistoryMessage],
+    system: Option<&'a Arc<Value>>,
+    tools: &'a [ClaudeToolSpec],
+}
+
+struct Utf16Counter(u64);
+
+impl std::io::Write for Utf16Counter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += utf16_units(buf) as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+pub(super) fn packed_tokens(
+    system: Option<&Arc<Value>>,
+    tools: &[ClaudeToolSpec],
+    messages: &[HistoryMessage],
+) -> u64 {
+    let mut counter = Utf16Counter(0);
+    serde_json::to_writer(
+        &mut counter,
+        &Packed {
+            messages,
+            system,
+            tools,
+        },
+    )
+    .expect("a packed context encodes");
+    counter.0.div_ceil(4)
+}
+
 const AUTO_COMPACT_KEEP_RECENT_TOKENS: u64 = 20_000;
 const AUTO_COMPACT_MIN_SUMMARIZED_MESSAGES: usize = 4;
 
@@ -648,12 +686,8 @@ pub(super) fn summarize_locked<'a>(
             )
             .await?;
 
-        let packed = json!({
-            "system": cursor.template.system,
-            "tools": tools,
-            "messages": context.packed_messages(),
-        });
-        context.active_context_tokens = estimate_text_tokens(&packed.to_string());
+        context.active_context_tokens =
+            packed_tokens(cursor.template.system.as_ref(), &tools, &context.packed_messages());
         context.auto_compaction_suppressed = true;
         let outcome = state
             .lifecycle(

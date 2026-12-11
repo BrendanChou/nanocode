@@ -369,6 +369,17 @@ impl CState {
         self.0 = u32::from(table.states[index & (len - 1)]);
     }
 
+    #[inline]
+    pub(crate) fn encode_unflushed(&mut self, bits: &mut BitWriter<'_>, table: &CTable, symbol: u8) {
+        let transform = table.transforms[usize::from(symbol)];
+        let bits_out = (self.0 + transform.delta_bits) >> 16;
+        bits.add_masked(u64::from(self.0), bits_out);
+        let index = ((self.0 >> bits_out) as i32 + transform.delta_state) as usize;
+        let len = table.states.len();
+        debug_assert!(len.is_power_of_two() && index < len);
+        self.0 = u32::from(table.states[index & (len - 1)]);
+    }
+
     pub(crate) fn flush(&self, bits: &mut BitWriter<'_>, table: &CTable) {
         bits.add(u64::from(self.0), table.table_log);
     }

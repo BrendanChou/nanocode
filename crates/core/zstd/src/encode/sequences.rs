@@ -114,6 +114,12 @@ fn match_code(length: u32) -> u8 {
 }
 
 const SMALL_SEQUENCE_COUNT: usize = 16;
+const FLUSHED_BITS_MAX: u32 = u8::BITS - 1;
+const STATE_BITS_MAX: u32 = Kind::Literal.table_log_max()
+    + Kind::Offset.table_log_max()
+    + Kind::Match.table_log_max();
+const EXTRA_BITS_AFTER_STATES: u32 = u64::BITS - FLUSHED_BITS_MAX - STATE_BITS_MAX;
+const EXTRA_BITS_AFTER_FLUSH: u32 = u64::BITS - 1 - FLUSHED_BITS_MAX;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 enum Built {
@@ -397,22 +403,39 @@ impl SequenceCoder {
             offset_codes[last],
             match_codes[last],
         );
+        bits.flush();
         for index in (0..last).rev() {
             let (literal_code, offset_code, match_code) = (
                 literal_head[index],
                 offset_head[index],
                 match_head[index],
             );
-            offset_state.encode(&mut bits, offset_table, offset_code);
-            match_state.encode(&mut bits, match_table, match_code);
-            literal_state.encode(&mut bits, literal_table, literal_code);
-            add_extra(
-                &mut bits,
-                &seq_head[index],
-                literal_code,
-                offset_code,
-                match_code,
+            let sequence = &seq_head[index];
+            offset_state.encode_unflushed(&mut bits, offset_table, offset_code);
+            match_state.encode_unflushed(&mut bits, match_table, match_code);
+            literal_state.encode_unflushed(&mut bits, literal_table, literal_code);
+            let literal = usize::from(literal_code) & 63;
+            let matched = usize::from(match_code) & 63;
+            let literal_bits = u32::from(LL_EXTRA_BITS_64[literal]);
+            let match_bits = u32::from(ML_EXTRA_BITS_64[matched]);
+            let offset_bits = u32::from(offset_code);
+            let extra_bits = literal_bits + match_bits + offset_bits;
+            if extra_bits >= EXTRA_BITS_AFTER_STATES {
+                bits.flush();
+            }
+            bits.add_clean(
+                u64::from(sequence.literal_length - LL_BASELINES_64[literal])
+                    | (u64::from(sequence.match_length - ML_BASELINES_64[matched]) << literal_bits),
+                literal_bits + match_bits,
             );
+            if extra_bits > EXTRA_BITS_AFTER_FLUSH {
+                bits.flush();
+            }
+            bits.add_clean(
+                u64::from(sequence.offset_base - (1 << offset_code)),
+                offset_bits,
+            );
+            bits.flush();
         }
         match_state.flush(&mut bits, match_table);
         offset_state.flush(&mut bits, offset_table);

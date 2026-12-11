@@ -55,25 +55,25 @@ const LEVELS: [[Parameters; 4]; 4] = [
         parameters(19, 13, 14, 7, Strategy::Fast),
         parameters(20, 15, 16, 6, Strategy::Fast),
         parameters(21, 16, 17, 5, Strategy::DoubleFast),
-        parameters(21, 16, 16, 3, Strategy::Lazy),
+        parameters(21, 16, 16, 4, Strategy::Lazy),
     ],
     [
         parameters(18, 13, 14, 6, Strategy::Fast),
         parameters(18, 14, 14, 5, Strategy::DoubleFast),
         parameters(18, 16, 16, 4, Strategy::DoubleFast),
-        parameters(18, 16, 16, 3, Strategy::Lazy),
+        parameters(18, 14, 14, 4, Strategy::Lazy),
     ],
     [
         parameters(17, 12, 13, 6, Strategy::Fast),
         parameters(17, 13, 15, 5, Strategy::Fast),
         parameters(17, 15, 16, 5, Strategy::DoubleFast),
-        parameters(17, 16, 16, 3, Strategy::Lazy),
+        parameters(17, 14, 14, 4, Strategy::Lazy),
     ],
     [
         parameters(14, 14, 15, 5, Strategy::Fast),
         parameters(14, 14, 15, 4, Strategy::Fast),
         parameters(14, 14, 15, 4, Strategy::DoubleFast),
-        parameters(15, 15, 15, 3, Strategy::Lazy),
+        parameters(15, 15, 15, 4, Strategy::Lazy),
     ],
 ];
 
