@@ -49,6 +49,7 @@ pub enum PiParityMutation {
     CompactionDrift,
     FoldReasoningDrift,
     CancelAdmissionCorruptsState,
+    CancelledCallUnrecorded,
 }
 
 impl PiParityMutation {
@@ -63,6 +64,7 @@ impl PiParityMutation {
         Self::CompactionDrift,
         Self::FoldReasoningDrift,
         Self::CancelAdmissionCorruptsState,
+        Self::CancelledCallUnrecorded,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -78,6 +80,7 @@ impl PiParityMutation {
             Self::CompactionDrift => "compaction_drift",
             Self::FoldReasoningDrift => "fold_reasoning_drift",
             Self::CancelAdmissionCorruptsState => "cancel_admission_corrupts_state",
+            Self::CancelledCallUnrecorded => "cancelled_call_unrecorded",
         }
     }
 
@@ -1539,6 +1542,37 @@ impl nanocode_gates::Tools for PiNoTools {
     }
 }
 
+struct GatedShell {
+    entered: Arc<nanocode_sync::Signal>,
+    release: Arc<nanocode_sync::Signal>,
+}
+
+impl ShellExecutor for GatedShell {
+    fn execute<'a>(
+        &'a self,
+        request: ExecCommand,
+        _workspace: &'a Path,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        Box::pin(async move {
+            self.entered.fire();
+            self.release.wait().await;
+            let mut out = ExecCommandResult::failed(std::time::Duration::ZERO, String::new());
+            out.error = None;
+            out.output = format!("ran: {}", request.script);
+            out.exit_code = Some(0);
+            out
+        })
+    }
+
+    fn write_stdin(&self, _request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult> {
+        Box::pin(async { ExecCommandResult::failed(std::time::Duration::ZERO, String::new()) })
+    }
+
+    fn terminate_all(&self) -> ProcessFuture<'_, ()> {
+        Box::pin(async {})
+    }
+}
+
 struct GatedOpenAiSender {
     entered: Arc<nanocode_sync::Signal>,
     release: Arc<nanocode_sync::Signal>,
@@ -1585,13 +1619,15 @@ fn check_pi_cancel_on_admission(
     use nanocode_gatelog::{Codec, MemoryGates, ThinkingRetention};
     use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 
-    nanocode_backend_pi::sim::mutate(
-        if mutation == PiParityMutation::CancelAdmissionCorruptsState {
+    nanocode_backend_pi::sim::mutate(match mutation {
+        PiParityMutation::CancelAdmissionCorruptsState => {
             nanocode_backend_pi::sim::Mutation::CancelAdmissionCorruptsState
-        } else {
-            nanocode_backend_pi::sim::Mutation::None
-        },
-    );
+        }
+        PiParityMutation::CancelledCallUnrecorded => {
+            nanocode_backend_pi::sim::Mutation::CancelledCallUnrecorded
+        }
+        _ => nanocode_backend_pi::sim::Mutation::None,
+    });
 
     let sse_done = concat!(
         r#"data: {"type":"response.output_text.delta","delta":"All done!"}"#,
@@ -1967,6 +2003,7 @@ fn check_pi_cancel_on_admission(
                 .tools(tools4);
             let runtime4 = nanocode::Nanocode::builder()
                 .runner_management(false)
+                .gates(Arc::clone(&facts))
                 .durability(store4)
                 .pi(harness4)
                 .for_backend::<nanocode::pi::Pi>()
@@ -1987,10 +2024,10 @@ fn check_pi_cancel_on_admission(
             sd_entered.wait().await;
             agent4.shutdown().await.map_err(|e| e.to_string())?;
             match sd_turn.result().await {
-                Err(NanocodeError::TurnCancelled) => {}
+                Err(NanocodeError::TurnStopped) => {}
                 other => {
                     return Err(format!(
-                        "Pi shutdown turn ended {other:?}, expected TurnCancelled"
+                        "Pi shutdown turn ended {other:?}, expected TurnStopped"
                     ));
                 }
             }
@@ -2004,30 +2041,46 @@ fn check_pi_cancel_on_admission(
                     sd_folded.state().active_turn
                 ));
             }
+            let sd_pending = runtime4
+                .pending_turns("pi-shutdown-session")
+                .await
+                .map_err(|e| e.to_string())?;
+            if !sd_pending.iter().any(|id| id == "pi-sd-req") {
+                return Err(format!(
+                    "Pi shutdown did not keep pi-sd-req pending in GateTurns: {sd_pending:?}"
+                ));
+            }
 
-            let mc_entered = Arc::new(nanocode_sync::Signal::new());
-            let mc_release = Arc::new(nanocode_sync::Signal::new());
-            let mc_sender = Arc::new(GatedOpenAiSender {
-                entered: Arc::clone(&mc_entered),
-                release: Arc::clone(&mc_release),
-                reply: sse_done,
-                calls: std::sync::atomic::AtomicU64::new(0),
-            });
+            let sse_tool_call = concat!(
+                "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"function_call\",\"id\":\"fc_mid\",\"call_id\":\"call_mid\",\"name\":\"bash\",\"arguments\":\"{\\\"command\\\":\\\"sleep 1\\\"}\"}}\n\n",
+                "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"gpt-6.2-astra\",\"status\":\"completed\",\"usage\":{\"input_tokens\":40,\"input_tokens_details\":{\"cached_tokens\":0},\"output_tokens\":5,\"output_tokens_details\":{\"reasoning_tokens\":0}}}}\n\n",
+            )
+            .to_owned();
+            let tool_entered = Arc::new(nanocode_sync::Signal::new());
+            let tool_release = Arc::new(nanocode_sync::Signal::new());
+            let mc_sender = Arc::new(ScriptedOpenAiSender::new(vec![
+                sse_tool_call,
+                sse_done.clone(),
+            ]));
             let tools5 = host_tools(
                 PathBuf::from("/workspace"),
                 Arc::new(MemFiles::new()),
-                Arc::new(MockShell),
+                Arc::new(GatedShell {
+                    entered: Arc::clone(&tool_entered),
+                    release: Arc::clone(&tool_release),
+                }),
             )
             .map_err(|e| e.to_string())?;
             let store5 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
                 .map_err(|e| e.to_string())?;
             let harness5 = PiHarness::new()
-                .openai(openai_endpoint)
-                .sender(mc_sender)
+                .openai(openai_endpoint.clone())
+                .sender(mc_sender.clone())
                 .workspace("/workspace")
                 .tools(tools5);
             let runtime5 = nanocode::Nanocode::builder()
                 .runner_management(false)
+                .gates(Arc::clone(&facts))
                 .durability(store5)
                 .pi(harness5)
                 .for_backend::<nanocode::pi::Pi>()
@@ -2042,11 +2095,11 @@ fn check_pi_cancel_on_admission(
                 .await
                 .map_err(|e| e.to_string())?;
             let mc_turn = agent5
-                .prompt(PromptRequest::new("cancelled mid-run").request_id("pi-mc-req"))
+                .prompt(PromptRequest::new("cancelled mid-tool").request_id("pi-mc-req"))
                 .await
                 .map_err(|e| e.to_string())?;
             let mc_control = mc_turn.control();
-            mc_entered.wait().await;
+            tool_entered.wait().await;
             mc_control.cancel().await.map_err(|e| e.to_string())?;
             match mc_control.steer("during cancel").await {
                 Err(NanocodeError::TurnNotSteerable) => {}
@@ -2056,25 +2109,137 @@ fn check_pi_cancel_on_admission(
                     ));
                 }
             }
+            let routed = agent5
+                .route_prompt_request(
+                    PromptRequest::new("after mid-tool cancel").request_id("pi-after-midcancel"),
+                )
+                .await
+                .map_err(|e| format!("route during Pi cancel teardown failed: {e}"))?;
+            let next_turn = match routed {
+                nanocode_agent_core::PromptRoute::Started(turn) => turn,
+                nanocode_agent_core::PromptRoute::Steered => {
+                    return Err("route steered into a cancelling Pi turn".to_owned());
+                }
+            };
             match mc_turn.result().await {
                 Err(NanocodeError::TurnCancelled) => {}
                 other => {
                     return Err(format!(
-                        "Pi mid-run cancel ended {other:?}, expected TurnCancelled"
+                        "Pi mid-tool cancel ended {other:?}, expected TurnCancelled"
                     ));
                 }
+            }
+            let next_done = next_turn
+                .result()
+                .await
+                .map_err(|e| format!("Pi turn after mid-tool cancel failed: {e}"))?;
+            if next_done.final_message != "All done!" {
+                return Err(format!(
+                    "Pi turn after mid-tool cancel ended {:?}",
+                    next_done.final_message
+                ));
             }
             let mc_log = facts.scoped("pi-midcancel-session", true);
             let mc_folded = fold_facts::<PiFold>(mc_log.as_ref())
                 .await
                 .map_err(|e| e.to_string())?;
-            if mc_folded.state().active_turn.is_some() {
+            let has_closed_mid_call = mc_folded.state().messages.iter().any(|msg| {
+                matches!(
+                    msg,
+                    PiMessage::ToolResult {
+                        tool_call_id,
+                        is_error: true,
+                        content,
+                        ..
+                    } if tool_call_id.starts_with("call_mid")
+                        && content.iter().any(|c| matches!(
+                            c,
+                            PiContent::Text { text } if text.contains("outcome unknown")
+                        ))
+                )
+            });
+            let follow_up_wire = mc_sender
+                .captured()
+                .get(1)
+                .map(ToString::to_string)
+                .unwrap_or_default();
+            if mc_folded.state().active_turn.is_some()
+                || !mc_folded.state().pending_tool_calls().is_empty()
+                || !has_closed_mid_call
+                || !follow_up_wire.contains("call_mid")
+                || !follow_up_wire.contains("outcome unknown")
+            {
                 return Err(format!(
-                    "Pi mid-run cancel left active_turn open in FactLog: {:?}",
-                    mc_folded.state().active_turn
+                    "Pi mid-tool cancel left FactLog or wire corrupt: active={:?} pending={:?} has_closed={has_closed_mid_call} wire={follow_up_wire}",
+                    mc_folded.state().active_turn,
+                    mc_folded.state().pending_tool_calls()
                 ));
             }
             let _ = agent5.shutdown().await;
+
+            let mm_entered = Arc::new(nanocode_sync::Signal::new());
+            let mm_release = Arc::new(nanocode_sync::Signal::new());
+            let mm_sender = Arc::new(GatedOpenAiSender {
+                entered: Arc::clone(&mm_entered),
+                release: Arc::clone(&mm_release),
+                reply: sse_done,
+                calls: std::sync::atomic::AtomicU64::new(0),
+            });
+            let tools6 = host_tools(
+                PathBuf::from("/workspace"),
+                Arc::new(MemFiles::new()),
+                Arc::new(MockShell),
+            )
+            .map_err(|e| e.to_string())?;
+            let store6 = nanocode::session_store(GateStateStore::new(Arc::clone(&facts)))
+                .map_err(|e| e.to_string())?;
+            let harness6 = PiHarness::new()
+                .openai(openai_endpoint)
+                .sender(mm_sender)
+                .workspace("/workspace")
+                .tools(tools6);
+            let runtime6 = nanocode::Nanocode::builder()
+                .runner_management(false)
+                .gates(Arc::clone(&facts))
+                .durability(store6)
+                .pi(harness6)
+                .for_backend::<nanocode::pi::Pi>()
+                .model("gpt-6.2-astra".to_owned())
+                .workspace("/workspace")
+                .build()
+                .map_err(|e| e.to_string())?;
+            let (agent6, _events6) = runtime6
+                .spawn()
+                .session_id("pi-midmodel-session")
+                .build()
+                .await
+                .map_err(|e| e.to_string())?;
+            let mm_turn = agent6
+                .prompt(PromptRequest::new("cancelled mid-model").request_id("pi-mm-req"))
+                .await
+                .map_err(|e| e.to_string())?;
+            let mm_control = mm_turn.control();
+            mm_entered.wait().await;
+            mm_control.cancel().await.map_err(|e| e.to_string())?;
+            match mm_turn.result().await {
+                Err(NanocodeError::TurnCancelled) => {}
+                other => {
+                    return Err(format!(
+                        "Pi mid-model cancel ended {other:?}, expected TurnCancelled"
+                    ));
+                }
+            }
+            let mm_log = facts.scoped("pi-midmodel-session", true);
+            let mm_folded = fold_facts::<PiFold>(mm_log.as_ref())
+                .await
+                .map_err(|e| e.to_string())?;
+            if mm_folded.state().active_turn.is_some() {
+                return Err(format!(
+                    "Pi mid-model cancel left active_turn open: {:?}",
+                    mm_folded.state().active_turn
+                ));
+            }
+            let _ = agent6.shutdown().await;
             Ok(())
         }
         .await;

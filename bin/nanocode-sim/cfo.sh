@@ -355,6 +355,7 @@ default_table='
 1 canary_request_close_answers_unread canary:8 --scenario request_close --mutation gates_answers_unread
 1 canary_request_close_unlogged_cancel_ignored canary:8 --scenario request_close --mutation unlogged_cancel_ignored
 1 canary_request_close_resume_replays_active canary:8 --scenario request_close --mutation resume_replays_active
+1 canary_request_close_cancel_mark_unread canary:8 --scenario request_close --mutation cancel_mark_unread
 # blind_restart: gatelog unifies turn log and durable state; the split this mutation tests cannot occur.
 # handoff_flush_skipped: turnlog::thread_scope_sim removed; no gatelog equivalent exists.
 # session_reads_last_section: turnlog-only fold logic; gatelog does not use turnlog.
@@ -438,6 +439,10 @@ default_table='
 1 canary_antigravity_neon_alias_unresolved canary:8 --scenario antigravity_durable --mutation antigravity_neon_alias_unresolved
 4 antigravity_durable_gatelog pass --scenario antigravity_durable --policy gatelog
 2 antigravity_durable_gatelog_twice pass --scenario antigravity_durable --policy gatelog --twice
+4 pi_parity pass --scenario pi_parity
+2 pi_parity_twice pass --scenario pi_parity --twice
+1 canary_pi_parity_cancel_admission_corrupts_state canary:8 --scenario pi_parity --mutation cancel_admission_corrupts_state
+1 canary_pi_parity_cancelled_call_unrecorded canary:8 --scenario pi_parity --mutation cancelled_call_unrecorded
 4 inbox_stress pass --scenario inbox_stress
 2 inbox_stress_twice pass --scenario inbox_stress --twice
 1 canary_inbox_stress_cancel_skips_steer_guard canary:8 --scenario inbox_stress --mutation cancel_skips_steer_guard

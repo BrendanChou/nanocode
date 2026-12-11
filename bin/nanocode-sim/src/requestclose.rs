@@ -61,10 +61,11 @@ pub enum RequestCloseMutation {
     AnswersUnread,
     UnloggedCancelIgnored,
     ResumeReplaysActive,
+    CancelMarkUnread,
 }
 
 impl RequestCloseMutation {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::OwnedRequestHeld,
         Self::OwnedCancelCloses,
         Self::CancelHoldKept,
@@ -73,6 +74,7 @@ impl RequestCloseMutation {
         Self::AnswersUnread,
         Self::UnloggedCancelIgnored,
         Self::ResumeReplaysActive,
+        Self::CancelMarkUnread,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -86,6 +88,7 @@ impl RequestCloseMutation {
             Self::AnswersUnread => nanocode_gates::sim::Mutation::AnswersUnread.name(),
             Self::UnloggedCancelIgnored => "unlogged_cancel_ignored",
             Self::ResumeReplaysActive => "resume_replays_active",
+            Self::CancelMarkUnread => "cancel_mark_unread",
         }
     }
 
@@ -102,9 +105,15 @@ impl RequestCloseMutation {
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
+            Self::CancelMarkUnread => inbox_sim::Mutation::CancelMarkUnread,
             Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst | Self::AnswersUnread => {
                 inbox_sim::Mutation::None
             }
+        });
+        nanocode_agent_core::backend::sim::mutate(if self == Self::CancelMarkUnread {
+            nanocode_agent_core::backend::sim::Mutation::CancelMarkUnread
+        } else {
+            nanocode_agent_core::backend::sim::Mutation::None
         });
         nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
             nanocode::claude::sim::Mutation::HoldSubscribesFirst
@@ -164,10 +173,11 @@ enum Case {
     HostOwnedCancelLate,
     HostOwnedJoinActive,
     HostOwnedCancelCompletion,
+    HostOwnedCancelPendingCompletion,
     WaitRead,
 }
 
-const CASES: [Case; 12] = [
+const CASES: [Case; 13] = [
     Case::NoCrash,
     Case::CrashWhileAwaitingChild,
     Case::CrashInContinuation,
@@ -179,6 +189,7 @@ const CASES: [Case; 12] = [
     Case::HostOwnedCancelLate,
     Case::HostOwnedJoinActive,
     Case::HostOwnedCancelCompletion,
+    Case::HostOwnedCancelPendingCompletion,
     Case::WaitRead,
 ];
 
@@ -683,6 +694,48 @@ async fn serve<L: Submittable + ?Sized>(
     if first {
         submit(process, REQUEST, PROMPT).await?;
     }
+    if !first && case == Case::HostOwnedCancelPendingCompletion {
+        let completions: Vec<String> = process
+            .runtime
+            .pending_turns(SESSION)
+            .await
+            .map_err(|error| format!("pending_turns: {error}"))?
+            .into_iter()
+            .filter(|id| id.starts_with("subagent-completion:"))
+            .collect();
+        if completions.is_empty() {
+            return Err("expected a durably pending completion turn after crash".to_owned());
+        }
+        let active: Vec<String> = process
+            .inbox
+            .agent()
+            .turn_controls()
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect();
+        for id in &completions {
+            if active.iter().any(|running| running == id) {
+                return Err(format!("expected {id} inactive before cancel_guarded"));
+            }
+            drop(
+                process
+                    .inbox
+                    .cancel_guarded(id, &serde_json::Map::new())
+                    .await
+                    .map_err(|error| format!("cancel_guarded {id}: {error}"))?,
+            );
+            if !process.inbox.agent().is_request_cancelled(id) {
+                return Err(format!("cancel_guarded did not mark {id} cancelled"));
+            }
+        }
+        settle(process).await?;
+        for id in &completions {
+            if process.inbox.agent().is_request_cancelled(id) {
+                return Err(format!("settled cancelled resume kept {id} marked"));
+            }
+        }
+        return Ok(());
+    }
     let settling = pin!(settle(process));
     let watching = pin!(watch(process, wire, case));
     match nanocode_sync::future::select(settling, watching).await {
@@ -712,7 +765,10 @@ async fn watch<L: Submittable + ?Sized>(
     if !cancels
         && !matches!(
             case,
-            Case::HostOwned | Case::HostOwnedJoinActive | Case::HostOwnedCancelCompletion
+            Case::HostOwned
+                | Case::HostOwnedJoinActive
+                | Case::HostOwnedCancelCompletion
+                | Case::HostOwnedCancelPendingCompletion
         )
     {
         return Ok(());
@@ -810,7 +866,9 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     let gates = Arc::new(MemoryGates::new());
     let session_backed = matches!(
         case,
-        Case::HostOwnedJoinActive | Case::HostOwnedCancelCompletion
+        Case::HostOwnedJoinActive
+            | Case::HostOwnedCancelCompletion
+            | Case::HostOwnedCancelPendingCompletion
     );
     let media = match session_backed {
         true => match crate::writeset::Lite::open() {
@@ -858,6 +916,12 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             inbox.owns.store(true, Ordering::Release);
             wire.held.store(true, Ordering::Release);
             wire.hold_completion.store(true, Ordering::Release);
+        }
+        Case::HostOwnedCancelPendingCompletion => {
+            inbox.owns.store(true, Ordering::Release);
+            wire.held.store(true, Ordering::Release);
+            wire.hang
+                .set(Some((PROMPT.to_owned(), RESULT_B.to_owned())));
         }
         Case::HostOwnedCancel | Case::HostOwnedCancelLate => {
             inbox.owns.store(true, Ordering::Release);
@@ -916,6 +980,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
             | Case::CrashInContinuation
             | Case::CrashWhileClosing
             | Case::CrashBeforeClose
+            | Case::HostOwnedCancelPendingCompletion
     ) {
         run.wrong
             .extend((run.crashes == 0).then(|| "the crash never happened".to_owned()));
@@ -1015,7 +1080,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
                 }
             }
         }
-        Case::HostOwnedCancelCompletion => {
+        Case::HostOwnedCancelCompletion | Case::HostOwnedCancelPendingCompletion => {
             if state != Some(TurnState::Completed) {
                 run.wrong.push(format!(
                     "the closed parent request ended {state:?} instead of Completed"

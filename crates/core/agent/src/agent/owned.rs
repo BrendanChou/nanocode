@@ -261,29 +261,28 @@ impl Shared {
         };
         for ((id, _), prompt) in turns.into_iter().zip(prompts) {
             let (turn_events, _turn) = events.mirrored_channel();
-            drop(
-                backend
-                    .submit(BackendPrompt {
-                        key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
-                        prompt,
-                        request_id: Some(id.clone()),
-                        carried_steers: Vec::new(),
-                        cancel_on_admission: false,
-                        events: turn_events.with_turn_id(id),
-                        begun: None,
-                    })
-                    .await?,
-            );
+            backend
+                .submit(BackendPrompt {
+                    key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
+                    prompt,
+                    request_id: Some(id.clone()),
+                    carried_steers: Vec::new(),
+                    cancel_on_admission: false,
+                    events: turn_events.with_turn_id(id),
+                    begun: None,
+                })
+                .await?;
         }
         self.interrupted.replace(later);
         Ok(backend)
     }
 
     fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
-        if prompt
-            .request_id
-            .as_deref()
-            .is_some_and(|id| self.requests.is_cancelled(id))
+        if !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
+            && prompt
+                .request_id
+                .as_deref()
+                .is_some_and(|id| self.requests.is_cancelled(id))
         {
             prompt.cancel_on_admission = true;
         }
