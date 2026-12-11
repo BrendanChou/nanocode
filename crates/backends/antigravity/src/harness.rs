@@ -6,9 +6,7 @@ use nanocode_agent_core::{
     BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, Thinking,
     backend::BackendFuture,
 };
-use nanocode_backend_antigravity_client::{
-    Endpoint, GoogleConfig, RetryPolicy, Sender,
-};
+use nanocode_backend_antigravity_client::{Endpoint, GoogleConfig, RetryPolicy, Sender};
 use nanocode_durability::CheckpointFormat;
 use nanocode_process_contracts::ShellExecutor;
 use std::path::{Path, PathBuf};
@@ -536,6 +534,13 @@ impl AntigravityHarness {
             Some(durable) => (Some(durable.owner), Some(durable.session)),
             None => (None, None),
         };
+        let mut images = settings.images.unwrap_or_default();
+        if facts
+            .as_ref()
+            .is_some_and(crate::facts::AntigravityFacts::keeps_only_facts)
+        {
+            images = images.inlined();
+        }
         let driver = Driver::new(Config {
             client,
             profile,
@@ -559,6 +564,7 @@ impl AntigravityHarness {
             host_reinvokes_root: self.host_reinvokes_root,
             steer_preempts_model: self.steer_preempts_model,
             tool_result_clearing: self.tool_result_clearing,
+            images,
         });
         factory.bind(&driver.inner);
         let driver = match folded {
