@@ -375,6 +375,7 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
                 None => self.data.durability = Some(D::default_store().map_err(Arc::new)),
             }
         }
+        #[cfg(not(nanocode_gates_only))]
         if D::BUILTIN_CODEC {
             nanocode_tool_host::image::install(&nanocode_tool_host::image::Builtin);
         }
