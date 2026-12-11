@@ -2,7 +2,6 @@ use std::{borrow::Cow, collections::BTreeMap};
 
 #[cfg(feature = "full")]
 use nanocode_subagents::{AgentId, AgentUpdate, ScopedAgentUpdate};
-#[cfg(not(nanocode_gates_only))]
 use serde::{Serialize, Serializer, de::Error as _, ser::SerializeMap};
 use serde_json::{
     Value,
@@ -75,7 +74,6 @@ impl Serialize for Stored<'_> {
     }
 }
 
-#[cfg(not(nanocode_gates_only))]
 #[cfg(feature = "full")]
 struct ChildEvent<'a> {
     id: &'a AgentId,

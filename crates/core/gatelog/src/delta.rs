@@ -275,7 +275,7 @@ pub fn encode(
         .filter(|row| row.len() < record.len());
     let (row, used_dict) = if fast.as_ref().is_some_and(|r| r.len() <= FAST_DELTA_MAX) {
         (fast, last_plain)
-    } else if use_window {
+    } else if use_window && window.len() > last_plain.len() {
         let deep = with_joined(gate.dictionary, window, |dictionary| {
             nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, DELTA_LEVEL)
         })

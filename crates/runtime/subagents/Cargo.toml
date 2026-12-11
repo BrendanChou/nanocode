@@ -16,9 +16,9 @@ description = "Composable task-tree subagents for Nanocode"
 [dependencies]
 nanocode-platform.workspace = true
 nanocode-agent-core.workspace = true
-nanocode-board.workspace = true
-nanocode-dispatch.workspace = true
-nanocode-dispatcher.workspace = true
+nanocode-board = { workspace = true, optional = true }
+nanocode-dispatch = { workspace = true, optional = true }
+nanocode-dispatcher = { workspace = true, optional = true }
 nanocode-turnlog.workspace = true
 nanocode-durability-core.workspace = true
 nanocode-schema.workspace = true
@@ -29,6 +29,10 @@ serde_json.workspace = true
 nanocode-trace.workspace = true
 
 [target.'cfg(not(target_family = "wasm"))'.dependencies]
+
+[features]
+default = ["board"]
+board = ["dep:nanocode-board", "dep:nanocode-dispatch", "dep:nanocode-dispatcher"]
 
 [lints]
 workspace = true

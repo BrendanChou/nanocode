@@ -1,8 +1,12 @@
+mod coordination;
+pub use coordination::{BoardAgents, Coordination};
+#[cfg(feature = "board")]
 mod board;
+#[cfg(feature = "board")]
 pub use board::{
-    BoardAgents, BoardCoordination, BoardStats, Coordination, DISPATCH_LABEL, DISPATCH_POLL_MS,
-    DISPATCH_POSTER, DISPATCH_ROLE, Dispatching, ENTRIES_MAX, HostedView, MAX_WORKER_BOARDS,
-    SETTLED_MAX, bounded, dispatch_policy, dispatch_scope,
+    BoardCoordination, BoardStats, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_POSTER,
+    DISPATCH_ROLE, Dispatching, ENTRIES_MAX, HostedView, MAX_WORKER_BOARDS, SETTLED_MAX, bounded,
+    dispatch_policy, dispatch_scope,
 };
 mod capacity;
 pub use capacity::SpawnQueued;
@@ -20,7 +24,9 @@ mod message;
 mod model;
 mod platform;
 mod policy;
+#[cfg(feature = "board")]
 mod pool;
+#[cfg(feature = "board")]
 pub use pool::{Ended, PoolClock, SubagentPool};
 mod roster;
 mod routing;

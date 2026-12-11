@@ -16,7 +16,7 @@ nanocode-trace.workspace = true
 nanocode-agent-config.workspace = true
 nanocode-agent-core.workspace = true
 nanocode-platform.workspace = true
-nanocode-subagents = { workspace = true, optional = true }
+nanocode-subagents = { workspace = true, optional = true, default-features = false }
 nanocode-tool-host.workspace = true
 nanocode-tool-contracts.workspace = true
 nanocode-process-contracts.workspace = true
@@ -27,8 +27,9 @@ serde.workspace = true
 serde_json.workspace = true
 
 [features]
-default = ["full"]
+default = ["full", "board"]
 full = ["dep:nanocode-subagents"]
+board = ["nanocode-subagents?/board"]
 local-cells = ["nanocode-code-mode/local-cells"]
 
 [target.'cfg(not(nanocode_gates_only))'.dependencies]

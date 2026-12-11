@@ -511,7 +511,7 @@ pub use nanocode_agent::{
     Unselected, admit_prompt, router_sim,
 };
 
-#[cfg(not(nanocode_gates_only))]
+#[cfg(all(not(nanocode_gates_only), feature = "log-query"))]
 pub use nanocode_log_query_runtime as log_query;
 #[cfg(not(nanocode_gates_only))]
 pub use nanocode_mcp_events as mcp_events;

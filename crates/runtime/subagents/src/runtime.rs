@@ -807,7 +807,7 @@ pub struct Registry {
     running_roots: Atom<HashSet<String>>,
 
     parent_resolver: Atom<Option<ParentResolver>>,
-    coordination: Atom<Option<Arc<dyn crate::board::Coordination>>>,
+    coordination: Atom<Option<Arc<dyn crate::coordination::Coordination>>>,
 
     session_released: Atom<Option<SessionReleased>>,
     pending_turns: Atom<Option<PendingTurnResolver>>,
@@ -3494,7 +3494,7 @@ pub fn completion_coalesce_delay_for_sim(elapsed: Duration) -> Duration {
 
 const IDLE_WAIT_LIMIT: u32 = 2;
 
-fn board_status(board: &crate::board::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
+fn board_status(board: &crate::coordination::BoardAgents, id: AgentId, status: &mut AgentStatus) -> bool {
     if matches!(
         status,
         AgentStatus::Completed { .. } | AgentStatus::Failed { .. }
@@ -3641,7 +3641,7 @@ impl Registry {
         }
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::board::Coordination>>) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         if let (Some(next), Some(this)) = (&coordination, self.this.get()) {
             next.attach(Weak::clone(this));
         }
@@ -3742,7 +3742,7 @@ impl Registry {
     async fn board_agents(
         &self,
         root_session_id: &str,
-    ) -> std::io::Result<Option<crate::board::BoardAgents>> {
+    ) -> std::io::Result<Option<crate::coordination::BoardAgents>> {
         let Some(coordination) = Option::clone(&self.coordination.get()) else {
             return Ok(None);
         };
@@ -9833,7 +9833,7 @@ impl SubagentControl {
         self.registry.set_queued_spawns(queued);
     }
 
-    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::board::Coordination>>) {
+    pub fn set_coordination(&self, coordination: Option<Arc<dyn crate::coordination::Coordination>>) {
         self.registry.set_coordination(coordination);
     }
 
