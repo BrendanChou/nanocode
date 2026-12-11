@@ -29,6 +29,10 @@ impl ContentsBody {
         }
     }
 
+    pub(crate) fn settings(&self) -> Result<serde_json::Value, serde_json::Error> {
+        serde_json::from_str(&format!("{CONTENTS_OPEN}{}", self.tail))
+    }
+
     pub(crate) fn wrapped(mut self, prefix: &str, field: &str, suffix: &str) -> Self {
         assert!(self.tail.ends_with('}'));
         self.head.insert_str(0, prefix);
