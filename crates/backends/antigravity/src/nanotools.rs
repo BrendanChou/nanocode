@@ -226,7 +226,11 @@ impl NanoTools {
                                 "required": ["input"]
                             }),
                         );
-                        add(name.to_string(), declared, Route::Freeform(name.to_string()));
+                        add(
+                            name.to_string(),
+                            declared,
+                            Route::Freeform(name.to_string()),
+                        );
                     }
                 }
                 _ => {}
@@ -532,25 +536,27 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
                 match item {
                     ToolOutputContent::InputText { text } => texts.push(text.clone()),
                     ToolOutputContent::InputImage { image_url, .. } => {
-                        match InlineData::from_data_url(image_url) {
-                            Some(inline) => {
-                                parts.push(Part::inline_data(inline.mime_type, inline.data));
-                            }
-                            None => texts.push(
+                        if let Some(blob) = nanocode_durability::BlobUrl::parse(image_url) {
+                            parts.push(Part::inline_data(blob.media_type(), image_url.clone()));
+                        } else if let Some(inline) = InlineData::from_data_url(image_url) {
+                            parts.push(Part::inline_data(inline.mime_type, inline.data));
+                        } else {
+                            texts.push(
                                 "[image omitted: Antigravity requires base64 data URLs for tool images]"
                                     .to_owned(),
-                            ),
+                            );
                         }
                     }
                     ToolOutputContent::InputFile { file_data } => {
-                        match InlineData::from_data_url(file_data) {
-                            Some(inline) => {
-                                parts.push(Part::inline_data(inline.mime_type, inline.data));
-                            }
-                            None => texts.push(
+                        if let Some(blob) = nanocode_durability::BlobUrl::parse(file_data) {
+                            parts.push(Part::inline_data(blob.media_type(), file_data.clone()));
+                        } else if let Some(inline) = InlineData::from_data_url(file_data) {
+                            parts.push(Part::inline_data(inline.mime_type, inline.data));
+                        } else {
+                            texts.push(
                                 "[file omitted: Antigravity requires base64 data URLs for tool files]"
                                     .to_owned(),
-                            ),
+                            );
                         }
                     }
                     ToolOutputContent::InputImageFile { .. } => texts.push(
@@ -561,9 +567,8 @@ pub(crate) fn body_parts(body: &ToolOutputBody) -> (String, Vec<Part>) {
                         "[audio omitted: Antigravity does not support audio tool output]"
                             .to_owned(),
                     ),
-                    ToolOutputContent::EncryptedContent { .. } => texts.push(
-                        "[encrypted content omitted: unsupported by Antigravity]".to_owned(),
-                    ),
+                    ToolOutputContent::EncryptedContent { .. } => texts
+                        .push("[encrypted content omitted: unsupported by Antigravity]".to_owned()),
                 }
             }
             (texts.join("\n"), parts)

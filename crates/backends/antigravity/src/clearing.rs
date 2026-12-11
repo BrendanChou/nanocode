@@ -96,7 +96,15 @@ fn response_media_tokens(parts: &[nanocode_backend_antigravity_client::Part]) ->
     parts
         .iter()
         .filter_map(|part| part.inline_data.as_ref())
-        .map(|blob| (blob.data.len() as u64) / 4 + 256)
+        .map(|blob| {
+            if blob.mime_type.starts_with("image/")
+                || nanocode_durability::BlobUrl::is_blob_url(&blob.data)
+            {
+                1024
+            } else {
+                (blob.data.len() as u64) / 4 + 256
+            }
+        })
         .fold(0u64, u64::saturating_add)
 }
 
@@ -137,10 +145,7 @@ fn apply_clearing(contents: &[Content], entries: &[(usize, usize)]) -> Vec<Conte
     out
 }
 
-fn clear_borrowed(
-    contents: &[Content],
-    policy: Option<(u32, u64)>,
-) -> Cow<'_, [Content]> {
+fn clear_borrowed(contents: &[Content], policy: Option<(u32, u64)>) -> Cow<'_, [Content]> {
     if crate::sim::mutated(crate::sim::Mutation::ClearingSkipped) {
         return Cow::Borrowed(contents);
     }

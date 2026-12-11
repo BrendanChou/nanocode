@@ -101,6 +101,11 @@ impl BlobUrl {
     }
 
     #[must_use]
+    pub fn media_type(&self) -> &str {
+        &self.media_type
+    }
+
+    #[must_use]
     pub const fn key(&self) -> &BlobKey {
         &self.key
     }

@@ -7,6 +7,7 @@ mod factory;
 mod facts;
 mod fold;
 mod harness;
+mod images;
 mod nanotools;
 mod pages;
 mod profile;

@@ -228,7 +228,11 @@ fn tool_output(key: &str, text: &str, parts: &[Part]) -> ToolOutput {
     }
     for part in parts {
         if let Some(inline) = &part.inline_data {
-            let url = format!("data:{};base64,{}", inline.mime_type, inline.data);
+            let url = if nanocode_durability::BlobUrl::is_blob_url(&inline.data) {
+                inline.data.clone()
+            } else {
+                format!("data:{};base64,{}", inline.mime_type, inline.data)
+            };
             if inline.mime_type.starts_with("image/") {
                 items.push(ToolOutputContent::InputImage {
                     image_url: url,
