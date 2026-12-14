@@ -7,7 +7,6 @@ pub mod google;
 pub mod harness;
 pub mod openai;
 pub mod prompts;
-#[doc(hidden)]
 pub mod sim;
 pub mod tools;
 pub mod types;
