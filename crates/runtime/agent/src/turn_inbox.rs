@@ -46,7 +46,6 @@ pub mod sim {
         RejectedTurnRetries,
         UnloggedCancelIgnored,
         ResumeReplaysActive,
-        CancelMarkUnread,
     }
 
     static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -510,8 +509,7 @@ impl<L: ?Sized> Shared<L> {
         for (request_id, control) in agent.turn_controls() {
             if target.is_some_and(|target| target != request_id)
                 || self.state.read(|state| state.cancelled(&request_id))
-                || (!sim::mutated(sim::Mutation::CancelMarkUnread)
-                    && agent.is_request_cancelled(&request_id))
+                || agent.is_request_cancelled(&request_id)
             {
                 continue;
             }
@@ -2043,8 +2041,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
     ) -> Result<Driven, InboxError> {
         let cancel = abandoned
             || self.shared.state.read(|state| state.cancelled(&id))
-            || (!sim::mutated(sim::Mutation::CancelMarkUnread)
-                && self.agent.is_request_cancelled(&id));
+            || self.agent.is_request_cancelled(&id);
         let join = !sim::mutated(sim::Mutation::ResumeReplaysActive);
         if join {
             if let Some(settled) = self.agent.active_request_settled(&id) {

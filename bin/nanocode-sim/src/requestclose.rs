@@ -19,7 +19,7 @@ use nanocode::{
         TurnRecord, TurnState, inbox_sim,
     },
 };
-use nanocode_agent::{GateLog, TurnLog};
+use nanocode_agent::{GateLog, Guarded, TurnLog};
 use nanocode_gatelog::{Codec, MemoryGates};
 use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_subagents::sim::Mutation as SubagentMutation;
@@ -105,10 +105,11 @@ impl RequestCloseMutation {
             Self::LatePassReplacesAnswer => inbox_sim::Mutation::LatePassReplacesAnswer,
             Self::UnloggedCancelIgnored => inbox_sim::Mutation::UnloggedCancelIgnored,
             Self::ResumeReplaysActive => inbox_sim::Mutation::ResumeReplaysActive,
-            Self::CancelMarkUnread => inbox_sim::Mutation::CancelMarkUnread,
-            Self::None | Self::CancelHoldKept | Self::HoldSubscribesFirst | Self::AnswersUnread => {
-                inbox_sim::Mutation::None
-            }
+            Self::None
+            | Self::CancelHoldKept
+            | Self::HoldSubscribesFirst
+            | Self::AnswersUnread
+            | Self::CancelMarkUnread => inbox_sim::Mutation::None,
         });
         nanocode_agent::backend::sim::mutate(if self == Self::CancelMarkUnread {
             nanocode_agent::backend::sim::Mutation::CancelMarkUnread
@@ -720,22 +721,19 @@ async fn serve<L: Submittable + ?Sized>(
             if active.iter().any(|running| running == id) {
                 return Err(format!("expected {id} inactive before cancel_guarded"));
             }
-            drop(
-                process
-                    .inbox
-                    .cancel_guarded(id, &serde_json::Map::new())
-                    .await
-                    .map_err(|error| format!("cancel_guarded {id}: {error}"))?,
-            );
-            if !process.inbox.agent().is_request_cancelled(id) {
-                return Err(format!("cancel_guarded did not mark {id} cancelled"));
+            let cancelled = process
+                .inbox
+                .cancel_guarded(id, &serde_json::Map::new())
+                .await
+                .map_err(|error| format!("cancel_guarded {id}: {error}"))?;
+            if !matches!(cancelled, Guarded::Ready(None)) {
+                return Err(format!(
+                    "expected unlogged cancel_guarded for {id}, got {cancelled:?}"
+                ));
             }
         }
         settle(process).await?;
         for id in &completions {
-            if process.inbox.agent().is_request_cancelled(id) {
-                return Err(format!("settled cancelled resume kept {id} marked"));
-            }
             let status = process
                 .store
                 .turn(SESSION, id)

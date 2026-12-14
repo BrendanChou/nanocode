@@ -280,11 +280,10 @@ impl Shared {
     }
 
     fn refresh_cancel(&self, prompt: &mut BackendPrompt) {
-        if !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
-            && prompt
-                .request_id
-                .as_deref()
-                .is_some_and(|id| self.requests.is_cancelled(id))
+        if prompt
+            .request_id
+            .as_deref()
+            .is_some_and(|id| self.requests.is_cancelled(id))
         {
             prompt.cancel_on_admission = true;
         }

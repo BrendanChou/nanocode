@@ -115,7 +115,8 @@ impl Requests {
     }
 
     pub(super) fn is_cancelled(&self, id: &str) -> bool {
-        self.cancelled.load().contains(id)
+        !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
+            && self.cancelled.load().contains(id)
     }
 
     pub(super) fn clear_cancelled(&self, id: &str) {
@@ -1021,11 +1022,6 @@ impl Agent {
         self.requests.is_cancelled(request_id)
     }
 
-    fn cancel_mark_active(&self, request_id: &str) -> bool {
-        !super::backend::sim::mutated(super::backend::sim::Mutation::CancelMarkUnread)
-            && self.is_request_cancelled(request_id)
-    }
-
     #[must_use]
     pub fn turn_controls(&self) -> Vec<(String, TurnControl)> {
         let mut turns: Vec<_> = self
@@ -1171,7 +1167,7 @@ impl Agent {
         let cancel_on_admission = cancel_on_admission
             || request_id
                 .as_deref()
-                .is_some_and(|id| self.cancel_mark_active(id));
+                .is_some_and(|id| self.is_request_cancelled(id));
         let (events, event_stream) = self.events.mirrored_channel();
         let turn_id = nanocode_platform::uuid_v7().to_string();
         let events = events.with_turn_id(turn_id.clone());
@@ -1200,7 +1196,7 @@ impl Agent {
         let late_cancel = (!cancel_on_admission
             && admitted_id
                 .as_deref()
-                .is_some_and(|id| self.cancel_mark_active(id)))
+                .is_some_and(|id| self.is_request_cancelled(id)))
         .then(|| TurnControl {
             key,
             backend: Arc::clone(&self.backend),
@@ -1295,7 +1291,7 @@ impl Agent {
         let cancel_on_admission = cancel_on_admission
             || request_id
                 .as_deref()
-                .is_some_and(|id| self.cancel_mark_active(id));
+                .is_some_and(|id| self.is_request_cancelled(id));
         let submit_directly = interrupted || cancel_on_admission;
         let durable = match (&self.turns, &request_id) {
             (Some(_), Some(_))
@@ -1350,7 +1346,7 @@ impl Agent {
                 let late_cancel = (!cancel_on_admission
                     && admitted_id
                         .as_deref()
-                        .is_some_and(|id| self.cancel_mark_active(id)))
+                        .is_some_and(|id| self.is_request_cancelled(id)))
                 .then(|| TurnControl {
                     key,
                     backend: Arc::clone(&self.backend),
