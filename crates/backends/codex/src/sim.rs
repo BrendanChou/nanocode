@@ -40,12 +40,20 @@ pub enum Mutation {
     SharedPrefixCacheKey,
     TurnEnvelopeDropped,
     UnpricedAsZero,
+    ResumedDeltaCleared,
+    FactsSessionIdUnrestored,
+    ResumedContinuationPolicyUnseeded,
+    ContinuationRestoredAfterImageRewrite,
+    TailSpliceDiscontinues,
+    LegacyRestoreSplicesLiveTools,
+    ChildInheritsParentSessionCacheKey,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 
 #[doc(hidden)]
 pub use crate::model::run::responses::prefix_key_for_sim;
+pub use crate::model::{BudgetPhase, persistent_budget_update};
 
 #[doc(hidden)]
 pub fn compaction_decision_for_sim(
@@ -76,7 +84,12 @@ pub fn compaction_state_for_sim(
         .collect();
     let placed = check_steers
         .iter()
-        .filter(|id| matches!(fold.steer(id), Some(crate::durability::SteerReceipt::Placed(_))))
+        .filter(|id| {
+            matches!(
+                fold.steer(id),
+                Some(crate::durability::SteerReceipt::Placed(_))
+            )
+        })
         .map(|id| (*id).to_owned())
         .collect();
     (open, unprepared, pending, placed, fold.history().len())

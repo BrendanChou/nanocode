@@ -199,7 +199,7 @@ pub struct ResponseHistory {
 
 struct HistorySegment {
     previous: Option<Arc<Self>>,
-    items: Arc<Vec<ResponseItem>>,
+    items: Box<[ResponseItem]>,
     len: usize,
     totals: std::sync::OnceLock<HistoryTotals>,
 }
@@ -275,11 +275,12 @@ impl ResponseHistory {
         if items.is_empty() {
             return Self::default();
         }
+        let items = items.into_boxed_slice();
         Self {
             head: Some(Arc::new(HistorySegment {
                 previous: None,
                 len: items.len(),
-                items: Arc::new(items),
+                items,
                 totals: std::sync::OnceLock::new(),
             })),
             tail: Arc::default(),
@@ -297,14 +298,32 @@ impl ResponseHistory {
         if items.is_empty() {
             return history;
         }
+        let items = items.into_boxed_slice();
         let previous_len = history.head.as_ref().map_or(0, |segment| segment.len);
         history.head = Some(Arc::new(HistorySegment {
             previous: history.head.take(),
             len: previous_len + items.len(),
-            items: Arc::new(items),
+            items,
             totals: std::sync::OnceLock::new(),
         }));
         history
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&ResponseItem> {
+        let committed_len = self.head.as_ref().map_or(0, |segment| segment.len);
+        if index >= committed_len {
+            return self.tail.get(index - committed_len);
+        }
+        let mut current = self.head.as_deref();
+        while let Some(segment) = current {
+            let previous_len = segment.previous.as_ref().map_or(0, |previous| previous.len);
+            if index >= previous_len {
+                return segment.items.get(index - previous_len);
+            }
+            current = segment.previous.as_deref();
+        }
+        None
     }
 
     #[must_use]
@@ -339,7 +358,11 @@ impl ResponseHistory {
         if self.tail.is_empty() {
             return;
         }
-        let items = std::mem::take(&mut self.tail);
+        let tail = std::mem::take(&mut self.tail);
+        let items = match Arc::try_unwrap(tail) {
+            Ok(vec) => vec.into_boxed_slice(),
+            Err(shared) => shared.as_slice().to_vec().into_boxed_slice(),
+        };
         let previous_len = self.head.as_ref().map_or(0, |segment| segment.len);
         self.head = Some(Arc::new(HistorySegment {
             previous: self.head.take(),
@@ -988,12 +1011,115 @@ fn top_level_tools(
         return None;
     };
     let mut tools = serde_json::to_value(tools).ok()?;
-    for tool in tools.as_array_mut()? {
-        if let Some(parameters) = tool.get_mut("parameters") {
-            *parameters = sorted(parameters.take());
+    if tool_schemas_canonicalized() {
+        for tool in tools.as_array_mut()? {
+            sort_tool_parameters(tool);
         }
     }
     to_raw_value(&tools).ok()
+}
+
+#[must_use]
+pub fn tool_schemas_canonicalized() -> bool {
+    !crate::sim::mutated(crate::sim::Mutation::UnsortedToolSchemaKeys)
+}
+
+#[must_use]
+pub fn canonicalize_json_value(value: serde_json::Value) -> serde_json::Value {
+    if !tool_schemas_canonicalized() {
+        return value;
+    }
+    sorted(value)
+}
+
+fn canonicalize_json_schema(schema: crate::responses::JsonSchema) -> crate::responses::JsonSchema {
+    crate::responses::JsonSchema::from(std::sync::Arc::new(sorted(schema.as_value().clone())))
+}
+
+#[must_use]
+pub fn canonicalize_tool_definition(tool: ToolDefinition) -> ToolDefinition {
+    if !tool_schemas_canonicalized() {
+        return tool;
+    }
+    match tool {
+        ToolDefinition::Function {
+            name,
+            description,
+            strict,
+            defer_loading,
+            asynchronous,
+            parameters,
+            output_schema,
+        } => ToolDefinition::Function {
+            name,
+            description,
+            strict,
+            defer_loading,
+            asynchronous,
+            parameters: canonicalize_json_schema(parameters),
+            output_schema: output_schema.map(canonicalize_json_schema),
+        },
+        ToolDefinition::ToolSearch {
+            execution,
+            description,
+            parameters,
+        } => ToolDefinition::ToolSearch {
+            execution,
+            description,
+            parameters: canonicalize_json_schema(parameters),
+        },
+        ToolDefinition::Namespace {
+            name,
+            description,
+            tools,
+        } => ToolDefinition::Namespace {
+            name,
+            description,
+            tools: tools
+                .into_iter()
+                .map(canonicalize_tool_definition)
+                .collect(),
+        },
+        other => other,
+    }
+}
+
+#[must_use]
+pub fn canonicalize_tool_definitions(tools: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
+    if !tool_schemas_canonicalized() {
+        return tools;
+    }
+    tools
+        .into_iter()
+        .map(canonicalize_tool_definition)
+        .collect()
+}
+
+fn canonicalize_strict_json_schema(
+    schema: &crate::responses::StrictJsonSchema,
+) -> Result<Box<RawValue>, serde_json::Error> {
+    if !tool_schemas_canonicalized() {
+        return to_raw_value(schema);
+    }
+    let mut value = serde_json::to_value(schema)?;
+    if let Some(inner) = value.get_mut("schema") {
+        *inner = sorted(inner.take());
+    }
+    to_raw_value(&value)
+}
+
+fn sort_tool_parameters(tool: &mut serde_json::Value) {
+    if let Some(parameters) = tool.get_mut("parameters") {
+        *parameters = sorted(parameters.take());
+    }
+    if let Some(nested) = tool
+        .get_mut("tools")
+        .and_then(serde_json::Value::as_array_mut)
+    {
+        for child in nested {
+            sort_tool_parameters(child);
+        }
+    }
 }
 
 fn has_direct_mode_tools(canonical: ResponsesInput<'_>) -> bool {
@@ -1056,6 +1182,10 @@ pub struct RenderTemplate {
     store: bool,
     max_output_tokens: Option<u64>,
     prompt_cache_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    prompt_cache_ttl: Option<crate::client::PromptCacheTtl>,
     verbosity: Option<String>,
     format: Option<Box<RawValue>>,
     service_tier: Option<String>,
@@ -1074,6 +1204,41 @@ impl RenderTemplate {
     #[must_use]
     pub fn prompt_cache_key(&self) -> &str {
         &self.prompt_cache_key
+    }
+
+    #[must_use]
+    pub const fn prompt_cache_retention(&self) -> Option<crate::client::PromptCacheRetention> {
+        self.prompt_cache_retention
+    }
+
+    #[must_use]
+    pub const fn prompt_cache_ttl(&self) -> Option<crate::client::PromptCacheTtl> {
+        self.prompt_cache_ttl
+    }
+
+    #[must_use]
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    #[must_use]
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    #[must_use]
+    pub fn reasoning_effort(&self) -> &str {
+        &self.reasoning_effort
+    }
+
+    #[must_use]
+    pub fn service_tier(&self) -> Option<&str> {
+        self.service_tier.as_deref()
+    }
+
+    #[must_use]
+    pub const fn reasoning_effort_updates(&self) -> bool {
+        self.reasoning_effort_updates
     }
 
     #[must_use]
@@ -1117,6 +1282,13 @@ impl RenderTemplate {
         );
         let reasoning_mode =
             retained.map_or(config.reasoning_mode, |retained| retained.reasoning_mode);
+        let prompt_cache_retention =
+            (!crate::sim::mutated(crate::sim::Mutation::PromptCacheRetentionDropped))
+                .then(|| config.effective_prompt_cache_retention(policy.model, &model))
+                .flatten();
+        let prompt_cache_ttl = (!crate::sim::mutated(crate::sim::Mutation::PromptCacheTtlDropped))
+            .then(|| config.effective_prompt_cache_ttl(policy.model, &model))
+            .flatten();
         Ok(Self {
             websocket: matches!(
                 policy.transport,
@@ -1142,11 +1314,13 @@ impl RenderTemplate {
             store: retained.map_or(config.store_responses, |retained| retained.store_responses),
             max_output_tokens: config.max_output_tokens,
             prompt_cache_key: profile.prompt_cache_key().to_owned(),
+            prompt_cache_retention,
+            prompt_cache_ttl,
             verbosity: policy.model.supports_verbosity().then(|| "low".to_owned()),
             format: config
                 .strict_json_schema
                 .as_ref()
-                .map(to_raw_value)
+                .map(canonicalize_strict_json_schema)
                 .transpose()?,
             service_tier: policy
                 .service_tier
@@ -1232,6 +1406,11 @@ pub(crate) struct ResponseCreate<'a> {
 }
 
 #[derive(Serialize)]
+struct PromptCacheOptionsWire {
+    ttl: crate::client::PromptCacheTtl,
+}
+
+#[derive(Serialize)]
 struct WireCreate<'a> {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     kind: Option<&'static str>,
@@ -1250,6 +1429,10 @@ struct WireCreate<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<u64>,
     prompt_cache_key: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_retention: Option<crate::client::PromptCacheRetention>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    prompt_cache_options: Option<PromptCacheOptionsWire>,
     #[serde(skip_serializing_if = "Option::is_none")]
     text: Option<TextControls<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1290,6 +1473,10 @@ impl Serialize for ResponseCreate<'_> {
             include: ["reasoning.encrypted_content"],
             max_output_tokens: template.max_output_tokens,
             prompt_cache_key: &template.prompt_cache_key,
+            prompt_cache_retention: template.prompt_cache_retention,
+            prompt_cache_options: template
+                .prompt_cache_ttl
+                .map(|ttl| PromptCacheOptionsWire { ttl }),
             text: TextControls {
                 verbosity: template.verbosity.as_deref(),
                 format: template.format.as_deref(),

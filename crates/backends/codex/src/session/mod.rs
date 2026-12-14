@@ -169,6 +169,7 @@ impl CommittedSession {
             service_tier: Some(self.service_tier),
             reasoning_mode: Some(self.reasoning_mode),
             continuation: None,
+            continuation_policy: None,
         }
     }
 }
@@ -216,6 +217,9 @@ pub struct SessionSnapshot {
 
     #[serde(skip)]
     continuation: Option<(String, usize)>,
+
+    #[serde(skip)]
+    continuation_policy: Option<crate::model::run::ContinuationPolicy>,
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
@@ -397,11 +401,20 @@ impl SessionSnapshot {
             service_tier: settings.map(|settings| settings.service_tier),
             reasoning_mode: settings.map(|settings| settings.reasoning_mode),
             continuation: None,
+            continuation_policy: None,
         }
     }
 
     pub(crate) fn continuing(mut self, continuation: Option<(String, usize)>) -> Self {
         self.continuation = continuation;
+        self
+    }
+
+    pub(crate) const fn with_continuation_policy(
+        mut self,
+        continuation_policy: Option<crate::model::run::ContinuationPolicy>,
+    ) -> Self {
+        self.continuation_policy = continuation_policy;
         self
     }
 
@@ -591,37 +604,36 @@ impl SessionSnapshot {
                 "request prefix does not match the supported model contract".to_owned(),
             ));
         }
-        let mut history = self.history.iter().cloned().collect::<Vec<_>>();
-        self.reasoning.validate(&history)?;
+        self.reasoning.validate_history(&self.history)?;
         let lineage_id = Arc::<str>::from(self.lineage_id);
         let prompt_cache_key = Arc::<str>::from(self.prompt_cache_key);
-        let checkpoint = self
-            .request_prefix
-            .map(|request_prefix| {
-                let mut checkpoint = ModelCheckpoint::resume(
+        let (checkpoint, history) = match self.request_prefix {
+            Some(request_prefix) => {
+                let mut checkpoint = ModelCheckpoint::resume_history(
                     self.workspace.clone(),
                     Arc::clone(&lineage_id),
                     request_prefix,
                     Arc::clone(&prompt_cache_key),
                     self.canonical_context.clone(),
-                    // The exact checkpoint owns the history; the history-only
-                    // resume below reads it only when there is no checkpoint.
-                    std::mem::take(&mut history),
-                    Some(self.history.clone()),
+                    self.history,
                     self.client_authored.clone(),
                     None,
                     self.context_snapshot.clone(),
+                    self.continuation
+                        .as_ref()
+                        .map(|(previous_response_id, delta_start)| {
+                            (previous_response_id.as_str(), *delta_start)
+                        }),
+                    self.continuation_policy,
                 )?;
                 checkpoint.restore_reasoning(self.reasoning.clone());
                 if let Some(usage) = self.context_usage.as_ref() {
                     checkpoint.restore_context_usage(usage);
                 }
-                if let Some((previous_response_id, delta_start)) = &self.continuation {
-                    checkpoint.restore_continuation(previous_response_id, *delta_start)?;
-                }
-                Ok::<_, NanocodeError>(checkpoint)
-            })
-            .transpose()?;
+                (Some(checkpoint), Vec::new())
+            }
+            None => (None, self.history.iter().cloned().collect::<Vec<_>>()),
+        };
         Ok(SessionResume {
             model,
             lineage_id,

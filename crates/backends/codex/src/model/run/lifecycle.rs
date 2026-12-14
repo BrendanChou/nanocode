@@ -181,12 +181,16 @@ impl ModelRun {
                     detail: "mid-turn compaction is missing its context snapshot",
                 })?;
                 let canonical_context = snapshot.full_item();
+                let budget = self.turn_budget(conversation, BudgetPhase::Compact)?;
                 conversation.install_mid_turn_compaction(
                     item,
                     developer_context(&self.config, self.thinking, has_subagents),
                     canonical_context,
                     factory.profile().prefix(),
                 );
+                if let Some(item) = budget {
+                    conversation.append([item]);
+                }
             }
         }
         super::facts::fact_compaction(

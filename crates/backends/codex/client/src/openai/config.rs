@@ -68,6 +68,42 @@ impl CyberAccessProgram {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PromptCacheRetention {
+    #[serde(rename = "in-memory")]
+    InMemory,
+    #[serde(rename = "24h")]
+    Extended24h,
+}
+
+impl PromptCacheRetention {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InMemory => "in-memory",
+            Self::Extended24h => "24h",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum PromptCacheTtl {
+    #[serde(rename = "30m")]
+    ThirtyMinutes,
+    #[serde(rename = "12h")]
+    TwelveHours,
+}
+
+impl PromptCacheTtl {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ThirtyMinutes => "30m",
+            Self::TwelveHours => "12h",
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct ModelConfig {
     pub model: Model,
@@ -138,6 +174,10 @@ pub struct ModelConfig {
     pub store_responses: bool,
 
     pub strict_json_schema: Option<StrictJsonSchema>,
+
+    pub prompt_cache_retention: Option<PromptCacheRetention>,
+
+    pub prompt_cache_ttl: Option<PromptCacheTtl>,
 
     pub websocket_url: String,
 
@@ -442,6 +482,8 @@ impl ModelConfig {
             responses_history: ResponsesHistory::default(),
             store_responses: false,
             strict_json_schema: None,
+            prompt_cache_retention: None,
+            prompt_cache_ttl: None,
             websocket_url: "wss://api.openai.com/v1/responses".to_owned(),
             api_base_url: "https://api.openai.com/v1".to_owned(),
             host_transport: None,
@@ -454,6 +496,58 @@ impl ModelConfig {
             model_cyber_access_programs: Vec::new(),
             additional_instructions: None,
         }
+    }
+
+    pub(crate) fn effective_prompt_cache_retention(
+        &self,
+        model: Model,
+        wire_model: &str,
+    ) -> Option<PromptCacheRetention> {
+        let retention = self.prompt_cache_retention?;
+        if self.auth.mode() == crate::client::OpenAiAuthMode::ChatGpt {
+            return None;
+        }
+        if crate::client::transport::anthropic::is_anthropic_model(model.as_str())
+            || crate::client::transport::anthropic::is_anthropic_model(wire_model)
+        {
+            return None;
+        }
+        if let Some(chat) = self.chat_gateway.as_deref()
+            && !chat.supports_prompt_cache_retention()
+        {
+            return None;
+        }
+        if let Some(gateway) = self.responses_gateway.as_deref()
+            && !gateway.supports_prompt_cache_retention()
+        {
+            return None;
+        }
+        Some(retention)
+    }
+
+    pub(crate) fn effective_prompt_cache_ttl(
+        &self,
+        model: Model,
+        wire_model: &str,
+    ) -> Option<PromptCacheTtl> {
+        let ttl = self.prompt_cache_ttl?;
+        if self.auth.mode() == crate::client::OpenAiAuthMode::ChatGpt {
+            return None;
+        }
+        if crate::client::transport::anthropic::is_anthropic_model(model.as_str())
+            || crate::client::transport::anthropic::is_anthropic_model(wire_model)
+        {
+            return None;
+        }
+        if self.chat_gateway.is_some() {
+            return None;
+        }
+        if let Some(gateway) = self.responses_gateway.as_deref()
+            && !gateway.supports_prompt_cache_retention()
+        {
+            return None;
+        }
+        Some(ttl)
     }
 }
 

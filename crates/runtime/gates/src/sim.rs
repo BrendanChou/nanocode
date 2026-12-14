@@ -59,11 +59,13 @@ pub enum Mutation {
     ExecNamedCell,
     HarnessDeduplicated,
     CellSlotsReadEach,
+    CellPrefixRewritten,
     ReplyWhenOpen,
+    CompactionContextNoticeDropped,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 53] = [
+    pub const ALL: [Self; 55] = [
         Self::None,
         Self::ReplyBeforeGate,
         Self::RedispatchOnResume,
@@ -116,7 +118,9 @@ impl Mutation {
         Self::ExecNamedCell,
         Self::HarnessDeduplicated,
         Self::CellSlotsReadEach,
+        Self::CellPrefixRewritten,
         Self::ReplyWhenOpen,
+        Self::CompactionContextNoticeDropped,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -172,8 +176,10 @@ impl Mutation {
             Self::TurnCostUnread => "gates_turn_cost_unread",
             Self::ExecNamedCell => "gates_exec_named_cell",
             Self::HarnessDeduplicated => "gates_harness_deduplicated",
+            Self::CellPrefixRewritten => "rewrites_journal",
             Self::CellSlotsReadEach => "gates_cell_slots_read_each",
             Self::ReplyWhenOpen => "gates_reply_when_open",
+            Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
         }
     }
 }

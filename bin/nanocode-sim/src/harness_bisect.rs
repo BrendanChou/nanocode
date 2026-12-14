@@ -33,6 +33,8 @@ pub enum HarnessBisectMutation {
     StringifyImageAsText,
     RefusalSurfaceDrift,
     EarlyStopWithoutTool,
+    ResetPersistentBudget,
+    AllowUltraForPersistent,
 }
 
 impl HarnessBisectMutation {
@@ -42,6 +44,8 @@ impl HarnessBisectMutation {
         Self::StringifyImageAsText,
         Self::RefusalSurfaceDrift,
         Self::EarlyStopWithoutTool,
+        Self::ResetPersistentBudget,
+        Self::AllowUltraForPersistent,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -52,6 +56,8 @@ impl HarnessBisectMutation {
             "stringify_image_as_text" => Some(Self::StringifyImageAsText),
             "refusal_surface_drift" => Some(Self::RefusalSurfaceDrift),
             "early_stop_without_tool" => Some(Self::EarlyStopWithoutTool),
+            "reset_persistent_budget" => Some(Self::ResetPersistentBudget),
+            "allow_ultra_for_persistent" => Some(Self::AllowUltraForPersistent),
             _ => None,
         }
     }
@@ -64,6 +70,8 @@ impl HarnessBisectMutation {
             Self::StringifyImageAsText => "stringify_image_as_text",
             Self::RefusalSurfaceDrift => "refusal_surface_drift",
             Self::EarlyStopWithoutTool => "early_stop_without_tool",
+            Self::ResetPersistentBudget => "reset_persistent_budget",
+            Self::AllowUltraForPersistent => "allow_ultra_for_persistent",
         }
     }
 
@@ -275,6 +283,121 @@ fn check_thinking_propagation(
         }
         stats.thinking_checks += 1;
         *digest = fnv(*digest, wire.to_string().as_bytes());
+    }
+    Ok(())
+}
+
+fn check_persistent_budget(seed: u64, mutation: HarnessBisectMutation) -> Result<(), String> {
+    use nanocode_backend_codex::sim::{BudgetPhase, persistent_budget_update};
+    use std::time::{Duration, UNIX_EPOCH};
+
+    let budget = ModelConfig::persistent_turn_budget(Model::Astra63)
+        .ok_or("Astra 6.3 lost its persistent budget")?;
+    let refresh = u64::from(
+        budget
+            .effective_refresh_interval_seconds()
+            .ok_or("Astra 6.3 lost its budget refresh")?,
+    );
+    let start = UNIX_EPOCH + Duration::from_secs(seed % u64::from(u32::MAX));
+    let update = |history: &[ResponseItem], phase, elapsed, active| {
+        persistent_budget_update(
+            budget,
+            active,
+            history.iter(),
+            phase,
+            start + Duration::from_secs(elapsed),
+        )
+        .map_err(|error| error.to_string())
+    };
+    let other = ResponseItem::message(
+        MessageRole::Developer,
+        [ContentItem::input_text(
+            "<developer_instructions>Other instructions</developer_instructions>",
+        )],
+    );
+    let first = update(&[], BudgetPhase::Start, 0, true)?.ok_or("no initial persistent budget")?;
+    let encoded = serde_json::to_vec(&first).map_err(|error| error.to_string())?;
+    let restored = serde_json::from_slice(&encoded).map_err(|error| error.to_string())?;
+    let ResponseItem::Message { content, .. } = &first else {
+        return Err("the persistent budget must be a developer message".into());
+    };
+    let [ContentItem::InputText { text }] = content.as_slice() else {
+        return Err("expected a single budget text block".into());
+    };
+    let changed =
+        |text| ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)]);
+    let legacy = changed(text.replace(&budget.instructions, "earlier instructions"));
+    if update(&[legacy], BudgetPhase::Continue, refresh - 1, true)?.is_some() {
+        return Err("a change to the instructions reset the deadline".into());
+    }
+    let malformed = changed(text.replace(" UTC", " invalid"));
+    if update(&[malformed], BudgetPhase::Continue, 0, true).is_ok() {
+        return Err("an invalid stored deadline was silently replaced".into());
+    }
+    let history = [restored, other];
+    if update(&history, BudgetPhase::Continue, refresh - 1, true)?.is_some() {
+        return Err("a resumed request renewed its deadline early".into());
+    }
+    let source = if mutation == HarnessBisectMutation::ResetPersistentBudget {
+        &[][..]
+    } else {
+        history.as_slice()
+    };
+    let compacted = update(source, BudgetPhase::Compact, refresh - 1, true)?
+        .ok_or("compaction dropped the persistent budget")?;
+    if serde_json::to_vec(&compacted).map_err(|error| error.to_string())? != encoded {
+        return Err("compaction after resume reset the persistent deadline".into());
+    }
+    let renewal = update(&[compacted], BudgetPhase::Continue, refresh, true)?
+        .ok_or("missed the first persistent renewal")?;
+    let renewed = [first, renewal];
+    let compacted = update(&renewed, BudgetPhase::Compact, refresh + 1, true)?;
+    let expected = update(&[], BudgetPhase::Start, refresh, true)?;
+    if serde_json::to_value(compacted).map_err(|error| error.to_string())?
+        != serde_json::to_value(expected).map_err(|error| error.to_string())?
+    {
+        return Err("compaction lost the renewed persistent deadline".into());
+    }
+    let removed = update(&renewed, BudgetPhase::Continue, refresh + 1, false)?
+        .ok_or("switching out of persistent mode kept the previous budget")?;
+    if update(&[removed], BudgetPhase::Continue, refresh + 2, false)?.is_some() {
+        return Err("persistent removal was not idempotent".into());
+    }
+    Ok(())
+}
+
+fn check_persistent_policy(mutation: HarnessBisectMutation) -> Result<(), String> {
+    use nanocode_subagents::SpawnPolicy;
+    let policy = SpawnPolicy {
+        max_thinking: Some(Thinking::Persistent),
+        ..SpawnPolicy::default()
+    };
+    let mut offered = policy.offered_thinking();
+    if mutation == HarnessBisectMutation::AllowUltraForPersistent {
+        offered.push(Thinking::Ultra);
+    }
+    for thinking in Thinking::ALL {
+        let expected = !matches!(thinking, Thinking::None | Thinking::Ultra);
+        if offered.contains(&thinking) != expected
+            || policy.admit_thinking(thinking).is_ok() != expected
+        {
+            return Err(format!(
+                "persistent subagent policy misclassified {thinking}"
+            ));
+        }
+    }
+    for (mode, other) in [
+        (Thinking::Ultra, Thinking::Persistent),
+        (Thinking::Persistent, Thinking::Ultra),
+    ] {
+        let only = SpawnPolicy {
+            min_thinking: Some(mode),
+            max_thinking: Some(mode),
+            ..SpawnPolicy::default()
+        };
+        if only.offered_thinking() != [mode] || only.admit_thinking(other).is_ok() {
+            return Err(format!("{mode} and {other} are distinct opt-ins"));
+        }
     }
     Ok(())
 }
@@ -701,6 +824,8 @@ fn run_seed_inner(seed: u64, mutation: HarnessBisectMutation) -> Outcome {
     let mut digest = fnv(FNV_OFFSET, &seed.to_le_bytes());
 
     let wrong = check_thinking_propagation(seed, mutation, &mut stats, &mut digest)
+        .and_then(|()| check_persistent_budget(seed, mutation))
+        .and_then(|()| check_persistent_policy(mutation))
         .and_then(|()| {
             check_append_only_cache_prefix(seed, &mut rng, mutation, &mut stats, &mut digest)
         })

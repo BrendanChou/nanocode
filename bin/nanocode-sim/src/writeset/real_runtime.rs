@@ -122,6 +122,7 @@ pub enum Mutation {
     ResumeEstimatesContext,
     ResumeForgetsUsage,
     ResumeDropsUsage,
+    ResumeDropsRevision,
     JournalOnStore,
     ReconcileIgnored,
     FinalAnswerAsked,
@@ -133,7 +134,7 @@ pub enum Mutation {
     ClaudePromptTwice,
 }
 
-pub const ALL: [Mutation; 22] = [
+pub const ALL: [Mutation; 23] = [
     Mutation::ReplyBeforeGate,
     Mutation::RedispatchOnResume,
     Mutation::RecoverSkipped,
@@ -147,6 +148,7 @@ pub const ALL: [Mutation; 22] = [
     Mutation::ResumeEstimatesContext,
     Mutation::ResumeForgetsUsage,
     Mutation::ResumeDropsUsage,
+    Mutation::ResumeDropsRevision,
     Mutation::JournalOnStore,
     Mutation::ReconcileIgnored,
     Mutation::FinalAnswerAsked,
@@ -166,6 +168,7 @@ impl Mutation {
             Self::ResumeEstimatesContext => "runtime_resume_estimates_context",
             Self::ResumeForgetsUsage => "runtime_resume_forgets_usage",
             Self::ResumeDropsUsage => "runtime_resume_drops_usage",
+            Self::ResumeDropsRevision => "runtime_resume_drops_revision",
             Self::JournalOnStore => "runtime_journal_on_store",
             Self::ReconcileIgnored => "runtime_reconcile_ignored",
             Self::FinalAnswerAsked => "runtime_final_answer_asked",
@@ -197,6 +200,7 @@ impl Mutation {
             Self::FoldResumeReadmits
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
+            | Self::ResumeDropsRevision
             | Self::FinalAnswerAsked => Invariant::D5,
             Self::CompactionIgnored | Self::CompactionFlushed | Self::AckSkipped => Invariant::D7,
             Self::SeenUnaged => Invariant::D8,
@@ -226,6 +230,7 @@ impl Mutation {
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
+            | Self::ResumeDropsRevision
             | Self::JournalOnStore
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
@@ -244,6 +249,7 @@ impl Mutation {
             Self::ResumeEstimatesContext => nanocode::claude::sim::Mutation::ResumeEstimatesContext,
             Self::ResumeForgetsUsage => nanocode::claude::sim::Mutation::ResumeForgetsUsage,
             Self::ResumeDropsUsage => nanocode::claude::sim::Mutation::ResumeDropsUsage,
+            Self::ResumeDropsRevision => nanocode::claude::sim::Mutation::ResumeDropsRevision,
             Self::ReconcileIgnored => nanocode::claude::sim::Mutation::FactsReconcileIgnored,
             Self::FinalAnswerAsked => nanocode::claude::sim::Mutation::FinalAnswerAsked,
             Self::ClaudePromptTwice => nanocode::claude::sim::Mutation::FactsAdmittedStale,
@@ -281,6 +287,7 @@ impl Mutation {
             | Self::ResumeEstimatesContext
             | Self::ResumeForgetsUsage
             | Self::ResumeDropsUsage
+            | Self::ResumeDropsRevision
             | Self::ReconcileIgnored
             | Self::FinalAnswerAsked
             | Self::GeminiPromptOpens
@@ -347,6 +354,7 @@ struct Shared {
     compact: Option<(u64, u64)>,
     compactions: AtomicU64,
     writes: AtomicU64,
+    wrong_revision: Atom<Option<(u64, Option<u64>)>>,
 }
 
 impl Shared {
@@ -706,6 +714,12 @@ fn catalog(shared: Arc<Shared>, gate: Option<Arc<GateEffects>>) -> ClaudeTools {
         async move {
             let field = |key: &str| input.get(key).and_then(Value::as_u64).unwrap_or(u64::MAX);
             let key = (field("turn"), field("round"));
+            let turn = shared.turn.load(Ordering::Acquire);
+            if invocation.instruction_revision != Some(turn + 1) {
+                shared
+                    .wrong_revision
+                    .set(Some((turn, invocation.instruction_revision)));
+            }
             let text = format!("ran {}.{}", key.0, key.1);
             shared
                 .runs
@@ -724,7 +738,7 @@ fn catalog(shared: Arc<Shared>, gate: Option<Arc<GateEffects>>) -> ClaudeTools {
 fn submission(turn: u64) -> Submission {
     Submission {
         request_id: request_id(turn),
-        prompt: nanocode::backend::Prompt::new(prompt(turn)),
+        prompt: nanocode::backend::Prompt::new(prompt(turn)).with_instruction_revision(turn + 1),
         hand: None,
         metadata: serde_json::value::to_raw_value(&json!({})).expect("json"),
     }
@@ -766,7 +780,8 @@ async fn session(
         let before = store.inner.meter().appends;
         shared.turn.store(turn, Ordering::Release);
         let id = request_id(turn);
-        match log.submit(&submission(turn)).await {
+        let submitted = submission(turn);
+        match log.submit(&submitted).await {
             Ok(Submitted::Accepted { .. }) => {}
             Ok(Submitted::Existing(record)) => {
                 existing.insert(turn, record.state);
@@ -787,7 +802,7 @@ async fn session(
                 .map_err(|error| format!("acknowledge turn {turn}: {error}"))?;
         }
         let result = agent
-            .prompt(PromptRequest::new(prompt(turn)).request_id(&id))
+            .prompt(PromptRequest::new(submitted.prompt).request_id(&id))
             .await
             .map_err(|error| format!("prompt turn {turn}: {error}"))?
             .result()
@@ -1005,6 +1020,16 @@ fn judge_results(run: &mut Run, gates: &[Vec<u8>], rounds: &[u64]) {
 }
 
 fn judge_writes(run: &mut Run, what: &str, shared: &Shared) {
+    run.checked(Invariant::D5);
+    if let Some((turn, revision)) = *shared.wrong_revision.get() {
+        run.fail(
+            Invariant::D5,
+            format!(
+                "runtime: {what} passed revision {revision:?} to turn {turn}'s tool, expected {}",
+                turn + 1
+            ),
+        );
+    }
     run.checked(Invariant::D6);
     let writes = shared.writes.load(Ordering::Acquire);
     if writes > 0 {

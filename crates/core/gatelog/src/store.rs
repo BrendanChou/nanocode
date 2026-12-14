@@ -181,8 +181,16 @@ pub trait LiveSink: MaybeSend {
         Ok(())
     }
 
+    fn wants_chunks(&self) -> bool {
+        false
+    }
+
     fn chunk(&mut self, _key: ChunkKey, _body: &[u8]) -> Result<(), StoreError> {
         Ok(())
+    }
+
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        self.chunk(key, &body)
     }
 
     fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
@@ -192,6 +200,10 @@ pub trait LiveSink: MaybeSend {
 
 pub trait ChunkSink: MaybeSend {
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError>;
+
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        self.chunk(key, &body)
+    }
 }
 
 pub trait SnapshotSink: MaybeSend {
@@ -518,6 +530,18 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
+    fn put_cells_many<'a>(
+        &'a self,
+        entries: &'a [(&'a Session, &'a [u8])],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        Box::pin(async move {
+            for (session, body) in entries {
+                self.put_cells(session, body).await?;
+            }
+            Ok(())
+        })
+    }
+
     fn cells<'a>(
         &'a self,
         _session: &'a Session,
@@ -625,9 +649,20 @@ pub trait GateStore: MaybeSend + MaybeSync {
                     self.sink.template(digest, body)
                 }
 
+                fn wants_chunks(&self) -> bool {
+                    self.sink.wants_chunks()
+                }
+
                 fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
                     if key.seq > self.after {
                         self.sink.chunk(key, body)?;
+                    }
+                    Ok(())
+                }
+
+                fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+                    if key.seq > self.after {
+                        self.sink.chunk_owned(key, body)?;
                     }
                     Ok(())
                 }
@@ -732,14 +767,24 @@ impl LiveSink for Until<'_> {
         self.sink.template(digest, body)
     }
 
+    fn wants_chunks(&self) -> bool {
+        self.sink.wants_chunks()
+    }
+
     fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
         if key.seq > self.until {
             return Ok(());
         }
         self.sink.chunk(key, body)
     }
-}
 
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        if key.seq > self.until {
+            return Ok(());
+        }
+        self.sink.chunk_owned(key, body)
+    }
+}
 
 /// Zero-DB-overhead wrapper around any `GateStore` that records sessions with newly committed
 /// gates in an in-memory dirty set (~50 ns per append, 0 extra SQL/WAL/indexes) so an async
@@ -858,6 +903,13 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
         body: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         self.inner.put_cells(session, body)
+    }
+
+    fn put_cells_many<'a>(
+        &'a self,
+        entries: &'a [(&'a Session, &'a [u8])],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
+        self.inner.put_cells_many(entries)
     }
 
     fn cells<'a>(

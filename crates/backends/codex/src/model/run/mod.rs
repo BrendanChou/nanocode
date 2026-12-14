@@ -14,6 +14,7 @@ use continuation::ExecutionPhase;
 use images::*;
 use lifecycle::*;
 use responses::*;
+pub(crate) use state::ContinuationPolicy;
 use state::*;
 use tool_calls::*;
 
@@ -56,10 +57,10 @@ use super::{
     context::{ContextBaseline, ContextSnapshot, ContextState},
     display_endpoint, elapsed_ns,
     input::{
-        context_notice, custom_tool_notification, custom_tool_output, developer_context,
-        empty_response, function_tool_output, host_context, persistent_budget_update,
-        persistent_mode_instructions, persistent_mode_update, prompt_messages, task_input,
-        tool_search_output, turn_aborted,
+        BudgetPhase, context_notice, custom_tool_notification, custom_tool_output,
+        developer_context, empty_response, function_tool_output, host_context,
+        persistent_budget_update, persistent_mode_instructions, persistent_mode_update,
+        prompt_messages, task_input, tool_search_output, turn_aborted,
     },
     terminal_payload,
 };
@@ -230,17 +231,6 @@ impl ModelCheckpoint {
         self.conversation.reasoning = reasoning;
     }
 
-    pub(crate) fn restore_continuation(
-        &mut self,
-        previous_response_id: &str,
-        delta_start: usize,
-    ) -> Result<()> {
-        self.conversation
-            .managed
-            .resume_continuation(previous_response_id, delta_start)
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))
-    }
-
     pub(crate) fn context_usage(&self) -> crate::session::ContextUsage {
         let (usage, server_reasoning_included) = self.conversation.managed.context_usage();
         crate::session::ContextUsage {
@@ -281,10 +271,58 @@ impl ModelCheckpoint {
         client_authored: std::collections::BTreeSet<String>,
         global_instructions: Option<Arc<str>>,
         context_baseline: Option<ContextBaseline>,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
     ) -> Result<Self> {
         let context_baseline =
             context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct(&history));
-        let mut conversation = ConversationState::resume(canonical_context, history, loaded)?;
+        let mut conversation = ConversationState::resume(
+            canonical_context,
+            history,
+            loaded,
+            continuation,
+            continuation_policy,
+        )?;
+        conversation
+            .managed
+            .restore_client_authored(client_authored);
+        Ok(Self {
+            workspace,
+            provider_session_id,
+            conversation,
+            request_prefix,
+            prompt_cache_key,
+            preserve_inherited_delta: false,
+            global_instructions,
+            context_baseline,
+        })
+    }
+
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "checkpoint restoration keeps each retained boundary explicit"
+    )]
+    pub(crate) fn resume_history(
+        workspace: String,
+        provider_session_id: Arc<str>,
+        request_prefix: Arc<[ResponseItem]>,
+        prompt_cache_key: Arc<str>,
+        canonical_context: ResponseItem,
+        loaded: ResponseHistory,
+        client_authored: std::collections::BTreeSet<String>,
+        global_instructions: Option<Arc<str>>,
+        context_baseline: Option<ContextBaseline>,
+        continuation: Option<(&str, usize)>,
+        continuation_policy: Option<ContinuationPolicy>,
+    ) -> Result<Self> {
+        let context_baseline =
+            context_baseline.unwrap_or_else(|| ContextBaseline::reconstruct_iter(&loaded));
+        let mut conversation = ConversationState::resume_history(
+            canonical_context,
+            loaded,
+            continuation,
+            continuation_policy,
+        )?;
         conversation
             .managed
             .restore_client_authored(client_authored);
@@ -795,14 +833,22 @@ fn code_only_checkpoint(mut checkpoint: ModelCheckpoint, runtime: &ToolRuntime) 
     checkpoint
 }
 
-fn clear_code_only_schemas(history: &mut [ResponseItem]) {
+fn clear_code_only_schemas(history: &mut [ResponseItem]) -> bool {
+    let mut changed = false;
     for item in history {
         match item {
-            ResponseItem::ToolSearchOutput { tools, .. } => tools.clear(),
-            ResponseItem::AdditionalTools { tools, .. } => tools.clear(),
+            ResponseItem::ToolSearchOutput { tools, .. } if !tools.is_empty() => {
+                tools.clear();
+                changed = true;
+            }
+            ResponseItem::AdditionalTools { tools, .. } if !tools.is_empty() => {
+                tools.clear();
+                changed = true;
+            }
             _ => {}
         }
     }
+    changed
 }
 
 pub(crate) fn prepare_checkpoint(
@@ -843,7 +889,17 @@ pub(crate) fn prepare_resumed_checkpoint(
 
     if !config.store_responses {
         checkpoint.conversation.reset_for_full_request();
+        checkpoint.preserve_inherited_delta = false;
     }
+    checkpoint.preserve_inherited_delta =
+        !crate::sim::mutated(crate::sim::Mutation::ResumedDeltaCleared)
+            && checkpoint
+                .conversation
+                .managed
+                .previous_response_id()
+                .is_some()
+            && checkpoint.conversation.managed.delta_start()
+                < checkpoint.conversation.managed.history().len();
     checkpoint.global_instructions = context_source
         .global_instructions()
         .or(checkpoint.global_instructions);
@@ -926,6 +982,8 @@ pub(crate) fn prepare_history_checkpoint(
         client_authored,
         context_source.global_instructions(),
         context_baseline,
+        None,
+        None,
     )?;
     checkpoint.restore_reasoning(reasoning);
     let checkpoint = code_only_checkpoint(checkpoint, &runtime);

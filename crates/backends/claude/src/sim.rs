@@ -39,6 +39,7 @@ pub enum Mutation {
     TokensAnchorUnrestored,
     ResumeForgetsUsage,
     ResumeDropsUsage,
+    ResumeDropsRevision,
     FactsSteerUnwritten,
     FactsSteerFoldIgnored,
     FactsPlacedSteerCarried,
@@ -88,6 +89,22 @@ pub enum Mutation {
     CompactionUnrendered,
     SubagentInheritsFastMode,
     SubagentInheritsOneHourCache,
+    FoldedCacheTtlDropped,
+    FoldedRequestedAtDropped,
+    FoldedPrefixDropped,
+    FoldedDateStrictTtlMatch,
+    BuildMismatchDropsPrefix,
+    DynamicToolsMutateTemplate,
+    CodeOnlyRebindMutatesTemplate,
+    ForkDropsOneHourCache,
+    MessageThreadNotRestored,
+    TurnThinkingStrippedByMidTurnUser,
+    OpenAiForkChangesCacheKey,
+    CompactionDropsEffortUpdates,
+    CompactionRewritesCachedMedia,
+    ToolSchemaKeysUncanonicalized,
+    BlobImageSizeUsesUrlLen,
+    SubscriptionDropsDefaultOneHourCache,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
@@ -132,7 +149,12 @@ pub fn claude_compaction_steers_for_sim(
     let pending = fold.pending_steers();
     let placed = check_steers
         .iter()
-        .filter(|id| matches!(fold.steer(id), Some(crate::durability::fold::SteerReceipt::Placed(_))))
+        .filter(|id| {
+            matches!(
+                fold.steer(id),
+                Some(crate::durability::fold::SteerReceipt::Placed(_))
+            )
+        })
         .map(|id| (*id).to_owned())
         .collect();
     (pending, placed, fold.messages_len())

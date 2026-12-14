@@ -43,6 +43,7 @@ pub enum Mutation {
     FactsSpawnIdsRandom,
     FactsSpawnsUnread,
     FactsListingResumes,
+    FactsReopenByNumber,
     FactsTreeUnreopened,
     FactsRemoteCallsUnread,
     FactsRemoteCallsUnlogged,
@@ -66,10 +67,12 @@ pub enum Mutation {
     WaitReadsOmittedCarrier,
     WaitDropsUnread,
     FactsCompactionReadAsModelOut,
+    SubagentIdBeforePreamble,
+    PlainFinalMessageRejected,
 }
 
 impl Mutation {
-    pub const ALL: [Self; 63] = [
+    pub const ALL: [Self; 66] = [
         Self::None,
         Self::WaitRepeatsIds,
         Self::WaitRepeatsUnread,
@@ -110,6 +113,7 @@ impl Mutation {
         Self::FactsSpawnIdsRandom,
         Self::FactsSpawnsUnread,
         Self::FactsListingResumes,
+        Self::FactsReopenByNumber,
         Self::FactsTreeUnreopened,
         Self::FactsRemoteCallsUnread,
         Self::FactsRemoteCallsUnlogged,
@@ -133,6 +137,8 @@ impl Mutation {
         Self::WaitReadsOmittedCarrier,
         Self::WaitDropsUnread,
         Self::FactsCompactionReadAsModelOut,
+        Self::SubagentIdBeforePreamble,
+        Self::PlainFinalMessageRejected,
     ];
 
     pub const fn name(self) -> &'static str {
@@ -177,6 +183,7 @@ impl Mutation {
             Self::FactsSpawnIdsRandom => "subagents_facts_spawn_ids_random",
             Self::FactsSpawnsUnread => "subagents_facts_spawns_unread",
             Self::FactsListingResumes => "subagents_facts_listing_resumes",
+            Self::FactsReopenByNumber => "subagents_facts_reopen_by_number",
             Self::FactsTreeUnreopened => "subagents_facts_tree_unreopened",
             Self::FactsRemoteCallsUnread => "subagents_facts_remote_calls_unread",
             Self::FactsRemoteCallsUnlogged => "subagents_facts_remote_calls_unlogged",
@@ -200,6 +207,8 @@ impl Mutation {
             Self::WaitReadsOmittedCarrier => "subagents_wait_reads_omitted_carrier",
             Self::WaitDropsUnread => "subagents_wait_drops_unread",
             Self::FactsCompactionReadAsModelOut => "subagents_facts_compaction_read_as_model_out",
+            Self::SubagentIdBeforePreamble => "subagents_id_before_preamble",
+            Self::PlainFinalMessageRejected => "subagents_plain_final_message_rejected",
         }
     }
 }

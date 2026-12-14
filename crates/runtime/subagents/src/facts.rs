@@ -836,11 +836,22 @@ pub async fn rebuild(
     root: &str,
     cuts: bool,
 ) -> Result<Tree, StoreError> {
+    rebuild_for(logs, calls, probe, root, cuts, None).await
+}
+
+pub(crate) async fn rebuild_for(
+    logs: &dyn FactLogs,
+    calls: &dyn Calls,
+    probe: Option<&dyn Probe>,
+    root: &str,
+    cuts: bool,
+    moved: Option<&BTreeMap<AgentId, String>>,
+) -> Result<Tree, StoreError> {
     let mut tree = Tree::default();
     let mut parents = vec![root.to_owned()];
     while let Some(parent) = parents.pop() {
         let session = session_of(logs, calls, probe, &parent, &mut tree).await?;
-        for (call, input) in session.sends {
+        for (call, input) in session.sends.into_iter().filter(|_| moved.is_none()) {
             tree.sends.push(Sent {
                 parent: parent.clone(),
                 acknowledged: session.sent.contains_key(&call),
@@ -863,6 +874,13 @@ pub async fn rebuild(
                 continue;
             }
             let state = child_state(&parent, &call);
+            if let (Some(moved), Some(id)) = (moved, reported)
+                && !moved.get(&id).is_some_and(|session| {
+                    session == &state || mutated(Mutation::FactsReopenByNumber)
+                })
+            {
+                continue;
+            }
             let held = match probe.filter(|_| !mutated(Mutation::FactsProbeSkipped)) {
                 Some(probe) => probe.holds(&state).await?,
                 None => true,
@@ -897,6 +915,11 @@ pub async fn rebuild(
                 },
                 (None, None) => continue,
             };
+            if let Some(moved) = moved
+                && (!started || (reported.is_none() && moved.get(&of.agent_id) != Some(&state)))
+            {
+                continue;
+            }
             parents.push(state.clone());
             let open = child
                 .inputs

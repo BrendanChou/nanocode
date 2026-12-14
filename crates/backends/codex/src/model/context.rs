@@ -27,7 +27,13 @@ pub(super) fn permissions_instructions() -> String {
 
 impl ContextBaseline {
     pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
-        let reconstructed = ContextSnapshot::reconstruct(history);
+        Self::reconstruct_iter(history.iter())
+    }
+
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
+        let reconstructed = ContextSnapshot::reconstruct_iter(history);
         if reconstructed.is_empty() {
             Self::Missing
         } else {
@@ -42,7 +48,6 @@ pub(crate) struct ContextState {
     visible: Option<ContextSnapshot>,
     host_instructions: Option<String>,
     persistent_mode: Option<String>,
-    persistent_deadline: Option<std::time::SystemTime>,
 }
 
 pub(crate) struct ContextUpdate {
@@ -60,7 +65,6 @@ impl ContextState {
             },
             host_instructions: None,
             persistent_mode: None,
-            persistent_deadline: None,
         }
     }
 
@@ -99,17 +103,6 @@ impl ContextState {
 
     pub(crate) fn observe_persistent_mode(&mut self, current: Option<String>) -> Option<String> {
         std::mem::replace(&mut self.persistent_mode, current)
-    }
-
-    pub(crate) const fn persistent_deadline(&self) -> Option<std::time::SystemTime> {
-        self.persistent_deadline
-    }
-
-    pub(crate) const fn set_persistent_deadline(
-        &mut self,
-        deadline: Option<std::time::SystemTime>,
-    ) {
-        self.persistent_deadline = deadline;
     }
 
     pub(crate) fn observe_host_instructions(&mut self, current: &str) -> bool {
@@ -257,10 +250,12 @@ impl ContextSnapshot {
         }
     }
 
-    pub(crate) fn reconstruct(history: &[ResponseItem]) -> Self {
+    pub(crate) fn reconstruct_iter<'a>(
+        history: impl IntoIterator<Item = &'a ResponseItem>,
+    ) -> Self {
         let mut agents_md = None;
         let mut environment = None;
-        for text in contextual_text(history) {
+        for text in contextual_text_iter(history) {
             if text.starts_with("# AGENTS.md instructions") {
                 agents_md = parse_agents_md(text);
             }
@@ -327,8 +322,10 @@ impl ContextSnapshot {
     }
 }
 
-fn contextual_text(history: &[ResponseItem]) -> impl Iterator<Item = &str> {
-    history.iter().flat_map(|item| match item {
+fn contextual_text_iter<'a>(
+    history: impl IntoIterator<Item = &'a ResponseItem>,
+) -> impl Iterator<Item = &'a str> {
+    history.into_iter().flat_map(|item| match item {
         ResponseItem::Message {
             role: MessageRole::User,
             content,

@@ -228,14 +228,16 @@ impl TokenRates {
             (Model::Luna, Priority | Fast | Ultrafast, false) => LUNA_PRIORITY,
             (Model::Luna, Standard, true) => LUNA_LONG_CONTEXT_STANDARD,
             (Model::Luna, Priority | Fast | Ultrafast, true) => LUNA_LONG_CONTEXT_PRIORITY,
-            (Model::Astra63 | Model::Astra62, Standard, false) => ASTRA62_STANDARD,
-            (Model::Astra63 | Model::Astra62, Priority | Fast, false) => ASTRA62_PRIORITY,
-            (Model::Astra63 | Model::Astra62, Ultrafast, false) => ASTRA62_ULTRAFAST,
-            (Model::Astra63 | Model::Astra62, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
-            (Model::Astra63 | Model::Astra62, Priority | Fast, true) => {
-                ASTRA62_LONG_CONTEXT_PRIORITY
-            }
-            (Model::Astra63 | Model::Astra62, Ultrafast, true) => ASTRA62_LONG_CONTEXT_ULTRAFAST,
+            (Model::Astra63, Standard, false) => ASTRA62_STANDARD,
+            (Model::Astra63, Priority | Fast | Ultrafast, false) => ASTRA62_PRIORITY,
+            (Model::Astra63, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
+            (Model::Astra63, Priority | Fast | Ultrafast, true) => ASTRA62_LONG_CONTEXT_PRIORITY,
+            (Model::Astra62, Standard, false) => ASTRA62_STANDARD,
+            (Model::Astra62, Priority | Fast, false) => ASTRA62_PRIORITY,
+            (Model::Astra62, Ultrafast, false) => ASTRA62_ULTRAFAST,
+            (Model::Astra62, Standard, true) => ASTRA62_LONG_CONTEXT_STANDARD,
+            (Model::Astra62, Priority | Fast, true) => ASTRA62_LONG_CONTEXT_PRIORITY,
+            (Model::Astra62, Ultrafast, true) => ASTRA62_LONG_CONTEXT_ULTRAFAST,
             (Model::Astra, Standard, false) => ASTRA_STANDARD,
             (Model::Astra, Priority | Fast, false) => ASTRA_PRIORITY,
             (Model::Astra, Ultrafast, false) => ASTRA_ULTRAFAST,
@@ -279,7 +281,7 @@ impl ServiceTier {
     pub const fn effective_for_model(self, model: Model) -> Self {
         match (model, self) {
             (Model::Glm53 | Model::Kimi | Model::Mimo, _) => Self::Standard,
-            (Model::Terra | Model::Luna, Self::Ultrafast) => Self::Fast,
+            (Model::Terra | Model::Luna | Model::Astra63, Self::Ultrafast) => Self::Fast,
             _ => self,
         }
     }
@@ -511,4 +513,29 @@ const fn estimate_with_rates(
         UsdAmount::saturating_mul(cache_write_input_tokens, rates.cache_write_input);
     let output = UsdAmount::saturating_mul(output_tokens, rates.output);
     EstimatedUsdCost::new(input, cached_input, cache_write_input, output, service_tier)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn astra63_ultrafast_maps_to_fast_and_priority_request_value() {
+        assert_eq!(
+            ServiceTier::Ultrafast.effective_for_model(Model::Astra63),
+            ServiceTier::Fast
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.request_value(Model::Astra63),
+            Some("priority")
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.effective_for_model(Model::Astra62),
+            ServiceTier::Ultrafast
+        );
+        assert_eq!(
+            ServiceTier::Ultrafast.request_value(Model::Astra62),
+            Some("ultrafast")
+        );
+    }
 }

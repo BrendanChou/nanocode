@@ -167,10 +167,11 @@ const PERSISTENT_BUDGET_REMOVAL: &str =
 const PERSISTENT_DEADLINE_PLACEHOLDER: &str = "{{ deadline }}";
 const UTC_SUFFIX: &str = " UTC";
 
-enum VisibleBudget {
-    Absent,
-    Removed,
-    Deadline(SystemTime),
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BudgetPhase {
+    Start,
+    Continue,
+    Compact,
 }
 
 fn persistent_deadline_message(budget: &PersistentTurnBudget, deadline: SystemTime) -> String {
@@ -198,10 +199,30 @@ fn parse_persistent_deadline(
     nanocode_platform::parse_utc_date_time(stamp).ok_or_else(invalid)
 }
 
+fn is_budget_block(text: &str, budget: &PersistentTurnBudget) -> bool {
+    let Some(body) = text.strip_prefix(PERSISTENT_BUDGET_OPEN) else {
+        return text == PERSISTENT_BUDGET_REMOVAL;
+    };
+    if body.starts_with(&budget.instructions) {
+        return true;
+    }
+    if let Some(message) = body.strip_suffix(PERSISTENT_BUDGET_CLOSE) {
+        return message.ends_with(PERSISTENT_BUDGET_RENEWAL);
+    }
+    let Some((head, message)) = body.rsplit_once("\n\n") else {
+        return false;
+    };
+    head.ends_with(PERSISTENT_BUDGET_CLOSE)
+        && budget
+            .deadline_template
+            .split_once(PERSISTENT_DEADLINE_PLACEHOLDER)
+            .is_some_and(|(prefix, _)| message.starts_with(prefix))
+}
+
 fn visible_budget<'a>(
     budget: &PersistentTurnBudget,
     history: impl Iterator<Item = &'a ResponseItem>,
-) -> crate::Result<VisibleBudget> {
+) -> crate::Result<Option<SystemTime>> {
     let latest = history
         .filter_map(|item| {
             let ResponseItem::Message {
@@ -215,16 +236,12 @@ fn visible_budget<'a>(
             let [ContentItem::InputText { text }] = content.as_slice() else {
                 return None;
             };
-            (text.as_ref() == PERSISTENT_BUDGET_REMOVAL || text.starts_with(PERSISTENT_BUDGET_OPEN))
-                .then_some(text.as_ref())
+            is_budget_block(text, budget).then_some(text.as_ref())
         })
         .last();
-    let Some(text) = latest else {
-        return Ok(VisibleBudget::Absent);
+    let Some(text) = latest.filter(|text| *text != PERSISTENT_BUDGET_REMOVAL) else {
+        return Ok(None);
     };
-    if text == PERSISTENT_BUDGET_REMOVAL {
-        return Ok(VisibleBudget::Removed);
-    }
     let message = match text
         .strip_prefix(PERSISTENT_BUDGET_OPEN)
         .and_then(|text| text.strip_suffix(PERSISTENT_BUDGET_CLOSE))
@@ -240,45 +257,30 @@ fn visible_budget<'a>(
                 )
             })?,
     };
-    parse_persistent_deadline(budget, message).map(VisibleBudget::Deadline)
+    parse_persistent_deadline(budget, message).map(Some)
 }
 
-pub(in crate::model) struct PersistentBudgetUpdate {
-    pub(in crate::model) item: ResponseItem,
-    pub(in crate::model) deadline: Option<SystemTime>,
-}
-
-pub(in crate::model) fn persistent_budget_update<'a>(
+pub fn persistent_budget_update<'a>(
     budget: &PersistentTurnBudget,
     active: bool,
     history: impl Iterator<Item = &'a ResponseItem>,
-    new_turn: bool,
-    carried: Option<SystemTime>,
+    phase: BudgetPhase,
     now: SystemTime,
-) -> crate::Result<Option<PersistentBudgetUpdate>> {
-    let visible = visible_budget(budget, history)?;
+) -> crate::Result<Option<ResponseItem>> {
+    let previous = visible_budget(budget, history)?;
     let developer = |text: String| {
         ResponseItem::message(MessageRole::Developer, [ContentItem::input_text(text)])
     };
     if !active {
-        return Ok(
-            matches!(visible, VisibleBudget::Deadline(_)).then(|| PersistentBudgetUpdate {
-                item: developer(PERSISTENT_BUDGET_REMOVAL.to_owned()),
-                deadline: None,
-            }),
-        );
+        return Ok((phase != BudgetPhase::Compact && previous.is_some())
+            .then(|| developer(PERSISTENT_BUDGET_REMOVAL.to_owned())));
     }
     let span = Duration::from_secs(u64::from(budget.budget_seconds));
-    let previous = match (new_turn, visible) {
-        (true, _) => None,
-        (false, VisibleBudget::Deadline(deadline)) => Some((deadline, true)),
-        (false, VisibleBudget::Absent | VisibleBudget::Removed) => {
-            carried.map(|deadline| (deadline, false))
-        }
-    };
-    let (deadline, renewed, visible) = match previous {
-        None => (now + span, false, false),
-        Some((deadline, visible)) => {
+    let previous = previous.filter(|_| phase != BudgetPhase::Start);
+    let visible = previous.is_some() && phase == BudgetPhase::Continue;
+    let deadline = match previous {
+        None => now + span,
+        Some(deadline) => {
             let due = budget
                 .effective_refresh_interval_seconds()
                 .zip(deadline.checked_sub(span))
@@ -286,15 +288,14 @@ pub(in crate::model) fn persistent_budget_update<'a>(
                     now >= start + Duration::from_secs(u64::from(refresh))
                 });
             if due {
-                (now + span, true, visible)
+                now + span
+            } else if visible {
+                return Ok(None);
             } else {
-                (deadline, false, visible)
+                deadline
             }
         }
     };
-    if visible && !renewed {
-        return Ok(None);
-    }
     let message = persistent_deadline_message(budget, deadline);
     let text = if visible {
         format!(
@@ -306,10 +307,7 @@ pub(in crate::model) fn persistent_budget_update<'a>(
             budget.instructions
         )
     };
-    Ok(Some(PersistentBudgetUpdate {
-        item: developer(text),
-        deadline: Some(deadline),
-    }))
+    Ok(Some(developer(text)))
 }
 
 pub(in crate::model) fn is_persistent_message(text: &str) -> bool {
@@ -399,7 +397,7 @@ pub(in crate::model) fn custom_tool_notification(call_id: String, text: String) 
     ResponseItem::custom_tool_output(
         call_id,
         Some("exec".to_owned()),
-        FunctionOutputBody::Text(text.into_boxed_str()),
+        FunctionOutputBody::Text(std::sync::Arc::from(text)),
     )
 }
 
@@ -418,9 +416,9 @@ pub(crate) fn tool_search_output(call_id: String, tools: Vec<Value>) -> Response
     }
 }
 
-fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
+pub(crate) fn function_output(output: ToolOutputBody) -> FunctionOutputBody {
     match output {
-        ToolOutputBody::Text(text) => FunctionOutputBody::Text(text.into_boxed_str()),
+        ToolOutputBody::Text(text) => FunctionOutputBody::Text(std::sync::Arc::from(text)),
         ToolOutputBody::Content(content) => FunctionOutputBody::Content(
             content
                 .into_iter()

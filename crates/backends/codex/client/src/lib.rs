@@ -49,7 +49,7 @@ pub use openai::PersistentTurnBudget;
 
 pub use openai::OpenAiError;
 
-pub use openai::CyberAccessProgram;
+pub use openai::{CyberAccessProgram, PromptCacheRetention, PromptCacheTtl};
 
 #[doc(hidden)]
 pub use pricing::{CostStatus, EstimatedUsdCost};
@@ -131,3 +131,5 @@ pub mod __private {
 }
 
 pub use nanocode_types::*;
+
+pub const COMPACT_PROMPT: &str = include_str!("../prompts/compact.md");

@@ -66,11 +66,12 @@ pub enum Mutation {
     GeminiForkIdMinted,
     GeminiResultFormatted,
     ListingResumes,
+    ReopenByNumber,
     UnlistedUsesDropped,
     CompactionReadAsModelOut,
 }
 
-pub const ALL: [Mutation; 24] = [
+pub const ALL: [Mutation; 25] = [
     Mutation::MessageUnkeyed,
     Mutation::SpawnUnprobed,
     Mutation::TreeFromResults,
@@ -93,6 +94,7 @@ pub const ALL: [Mutation; 24] = [
     Mutation::GeminiForkIdMinted,
     Mutation::GeminiResultFormatted,
     Mutation::ListingResumes,
+    Mutation::ReopenByNumber,
     Mutation::UnlistedUsesDropped,
     Mutation::CompactionReadAsModelOut,
 ];
@@ -122,6 +124,7 @@ impl Mutation {
             Self::GeminiForkIdMinted => "subagents_gemini_fork_id_minted",
             Self::GeminiResultFormatted => "subagents_gemini_result_formatted",
             Self::ListingResumes => "subagents_listing_resumes",
+            Self::ReopenByNumber => "subagents_reopen_by_number",
             Self::UnlistedUsesDropped => "subagents_unlisted_uses_dropped",
             Self::CompactionReadAsModelOut => "subagents_compaction_read_as_model_out",
         }
@@ -136,7 +139,7 @@ impl Mutation {
             | Self::CompactionReadAsModelOut => Invariant::D1,
             Self::TurnUnlogged => Invariant::D1,
             Self::ChildUnkeyed => Invariant::D1,
-            Self::ReopenRestarts | Self::ListingResumes => Invariant::D3,
+            Self::ReopenRestarts | Self::ListingResumes | Self::ReopenByNumber => Invariant::D3,
             Self::ReopenForgetsSends => Invariant::D2,
             Self::ProbeSkipped => Invariant::D6,
             Self::ChildInMemory | Self::CodexChildInMemory => Invariant::D1,
@@ -173,6 +176,7 @@ impl Mutation {
             Self::BatchIdsRandom => Crate::FactsSpawnIdsRandom,
             Self::SpawnsUnread => Crate::FactsSpawnsUnread,
             Self::ListingResumes => Crate::FactsListingResumes,
+            Self::ReopenByNumber => Crate::FactsReopenByNumber,
             Self::CompactionReadAsModelOut => Crate::FactsCompactionReadAsModelOut,
             Self::ChildInMemory
             | Self::CodexChildInMemory
@@ -2976,6 +2980,48 @@ async fn live_run(
     Ok((crashing, ids))
 }
 
+async fn live_moved(
+    plan: &Plan,
+    memory: &Arc<MemoryGates>,
+    answers: &Arc<Answers>,
+    family: Family,
+    ids: &AgentIds,
+) -> Result<bool, String> {
+    let (facts, counted) = live_facts(memory, Crash::Never, family, plan);
+    let live = open_live(memory, facts, answers, family, LIVE_MODEL).await?;
+    let before = counted.appends.load(Ordering::Acquire);
+    let _tools = nanocode_subagents::install_tools(
+        nanocode::Tools::default(),
+        live.root.clone(),
+        Arc::clone(&live.registry),
+    )
+    .map_err(|error| format!("register the moved root session: {error}"))?;
+    let mut sessions: BTreeMap<_, _> = ids.values().map(|&id| (id, ROOT.to_owned())).collect();
+    let stale = live
+        .control
+        .reopen_moved_facts(ROOT, &sessions)
+        .await
+        .map_err(|error| format!("reopen the stale child numbers: {error}"))?;
+    if !stale.is_empty() {
+        return Ok(false);
+    }
+    let (call, &id) = ids.first_key_value().ok_or("a live plan needs a child")?;
+    sessions.insert(id, facts::child_state(ROOT, call));
+    let held = live
+        .control
+        .reopen_moved_facts(ROOT, &sessions)
+        .await
+        .map_err(|error| format!("reopen the selected session: {error}"))?;
+    let listed = live
+        .control
+        .agents(ROOT)
+        .await
+        .map_err(|error| format!("list the selected session: {error}"))?;
+    Ok(held == [id]
+        && matches!(listed.as_slice(), [entry] if entry.agent_id == id && !entry.status.is_active())
+        && counted.appends.load(Ordering::Acquire) == before)
+}
+
 struct Listed {
     expected: BTreeSet<nanocode_subagents::AgentId>,
     listed: BTreeSet<nanocode_subagents::AgentId>,
@@ -3606,7 +3652,7 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
     }
     let reference = Arc::new(MemoryGates::new());
     let untouched = Answers::new(seed);
-    let (counted, _) = finished(
+    let (counted, reference_ids) = finished(
         "the live registry run",
         crate::host::entered(seed, &clock, || {
             epoch(
@@ -3616,6 +3662,23 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
             )
         }),
     )?;
+    let selected = finished(
+        "reopening only the named child session",
+        crate::host::entered(seed, &clock, || {
+            epoch(
+                seed,
+                &clock,
+                live_moved(plan, &reference, &untouched, family, &reference_ids),
+            )
+        }),
+    )?;
+    run.checked(Invariant::D3);
+    if !selected {
+        run.fail(
+            Invariant::D3,
+            "subagents live: a handoff changed a settled child or reopened the wrong session".into(),
+        );
+    }
     let total = counted.appends.load(Ordering::Acquire);
     let children = counted.children.get();
     let lasts: Vec<u64> = counted.lasts.get().values().copied().collect();

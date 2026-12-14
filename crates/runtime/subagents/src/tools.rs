@@ -858,7 +858,7 @@ pub async fn reopen_facts(
     registry: &Arc<Registry>,
     root_session_id: &str,
 ) -> AgentToolResult<crate::facts::Tree> {
-    reopened_facts(parent, registry, root_session_id, true, &|| {}).await
+    reopened_facts(parent, registry, root_session_id, Reopen::All, &|| {}).await
 }
 
 #[doc(hidden)]
@@ -871,29 +871,45 @@ pub async fn list_facts(
         parent,
         registry,
         root_session_id,
-        crate::sim::mutated(crate::sim::Mutation::FactsListingResumes),
+        if crate::sim::mutated(crate::sim::Mutation::FactsListingResumes) {
+            Reopen::All
+        } else {
+            Reopen::List
+        },
         &|| {},
     )
     .await
+}
+
+pub(crate) enum Reopen<'a> {
+    List,
+    All,
+    Moved(&'a BTreeMap<AgentId, String>),
 }
 
 pub(crate) async fn reopened_facts(
     parent: &AgentHandle,
     registry: &Arc<Registry>,
     root_session_id: &str,
-    resume: bool,
+    mode: Reopen<'_>,
     listed: &(dyn Fn() + Send + Sync),
 ) -> AgentToolResult<crate::facts::Tree> {
     registry.register_handle(parent.clone());
     let host = registry
         .facts_host(root_session_id)
         .ok_or("a facts-only root reopens only with its facts host kept")?;
-    let tree = crate::facts::rebuild(
+    let resume = !matches!(mode, Reopen::List);
+    let moved = match mode {
+        Reopen::Moved(moved) => Some(moved),
+        Reopen::List | Reopen::All => None,
+    };
+    let tree = crate::facts::rebuild_for(
         &*host.logs,
         &*host.calls,
         host.probe.as_deref(),
         root_session_id,
         registry.remote_reruns(),
+        moved,
     )
     .await?;
     registry.facts_reopened(root_session_id, &tree);

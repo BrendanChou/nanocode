@@ -156,13 +156,7 @@ impl SpawnPolicy {
     pub fn offered_thinking(&self) -> Vec<Thinking> {
         Thinking::ALL
             .into_iter()
-            .filter(|thinking| {
-                self.min_thinking
-                    .is_none_or(|minimum| rank(*thinking) >= rank(minimum))
-                    && self
-                        .max_thinking
-                        .is_none_or(|maximum| rank(*thinking) <= rank(maximum))
-            })
+            .filter(|thinking| self.admit_thinking(*thinking).is_ok())
             .collect()
     }
 
@@ -180,7 +174,7 @@ impl SpawnPolicy {
 
     pub const fn admit_thinking(&self, thinking: Thinking) -> Result<(), SpawnPolicyError> {
         if let Some(minimum) = self.min_thinking
-            && rank(thinking) < rank(minimum)
+            && !permits(thinking, minimum)
         {
             return Err(SpawnPolicyError::ThinkingBelowMinimum {
                 requested: thinking,
@@ -188,7 +182,7 @@ impl SpawnPolicy {
             });
         }
         if let Some(maximum) = self.max_thinking
-            && rank(thinking) > rank(maximum)
+            && !permits(maximum, thinking)
         {
             return Err(SpawnPolicyError::ThinkingExceedsMaximum {
                 requested: thinking,
@@ -225,7 +219,7 @@ impl SpawnPolicy {
         let parent = parent
             .thinking
             .ok_or(SpawnPolicyError::ParentThinkingUnknown)?;
-        if rank(requested) > rank(parent) {
+        if !permits(parent, requested) {
             return Err(SpawnPolicyError::ThinkingExceedsParent { requested, parent });
         }
         Ok(())
@@ -267,6 +261,10 @@ impl crate::Registry {
     }
 }
 
-const fn rank(thinking: Thinking) -> u8 {
-    thinking as u8
+const fn permits(ceiling: Thinking, requested: Thinking) -> bool {
+    match requested {
+        Thinking::Ultra => matches!(ceiling, Thinking::Ultra),
+        Thinking::Persistent => matches!(ceiling, Thinking::Persistent),
+        _ => requested as u8 <= ceiling as u8,
+    }
 }

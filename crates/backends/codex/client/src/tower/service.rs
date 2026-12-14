@@ -427,7 +427,13 @@ impl ResponsesService {
                 {
                     renewed = true;
                     connection.invalidate(ConnectionPurpose::Reconnect);
-                    request.to_mut().force_full_replay();
+                    if !self.config.store_responses
+                        || crate::sim::mutated(
+                            crate::sim::Mutation::StoredWsRenewalDropsContinuation,
+                        )
+                    {
+                        request.to_mut().force_full_replay();
+                    }
                     nanocode_trace::info!(
                         target: "nanocode_codex",
                         generation,
@@ -691,7 +697,11 @@ impl ResponsesService {
         let mut connect_ns = None;
         if connection.socket_needs_renewal() {
             connection.invalidate(ConnectionPurpose::Reconnect);
-            request.to_mut().force_full_replay();
+            if !self.config.store_responses
+                || crate::sim::mutated(crate::sim::Mutation::StoredWsRenewalDropsContinuation)
+            {
+                request.to_mut().force_full_replay();
+            }
             reused = false;
         }
         loop {
@@ -1441,13 +1451,16 @@ impl ResponsesService {
                 let replaces_websocket = matches!(transport, ResponsesTransport::WebSocket)
                     && connection.socket.is_none()
                     && connection.generation > 0;
+                let store_false_forces_replay = !service.config.store_responses
+                    && !crate::sim::mutated(crate::sim::Mutation::StoreFalseKeepsContinuation);
                 if anthropic
-                    || matches!(
+                    || (matches!(
                         service.config.responses_history,
                         ResponsesHistory::FullReplay
-                    )
-                    || (matches!(transport, ResponsesTransport::Https)
-                        && !service.config.store_responses)
+                    ) && !crate::sim::mutated(
+                        crate::sim::Mutation::StoreFalseKeepsContinuation,
+                    ))
+                    || (matches!(transport, ResponsesTransport::Https) && store_false_forces_replay)
                     || replaces_websocket
                 {
                     request.force_full_replay();

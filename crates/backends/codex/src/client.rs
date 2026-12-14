@@ -193,6 +193,21 @@ impl<F> OpenAiBuilder<F> {
     }
 
     #[must_use]
+    pub fn prompt_cache_retention(
+        mut self,
+        retention: impl Into<Option<PromptCacheRetention>>,
+    ) -> Self {
+        self.config.prompt_cache_retention = retention.into();
+        self
+    }
+
+    #[must_use]
+    pub fn prompt_cache_ttl(mut self, ttl: impl Into<Option<PromptCacheTtl>>) -> Self {
+        self.config.prompt_cache_ttl = ttl.into();
+        self
+    }
+
+    #[must_use]
     pub const fn thinking(mut self, thinking: Thinking) -> Self {
         self.config.thinking = thinking;
         self.config.thinking_explicit = true;

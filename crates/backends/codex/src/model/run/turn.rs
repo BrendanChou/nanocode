@@ -944,23 +944,33 @@ impl ModelRun {
         if let Some(item) = persistent_mode_update(previous.as_deref(), current.as_deref()) {
             session.conversation.append([item]);
         }
-        let Some(budget) = ModelConfig::persistent_turn_budget(self.model).filter(|_| self.root)
-        else {
-            return Ok(());
+        let phase = if new_turn {
+            BudgetPhase::Start
+        } else {
+            BudgetPhase::Continue
         };
-        let update = persistent_budget_update(
-            budget,
-            self.thinking == Thinking::Persistent,
-            session.conversation.managed.history(),
-            new_turn,
-            session.context.persistent_deadline(),
-            nanocode_platform::system_time(),
-        )?;
-        if let Some(update) = update {
-            session.context.set_persistent_deadline(update.deadline);
-            session.conversation.append([update.item]);
+        if let Some(item) = self.turn_budget(&session.conversation, phase)? {
+            session.conversation.append([item]);
         }
         Ok(())
+    }
+
+    pub(super) fn turn_budget(
+        &self,
+        conversation: &ConversationState,
+        phase: BudgetPhase,
+    ) -> Result<Option<ResponseItem>> {
+        let Some(budget) = ModelConfig::persistent_turn_budget(self.model).filter(|_| self.root)
+        else {
+            return Ok(None);
+        };
+        persistent_budget_update(
+            budget,
+            self.thinking == Thinking::Persistent,
+            conversation.managed.history(),
+            phase,
+            nanocode_platform::system_time(),
+        )
     }
 
     pub(super) async fn drive_session(

@@ -303,11 +303,7 @@ impl ModelSelection {
                         matches!(transport, ModelTransport::Native)
                             && matches!(
                                 model,
-                                Model::Astra63
-                                    | Model::Astra62
-                                    | Model::Sol62
-                                    | Model::Astra
-                                    | Model::Sol
+                                Model::Astra62 | Model::Sol62 | Model::Astra | Model::Sol
                             ),
                         model.supports_reasoning_mode(ReasoningMode::Pro),
                     )
@@ -405,9 +401,9 @@ impl ModelSelection {
                 Some("Efficient model that excels at visual understanding and computer use.")
             }
             Model::Luna => Some("Fast and affordable model for easier tasks."),
-            Model::DaybreakBlue => Some(
-                "Latest frontier agentic coding model for broad defensive cybersecurity work.",
-            ),
+            Model::DaybreakBlue => {
+                Some("Latest frontier agentic coding model for broad defensive cybersecurity work.")
+            }
             _ => None,
         }
     }
@@ -817,4 +813,25 @@ impl<'de> Deserialize<'de> for ModelSelection {
 struct QualifiedModel {
     backend: BackendId,
     model: String,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn astra63_supports_fast_but_not_ultrafast() {
+        let caps = ModelSelection::Codex(Model::Astra63).capabilities(ModelTransport::Native);
+        assert!(caps.supports_service_tier(ServiceTier::Standard));
+        assert!(caps.supports_service_tier(ServiceTier::Fast));
+        assert!(!caps.supports_service_tier(ServiceTier::Ultrafast));
+        assert_eq!(
+            caps.service_tiers().collect::<Vec<_>>(),
+            vec![ServiceTier::Standard, ServiceTier::Fast]
+        );
+        assert!(caps.check_service_tier(ServiceTier::Ultrafast).is_err());
+
+        let astra62 = ModelSelection::Codex(Model::Astra62).capabilities(ModelTransport::Native);
+        assert!(astra62.supports_service_tier(ServiceTier::Ultrafast));
+    }
 }
