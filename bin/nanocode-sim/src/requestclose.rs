@@ -13,7 +13,7 @@ use std::{
 use nanocode::{
     ClaudeClient, HarnessFamily, HostFuture, ModelSelection, Nanocode, Thinking, Tools,
     claude::transport::{HttpError, HttpFuture, HttpRequest, HttpResponse, HttpTransport},
-    durability::SessionRecord,
+    durability::{SessionRecord, SessionStore, TurnStatus},
     session_host::{
         Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, SessionLog, Submission, TurnInbox,
         TurnRecord, TurnState, inbox_sim,
@@ -110,10 +110,10 @@ impl RequestCloseMutation {
                 inbox_sim::Mutation::None
             }
         });
-        nanocode_agent_core::backend::sim::mutate(if self == Self::CancelMarkUnread {
-            nanocode_agent_core::backend::sim::Mutation::CancelMarkUnread
+        nanocode_agent::backend::sim::mutate(if self == Self::CancelMarkUnread {
+            nanocode_agent::backend::sim::Mutation::CancelMarkUnread
         } else {
-            nanocode_agent_core::backend::sim::Mutation::None
+            nanocode_agent::backend::sim::Mutation::None
         });
         nanocode::claude::sim::mutate(if self == Self::HoldSubscribesFirst {
             nanocode::claude::sim::Mutation::HoldSubscribesFirst
@@ -501,6 +501,7 @@ struct Process<L: TurnLog + ?Sized = GateLog> {
     inbox: TurnInbox<L>,
     pump: HostFuture<'static, ()>,
     runtime: Nanocode,
+    store: SessionStore,
 }
 
 struct SessionMedia {
@@ -560,6 +561,7 @@ async fn open_session_log(
         inbox,
         pump,
         runtime,
+        store,
     })
 }
 
@@ -637,6 +639,7 @@ async fn open(
         inbox,
         pump,
         runtime,
+        store,
     })
 }
 
@@ -732,6 +735,17 @@ async fn serve<L: Submittable + ?Sized>(
         for id in &completions {
             if process.inbox.agent().is_request_cancelled(id) {
                 return Err(format!("settled cancelled resume kept {id} marked"));
+            }
+            let status = process
+                .store
+                .turn(SESSION, id)
+                .await
+                .map_err(|error| format!("store turn {id}: {error}"))?
+                .map(|turn| turn.status);
+            if status != Some(TurnStatus::Cancelled) {
+                return Err(format!(
+                    "cancelled pending completion {id} ended {status:?} instead of Cancelled"
+                ));
             }
         }
         return Ok(());

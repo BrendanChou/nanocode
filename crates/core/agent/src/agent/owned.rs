@@ -261,17 +261,19 @@ impl Shared {
         };
         for ((id, _), prompt) in turns.into_iter().zip(prompts) {
             let (turn_events, _turn) = events.mirrored_channel();
-            backend
-                .submit(BackendPrompt {
-                    key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
-                    prompt,
-                    request_id: Some(id.clone()),
-                    carried_steers: Vec::new(),
-                    cancel_on_admission: false,
-                    events: turn_events.with_turn_id(id),
-                    begun: None,
-                })
-                .await?;
+            drop(
+                backend
+                    .submit(BackendPrompt {
+                        key: BackendTurnKey(self.next_turn.fetch_add(1, Ordering::Relaxed)),
+                        prompt,
+                        request_id: Some(id.clone()),
+                        carried_steers: Vec::new(),
+                        cancel_on_admission: false,
+                        events: turn_events.with_turn_id(id),
+                        begun: None,
+                    })
+                    .await?,
+            );
         }
         self.interrupted.replace(later);
         Ok(backend)

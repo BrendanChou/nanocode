@@ -1201,7 +1201,10 @@ impl Agent {
             && admitted_id
                 .as_deref()
                 .is_some_and(|id| self.cancel_mark_active(id)))
-        .then(|| control.clone());
+        .then(|| TurnControl {
+            key,
+            backend: Arc::clone(&self.backend),
+        });
         let result = self.finishing(durable, claimed, request, late_cancel, result);
         let turn_id = self.canonical_turn_id(turn_id, request_id.as_deref());
         Ok(Turn {
@@ -1348,7 +1351,10 @@ impl Agent {
                     && admitted_id
                         .as_deref()
                         .is_some_and(|id| self.cancel_mark_active(id)))
-                .then(|| control.clone());
+                .then(|| TurnControl {
+                    key,
+                    backend: Arc::clone(&self.backend),
+                });
                 let result = self.finishing(
                     durable.map(|(durable, _)| durable),
                     claimed,

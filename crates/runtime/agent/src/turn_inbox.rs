@@ -2030,7 +2030,6 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
                     Driven::Interrupted(id)
                 }
             } else {
-                self.agent.clear_request_cancelled(&id);
                 Driven::Resumed(id)
             },
         )
@@ -2053,7 +2052,6 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
             }
             if !self.runtime.request_pending(self.session_id(), &id).await? {
                 self.shared.state.update(|state| state.finished(&id));
-                self.agent.clear_request_cancelled(&id);
                 return Ok(Driven::Resumed(id));
             }
         }
@@ -2069,10 +2067,7 @@ impl<L: TurnLog + ?Sized> TurnInbox<L> {
         Ok(match outcome {
             DurableOutcome::Waiting => Driven::Waiting(id),
             DurableOutcome::Interrupted => Driven::Interrupted(id),
-            _ => {
-                self.agent.clear_request_cancelled(&id);
-                Driven::Resumed(id)
-            }
+            _ => Driven::Resumed(id),
         })
     }
 
