@@ -131,6 +131,24 @@ async fn run_once(
             },
         )
         .map_err(|error| (ResponsesServiceError::from(error), None))?;
+    let generation_error = |error: ResponsesServiceError| {
+        if matches!(error.responses_error(), Some(ResponsesError::UnexpectedEnd))
+            && let Some(host) = service.config.host_transport.as_deref()
+            && service.config.chat_gateway.is_none()
+            && !crate::client::transport::anthropic::is_anthropic_request(&encoded)
+            && host.interrupt_on_premature_generation_end(request.profile.session_id())
+            && !crate::sim::mutated(crate::sim::Mutation::GenerationEofRetried)
+        {
+            return ResponsesServiceError::responses(
+                ResponsesError::Interrupted {
+                    detail: "the Responses stream ended before its final event".to_owned(),
+                },
+                error.phase,
+                error.connection_generation,
+            );
+        }
+        error
+    };
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
@@ -167,7 +185,9 @@ async fn run_once(
             connection.credentials.extend(&hedge_credentials);
             (
                 hedged.outcome,
-                hedged.result.map_err(|error| (error, None))?,
+                hedged
+                    .result
+                    .map_err(|error| (generation_error(error), None))?,
             )
         }
         _ => (
@@ -209,7 +229,7 @@ async fn run_once(
                 request.model_call_started_at,
             )
             .await
-            .map_err(|error| (error, Some(auth.clone())))?;
+            .map_err(|error| (generation_error(error), Some(auth.clone())))?;
             output.timing.encode_ns = Some(encode_duration_ns);
             output.timing.send_ns = Some(send_duration_ns);
             output.timing.response_headers_ns = response_headers_ns;

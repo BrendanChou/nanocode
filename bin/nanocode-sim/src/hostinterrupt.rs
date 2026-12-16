@@ -82,6 +82,7 @@ pub enum HostInterruptMutation {
     CodexNudgeReplyReplaces,
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
+    GenerationEofRetried,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
@@ -95,7 +96,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 17] = [
+    const ALL: [Self; 18] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -103,6 +104,7 @@ impl HostInterruptMutation {
         Self::CodexNudgeReplyReplaces,
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
+        Self::GenerationEofRetried,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
@@ -125,6 +127,7 @@ impl HostInterruptMutation {
             Self::CodexNudgeReplyReplaces => "codex_nudge_reply_replaces",
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
+            Self::GenerationEofRetried => "generation_eof_retried",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
@@ -164,6 +167,7 @@ impl HostInterruptMutation {
         });
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
+            Self::GenerationEofRetried => client::sim::Mutation::GenerationEofRetried,
             _ => client::sim::Mutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -311,6 +315,7 @@ impl Backend {
 enum Step {
     Fail,
     Interrupt,
+    RetryEof,
     Call,
     Answer,
     Spawn,
@@ -319,11 +324,18 @@ enum Step {
     Finish,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pause {
+    BeforeHeaders,
+    BodyError,
+    PrematureEnd,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Case {
     backend: Backend,
     delegated: bool,
-    streamed: bool,
+    pause: Pause,
     tool_first: bool,
     failures: u64,
     again: bool,
@@ -344,7 +356,11 @@ impl Case {
         Self {
             backend,
             delegated,
-            streamed: rng.chance(500_000),
+            pause: if rng.chance(500_000) {
+                Pause::BodyError
+            } else {
+                Pause::BeforeHeaders
+            },
             tool_first: !delegated && rng.chance(500_000),
             failures: rng.range(0, FAILURES_MAX),
             again: !delegated && rng.chance(250_000),
@@ -362,6 +378,9 @@ impl Case {
             steps.push_back(Step::Call);
         }
         steps.extend((0..self.failures).map(|_| Step::Fail));
+        if self.backend == Backend::Codex && self.pause != Pause::PrematureEnd {
+            steps.push_back(Step::RetryEof);
+        }
         steps.push_back(Step::Interrupt);
         if self.again {
             steps.push_back(Step::Interrupt);
@@ -378,7 +397,7 @@ impl Case {
 struct Wire {
     backend: Backend,
     delegated: bool,
-    streamed: bool,
+    pause: Pause,
     script: Atom<VecDeque<Step>>,
     failing: AtomicU64,
     paused: AtomicBool,
@@ -447,7 +466,9 @@ impl Wire {
                     .retryable(true)
                     .unsent(true));
             }
-            Step::Interrupt if self.streamed => return Ok(self.cut_stream(number)),
+            Step::RetryEof => return Ok(premature_end()),
+            Step::Interrupt if self.pause == Pause::PrematureEnd => return Ok(premature_end()),
+            Step::Interrupt if self.pause == Pause::BodyError => return Ok(self.cut_stream(number)),
             Step::Interrupt => {
                 return Err(Error::new("the host is pausing this run").interrupted(true));
             }
@@ -466,7 +487,7 @@ impl Wire {
         };
         let body = match self.backend {
             Backend::Claude => claude_events(number, &reply),
-            Backend::Codex => codex_events(number, &reply),
+            Backend::Codex => codex_events(number, &reply).trim_end().to_owned(),
             Backend::Gemini => gemini_events(&reply),
         };
         Ok(Response::new(
@@ -519,6 +540,17 @@ fn claude_events(number: usize, reply: &Reply) -> String {
         &block,
         Some(delta),
         stop,
+    )
+}
+
+fn premature_end() -> Response {
+    let body = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n";
+    Response::new(
+        nanocode_http::types::StatusCode::OK,
+        event_stream(),
+        Box::pin(nanocode_sync::stream::once(
+            async move { Ok(body.to_vec()) },
+        )),
     )
 }
 
@@ -609,6 +641,10 @@ impl HostTransport for Model {
         body: &'a str,
     ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
         Box::pin(send_http(self, request, body))
+    }
+
+    fn interrupt_on_premature_generation_end(&self, _session_id: &str) -> bool {
+        self.0.pause == Pause::PrematureEnd
     }
 
     fn sleep<'a>(&'a self, _session_id: &'a str, duration: Duration) -> HostFuture<'a, ()> {
@@ -870,7 +906,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
     let wire = Arc::new(Wire {
         backend: case.backend,
         delegated: case.delegated,
-        streamed: case.streamed,
+        pause: case.pause,
         script: Atom::new(case.script()),
         failing: AtomicU64::new(case.failures),
         paused: AtomicBool::new(false),
@@ -1021,7 +1057,19 @@ fn simulate(seed: u64) -> Outcome {
     let cases = BACKENDS
         .map(|backend| Case::of(seed, backend, false))
         .into_iter()
-        .chain([Case::of(seed, Backend::Gemini, true)]);
+        .chain([
+            Case::of(seed, Backend::Gemini, true),
+            Case {
+                backend: Backend::Codex,
+                delegated: false,
+                pause: Pause::PrematureEnd,
+                tool_first: true,
+                failures: 0,
+                again: false,
+                reopen: true,
+                facts_only: false,
+            },
+        ]);
     for case in cases {
         let (run, calls) = simulate_case(seed, case);
         stats.cases += 1;
