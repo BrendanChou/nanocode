@@ -131,11 +131,11 @@ async fn run_once(
             },
         )
         .map_err(|error| (ResponsesServiceError::from(error), None))?;
-    let generation_error = |error: ResponsesServiceError| {
-        if matches!(error.responses_error(), Some(ResponsesError::UnexpectedEnd))
+    let generation_error = |error: ResponsesServiceError, sse: bool| {
+        if request.host_recovery
+            && sse
+            && matches!(error.responses_error(), Some(ResponsesError::UnexpectedEnd))
             && let Some(host) = service.config.host_transport.as_deref()
-            && service.config.chat_gateway.is_none()
-            && !crate::client::transport::anthropic::is_anthropic_request(&encoded)
             && host.interrupt_on_premature_generation_end(request.profile.session_id())
             && !crate::sim::mutated(crate::sim::Mutation::GenerationEofRetried)
         {
@@ -187,7 +187,7 @@ async fn run_once(
                 hedged.outcome,
                 hedged
                     .result
-                    .map_err(|error| (generation_error(error), None))?,
+                    .map_err(|failure| (generation_error(failure.error, failure.sse), None))?,
             )
         }
         _ => (
@@ -201,7 +201,7 @@ async fn run_once(
                 false,
             ))
             .await
-            .map_err(|error| (error, None))?,
+            .map_err(|failure| (failure.error, None))?,
         ),
     };
     let Opened {
@@ -229,7 +229,10 @@ async fn run_once(
                 request.model_call_started_at,
             )
             .await
-            .map_err(|error| (generation_error(error), Some(auth.clone())))?;
+            .map_err(|error| {
+                let sse = matches!(response, ResponsesHttpStream::Sse(_));
+                (generation_error(error, sse), Some(auth.clone()))
+            })?;
             output.timing.encode_ns = Some(encode_duration_ns);
             output.timing.send_ns = Some(send_duration_ns);
             output.timing.response_headers_ns = response_headers_ns;
@@ -298,6 +301,17 @@ struct Opened {
     response: ResponsesHttpStream,
 }
 
+struct OpenError {
+    error: ResponsesServiceError,
+    sse: bool,
+}
+
+impl From<ResponsesServiceError> for OpenError {
+    fn from(error: ResponsesServiceError) -> Self {
+        Self { error, sse: false }
+    }
+}
+
 async fn open(
     service: &ResponsesService,
     request: &ResponsesAttempt,
@@ -305,7 +319,7 @@ async fn open(
     credentials: &mut Credentials,
     turn_state: Option<&str>,
     primed: bool,
-) -> Result<Opened, ResponsesServiceError> {
+) -> Result<Opened, OpenError> {
     let (mut response, metadata, auth) = send_with_auth_recovery(
         service,
         request.profile.session_id(),
@@ -320,7 +334,10 @@ async fn open(
     let buffered = if primed {
         stream::first_output(&mut response)
             .await
-            .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Receive, 0))?
+            .map_err(|error| OpenError {
+                error: ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
+                sse: matches!(response, ResponsesHttpStream::Sse(_)),
+            })?
     } else {
         VecDeque::new()
     };

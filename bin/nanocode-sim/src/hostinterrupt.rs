@@ -19,6 +19,7 @@ use nanocode::{
         send_http,
     },
     durability::{SessionRecord, SessionStore},
+    hedge::{HedgePolicy, Hedging},
     http::{BoxFuture, Error, Request, Response, Sender},
     session_host::{
         Delivery, Driven, InboxHost, LoggedEvent, Next, PassEnd, Submission, TurnInbox,
@@ -316,6 +317,8 @@ enum Step {
     Fail,
     Interrupt,
     RetryEof,
+    CutAfterOutput,
+    LosingEof,
     Call,
     Answer,
     Spawn,
@@ -383,7 +386,14 @@ impl Case {
         }
         steps.push_back(Step::Interrupt);
         if self.again {
-            steps.push_back(Step::Interrupt);
+            steps.push_back(if self.pause == Pause::PrematureEnd {
+                Step::CutAfterOutput
+            } else {
+                Step::Interrupt
+            });
+        }
+        if self.pause == Pause::PrematureEnd {
+            steps.push_back(Step::LosingEof);
         }
         steps.push_back(Step::Answer);
         steps
@@ -404,6 +414,8 @@ struct Wire {
     cut: AtomicBool,
     sent: Atom<Vec<(Step, String)>>,
     lookups: AtomicU64,
+    interruptions: AtomicU64,
+    hedging: Arc<Hedging>,
 }
 
 enum Reply {
@@ -466,8 +478,11 @@ impl Wire {
                     .retryable(true)
                     .unsent(true));
             }
-            Step::RetryEof => return Ok(premature_end()),
-            Step::Interrupt if self.pause == Pause::PrematureEnd => return Ok(premature_end()),
+            Step::RetryEof | Step::LosingEof => return Ok(premature_end(false)),
+            Step::CutAfterOutput => return Ok(premature_end(true)),
+            Step::Interrupt if self.pause == Pause::PrematureEnd => {
+                return Ok(premature_end(false));
+            }
             Step::Interrupt if self.pause == Pause::BodyError => return Ok(self.cut_stream(number)),
             Step::Interrupt => {
                 return Err(Error::new("the host is pausing this run").interrupted(true));
@@ -543,14 +558,18 @@ fn claude_events(number: usize, reply: &Reply) -> String {
     )
 }
 
-fn premature_end() -> Response {
-    let body = b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n";
+fn premature_end(after_output: bool) -> Response {
+    let mut body =
+        b"data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_cut\"}}\n\n".to_vec();
+    if after_output {
+        body.extend_from_slice(
+            b"data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        );
+    }
     Response::new(
         nanocode_http::types::StatusCode::OK,
         event_stream(),
-        Box::pin(nanocode_sync::stream::once(
-            async move { Ok(body.to_vec()) },
-        )),
+        Box::pin(nanocode_sync::stream::once(async move { Ok(body) })),
     )
 }
 
@@ -622,6 +641,10 @@ impl Sender for Model {
                 sent.push((step, body.clone()));
                 sent.len()
             });
+            if self.0.pause == Pause::PrematureEnd && matches!(step, Step::LosingEof | Step::Answer)
+            {
+                nanocode_platform::sleep(self.0.hedging.policy().floor).await;
+            }
             self.0.reply(step, number)
         })
     }
@@ -644,7 +667,11 @@ impl HostTransport for Model {
     }
 
     fn interrupt_on_premature_generation_end(&self, _session_id: &str) -> bool {
-        self.0.pause == Pause::PrematureEnd
+        if self.0.pause != Pause::PrematureEnd {
+            return false;
+        }
+        self.0.interruptions.fetch_add(1, Ordering::AcqRel);
+        true
     }
 
     fn sleep<'a>(&'a self, _session_id: &'a str, duration: Duration) -> HostFuture<'a, ()> {
@@ -699,17 +726,14 @@ impl nanocode_gates::Tools for NoEffects {
     }
 }
 
-fn assembled_gatelog<M>(
+fn assembled_gatelog(
     backend: Backend,
     delegated: bool,
-    model: M,
+    model: Model,
     lookup: Arc<dyn nanocode::FunctionHandler>,
     store: SessionStore,
     facts: Arc<GateFacts>,
-) -> Result<Nanocode, String>
-where
-    M: Sender + HostTransport + Clone + 'static,
-{
+) -> Result<Nanocode, String> {
     let tools = Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -742,9 +766,14 @@ where
                 .build()
         }
         Backend::Codex => {
-            let openai = nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
-                .api_base_url(BASE_URL)
-                .transport(nanocode::codex::transport::ResponsesTransport::Https)
+            let mut openai =
+                nanocode::OpenAi::builder(nanocode::codex::OpenAiAuth::api_key("sk-sim"))
+                    .api_base_url(BASE_URL)
+                    .transport(nanocode::codex::transport::ResponsesTransport::Https);
+            if model.0.pause == Pause::PrematureEnd {
+                openai = openai.hedging(Arc::clone(&model.0.hedging));
+            }
+            let openai = openai
                 .host_transport(model)
                 .model(nanocode::codex::Model::Luna)
                 .build()
@@ -913,6 +942,12 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         cut: AtomicBool::new(false),
         sent: Atom::new(Vec::new()),
         lookups: AtomicU64::new(0),
+        interruptions: AtomicU64::new(0),
+        hedging: Arc::new(Hedging::new(HedgePolicy {
+            quantile_percent: 100,
+            cap_percent: 100,
+            ..HedgePolicy::DEFAULT
+        })),
     });
     let mut run = Run::default();
     let mut record = None;
@@ -1010,6 +1045,14 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         run.wrong
             .push("the root answered without the interrupted child's result".to_owned());
     }
+    if case.pause == Pause::PrematureEnd {
+        let callbacks = wire.interruptions.load(Ordering::Acquire);
+        if callbacks != interrupts {
+            run.wrong.push(format!(
+                "the host received {callbacks} callbacks for {interrupts} interruptions"
+            ));
+        }
+    }
     let lookups = wire.lookups.load(Ordering::Acquire);
     let expected = u64::from(case.tool_first);
     if lookups != expected {
@@ -1065,7 +1108,7 @@ fn simulate(seed: u64) -> Outcome {
                 pause: Pause::PrematureEnd,
                 tool_first: true,
                 failures: 0,
-                again: false,
+                again: true,
                 reopen: true,
                 facts_only: false,
             },
