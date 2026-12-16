@@ -84,6 +84,7 @@ pub enum HostInterruptMutation {
     SubmitKeepsTurn,
     TurnRateLimitUnclassified,
     GenerationEofRetried,
+    GenerationEofBeforeSelection,
     AntigravityFactsJournalOnStore,
     AntigravityFactsResumeExecutes,
     BlindRestart,
@@ -97,7 +98,7 @@ pub enum HostInterruptMutation {
 }
 
 impl HostInterruptMutation {
-    const ALL: [Self; 18] = [
+    const ALL: [Self; 19] = [
         Self::InterruptIgnored,
         Self::CodexIdentifiedRefused,
         Self::ClaudeIdentifiedRefused,
@@ -106,6 +107,7 @@ impl HostInterruptMutation {
         Self::SubmitKeepsTurn,
         Self::TurnRateLimitUnclassified,
         Self::GenerationEofRetried,
+        Self::GenerationEofBeforeSelection,
         Self::AntigravityFactsJournalOnStore,
         Self::AntigravityFactsResumeExecutes,
         Self::BlindRestart,
@@ -129,6 +131,7 @@ impl HostInterruptMutation {
             Self::SubmitKeepsTurn => "submit_keeps_turn",
             Self::TurnRateLimitUnclassified => "turn_rate_limit_unclassified",
             Self::GenerationEofRetried => "generation_eof_retried",
+            Self::GenerationEofBeforeSelection => "generation_eof_before_selection",
             Self::AntigravityFactsJournalOnStore => "antigravity_facts_journal_on_store",
             Self::AntigravityFactsResumeExecutes => "antigravity_facts_resume_executes",
             Self::BlindRestart => "blind_restart",
@@ -169,6 +172,9 @@ impl HostInterruptMutation {
         client::sim::mutate(match self {
             Self::TurnRateLimitUnclassified => client::sim::Mutation::TurnRateLimitUnclassified,
             Self::GenerationEofRetried => client::sim::Mutation::GenerationEofRetried,
+            Self::GenerationEofBeforeSelection => {
+                client::sim::Mutation::GenerationEofBeforeSelection
+            }
             _ => client::sim::Mutation::None,
         });
         nanocode::claude::sim::mutate(match self {
@@ -415,6 +421,7 @@ struct Wire {
     sent: Atom<Vec<(Step, String)>>,
     lookups: AtomicU64,
     interruptions: AtomicU64,
+    session_id: Atom<String>,
     hedging: Arc<Hedging>,
 }
 
@@ -663,11 +670,17 @@ impl HostTransport for Model {
         request: HostConnectRequest<'a>,
         body: &'a str,
     ) -> HostFuture<'a, Result<HostHttpResponse, HostError>> {
+        self.0
+            .session_id
+            .update(|id| request.session_id().clone_into(id));
         Box::pin(send_http(self, request, body))
     }
 
-    fn interrupt_on_premature_generation_end(&self, _session_id: &str) -> bool {
+    fn interrupt_on_premature_generation_end(&self, session_id: &str) -> bool {
         if self.0.pause != Pause::PrematureEnd {
+            return false;
+        }
+        if !self.0.session_id.read(|id| id == session_id) {
             return false;
         }
         self.0.interruptions.fetch_add(1, Ordering::AcqRel);
@@ -943,6 +956,7 @@ fn simulate_case(seed: u64, case: Case) -> (Run, u64) {
         sent: Atom::new(Vec::new()),
         lookups: AtomicU64::new(0),
         interruptions: AtomicU64::new(0),
+        session_id: Atom::new(String::new()),
         hedging: Arc::new(Hedging::new(HedgePolicy {
             quantile_percent: 100,
             cap_percent: 100,

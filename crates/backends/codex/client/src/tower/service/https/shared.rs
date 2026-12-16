@@ -131,24 +131,6 @@ async fn run_once(
             },
         )
         .map_err(|error| (ResponsesServiceError::from(error), None))?;
-    let generation_error = |error: ResponsesServiceError, sse: bool| {
-        if request.host_recovery
-            && sse
-            && matches!(error.responses_error(), Some(ResponsesError::UnexpectedEnd))
-            && let Some(host) = service.config.host_transport.as_deref()
-            && host.interrupt_on_premature_generation_end(request.profile.session_id())
-            && !crate::sim::mutated(crate::sim::Mutation::GenerationEofRetried)
-        {
-            return ResponsesServiceError::responses(
-                ResponsesError::Interrupted {
-                    detail: "the Responses stream ended before its final event".to_owned(),
-                },
-                error.phase,
-                error.connection_generation,
-            );
-        }
-        error
-    };
     let send_started_at = Instant::now();
     let turn_state = connection.turn_state.clone();
     let (hedge, opened) = match (request.kind, service.config.hedging.as_deref()) {
@@ -185,9 +167,12 @@ async fn run_once(
             connection.credentials.extend(&hedge_credentials);
             (
                 hedged.outcome,
-                hedged
-                    .result
-                    .map_err(|failure| (generation_error(failure.error, failure.sse), None))?,
+                hedged.result.map_err(|failure| {
+                    (
+                        generation_error(service, request, failure.error, failure.sse),
+                        None,
+                    )
+                })?,
             )
         }
         _ => (
@@ -231,7 +216,10 @@ async fn run_once(
             .await
             .map_err(|error| {
                 let sse = matches!(response, ResponsesHttpStream::Sse(_));
-                (generation_error(error, sse), Some(auth.clone()))
+                (
+                    generation_error(service, request, error, sse),
+                    Some(auth.clone()),
+                )
             })?;
             output.timing.encode_ns = Some(encode_duration_ns);
             output.timing.send_ns = Some(send_duration_ns);
@@ -293,6 +281,30 @@ impl ResponseEventSource for ResponsesHttpStream {
     }
 }
 
+fn generation_error(
+    service: &ResponsesService,
+    request: &ResponsesAttempt,
+    error: ResponsesServiceError,
+    sse: bool,
+) -> ResponsesServiceError {
+    if request.host_recovery
+        && sse
+        && matches!(error.responses_error(), Some(ResponsesError::UnexpectedEnd))
+        && let Some(host) = service.config.host_transport.as_deref()
+        && !crate::sim::mutated(crate::sim::Mutation::GenerationEofRetried)
+        && host.interrupt_on_premature_generation_end(request.profile.session_id())
+    {
+        return ResponsesServiceError::responses(
+            ResponsesError::Interrupted {
+                detail: "the Responses stream ended before its final event".to_owned(),
+            },
+            error.phase,
+            error.connection_generation,
+        );
+    }
+    error
+}
+
 struct Opened {
     auth: OpenAiAuthSnapshot,
     buffered: VecDeque<ReceivedText>,
@@ -332,12 +344,14 @@ async fn open(
     .map_err(|error| ResponsesServiceError::responses(error, FailurePhase::Send, 0))?;
     let response_headers_ns = request.model_call_started_at.map(elapsed_ns);
     let buffered = if primed {
-        stream::first_output(&mut response)
-            .await
-            .map_err(|error| OpenError {
-                error: ResponsesServiceError::responses(error, FailurePhase::Receive, 0),
-                sse: matches!(response, ResponsesHttpStream::Sse(_)),
-            })?
+        stream::first_output(&mut response).await.map_err(|error| {
+            let sse = matches!(response, ResponsesHttpStream::Sse(_));
+            let mut error = ResponsesServiceError::responses(error, FailurePhase::Receive, 0);
+            if crate::sim::mutated(crate::sim::Mutation::GenerationEofBeforeSelection) {
+                error = generation_error(service, request, error, sse);
+            }
+            OpenError { error, sse }
+        })?
     } else {
         VecDeque::new()
     };
