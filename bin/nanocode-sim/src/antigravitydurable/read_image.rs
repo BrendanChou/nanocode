@@ -577,28 +577,21 @@ fn verify_direct_text_and_error_parts(parts: &[Value]) -> Result<(), String> {
     Ok(())
 }
 
-async fn run_code_mode(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
-    let tools = nanocode::antigravity::host_tools(
-        std::env::temp_dir(),
-        std::env::temp_dir().join("nanocode-sim-agy-cm-img"),
-        Arc::clone(&fixtures.files) as Arc<dyn FileHost>,
-        Arc::new(NoShell),
-    )
-    .map_err(|e| format!("agy cm img host_tools: {e}"))?;
+async fn run_code_mode_turn(
+    kv: &SimSql,
+    tools: Tools,
+    label: &str,
+    code: &str,
+    prompt: &str,
+    reply: &str,
+) -> Result<(Arc<Vec<Value>>, Vec<(AgentEvent, Value)>), String> {
     let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
-    let code = r#"
-image("/sim/valid.png");
-const res = await tools.read_file({ Path: "/sim/noext" });
-image(res);
-image(res.content[0]);
-await tools.read_file({ Path: "/sim/doc.pdf" });
-"#;
     let sender = ScriptedSender::new(vec![
         finish_chunk(
             vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
             Some("STOP"),
         ),
-        stop_chunk("saw code mode images"),
+        stop_chunk(reply),
     ]);
     let runtime = Nanocode::builder()
         .tools(tools)
@@ -609,22 +602,52 @@ await tools.read_file({ Path: "/sim/doc.pdf" });
         .for_backend::<Gemini>()
         .model("gemini-4-neon")
         .build()
-        .map_err(|e| format!("agy cm img runtime: {e}"))?;
+        .map_err(|e| format!("{label} runtime: {e}"))?;
     let (agent, mut events) = runtime
         .spawn()
         .build()
         .await
-        .map_err(|e| format!("agy cm img spawn: {e}"))?;
+        .map_err(|e| format!("{label} spawn: {e}"))?;
     agent
-        .prompt(PromptRequest::new("show images via exec"))
+        .prompt(PromptRequest::new(prompt))
         .await
-        .map_err(|e| format!("agy cm img admit: {e}"))?
+        .map_err(|e| format!("{label} admit: {e}"))?
         .result()
         .await
-        .map_err(|e| format!("agy cm img turn: {e}"))?;
-    let bodies = sender.bodies.get();
+        .map_err(|e| format!("{label} turn: {e}"))?;
+    Ok((sender.bodies.get(), tool_result_events(&mut events)))
+}
+
+async fn run_code_mode(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
+    let tools = nanocode::antigravity::host_tools(
+        std::env::temp_dir(),
+        std::env::temp_dir().join("nanocode-sim-agy-cm-img"),
+        Arc::clone(&fixtures.files) as Arc<dyn FileHost>,
+        Arc::new(NoShell),
+    )
+    .map_err(|e| format!("agy cm img host_tools: {e}"))?;
+    let code = r#"
+image("/sim/valid.png");
+const res = await tools.read_file({ Path: "/sim/noext" });
+image(res);
+image(res.content[0]);
+await tools.read_file({ Path: "/sim/doc.pdf" });
+"#;
+    let (bodies, results) = run_code_mode_turn(
+        kv,
+        tools,
+        "agy cm img",
+        code,
+        "show images via exec",
+        "saw code mode images",
+    )
+    .await?;
+    let payloads = results
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect::<Vec<_>>();
     verify_code_mode_bodies(&bodies, fixtures)?;
-    verify_code_mode_event(&tool_results(&mut events), fixtures)?;
+    verify_code_mode_event(&payloads, fixtures)?;
     verify_custom_read_schema()?;
     Ok(bodies.len() as u64)
 }
@@ -899,43 +922,20 @@ async fn run_nested_read_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64,
         Arc::new(NoShell),
     )
     .map_err(|e| format!("agy nested img host_tools: {e}"))?;
-    let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
     let code = r#"
 const img = await tools.read_file({ Path: "/sim/large.png" });
 image(img);
 await tools.read_file({ Path: "/sim/large.pdf" });
 "#;
-    let sender = ScriptedSender::new(vec![
-        finish_chunk(
-            vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
-            Some("STOP"),
-        ),
-        stop_chunk("saw nested inline media"),
-    ]);
-    let runtime = Nanocode::builder()
-        .tools(tools)
-        .durability(store)
-        .runner_management(false)
-        .workspace(std::env::temp_dir())
-        .google(test_harness(Arc::clone(&sender) as Arc<dyn Sender>, false))
-        .for_backend::<Gemini>()
-        .model("gemini-4-neon")
-        .build()
-        .map_err(|e| format!("agy nested img runtime: {e}"))?;
-    let (agent, mut events) = runtime
-        .spawn()
-        .build()
-        .await
-        .map_err(|e| format!("agy nested img spawn: {e}"))?;
-    agent
-        .prompt(PromptRequest::new("read large media via exec"))
-        .await
-        .map_err(|e| format!("agy nested img admit: {e}"))?
-        .result()
-        .await
-        .map_err(|e| format!("agy nested img turn: {e}"))?;
-    let results = tool_result_events(&mut events);
-    let bodies = sender.bodies.get();
+    let (bodies, results) = run_code_mode_turn(
+        kv,
+        tools,
+        "agy nested img",
+        code,
+        "read large media via exec",
+        "saw nested inline media",
+    )
+    .await?;
     verify_nested_read_inline(&results, &bodies, fixtures)?;
     Ok(bodies.len() as u64)
 }
@@ -1106,40 +1106,17 @@ async fn run_nested_mcp_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, 
         )
         .build()
         .map_err(|e| format!("agy nested mcp tools: {e}"))?;
-    let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
-    let code = "await tools.attach({});";
-    let sender = ScriptedSender::new(vec![
-        finish_chunk(
-            vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
-            Some("STOP"),
-        ),
-        stop_chunk("saw nested mcp media"),
-    ]);
-    let runtime = Nanocode::builder()
-        .tools(tools)
-        .durability(store)
-        .runner_management(false)
-        .workspace(std::env::temp_dir())
-        .google(test_harness(Arc::clone(&sender) as Arc<dyn Sender>, false))
-        .for_backend::<Gemini>()
-        .model("gemini-4-neon")
-        .build()
-        .map_err(|e| format!("agy nested mcp runtime: {e}"))?;
-    let (agent, mut events) = runtime
-        .spawn()
-        .build()
-        .await
-        .map_err(|e| format!("agy nested mcp spawn: {e}"))?;
-    agent
-        .prompt(PromptRequest::new("attach mcp media via exec"))
-        .await
-        .map_err(|e| format!("agy nested mcp admit: {e}"))?
-        .result()
-        .await
-        .map_err(|e| format!("agy nested mcp turn: {e}"))?;
-    let results = tool_result_events(&mut events);
+    let (bodies, results) = run_code_mode_turn(
+        kv,
+        tools,
+        "agy nested mcp",
+        "await tools.attach({});",
+        "attach mcp media via exec",
+        "saw nested mcp media",
+    )
+    .await?;
     verify_nested_mcp_inline(&results, fixtures)?;
-    Ok(sender.bodies.get().len() as u64)
+    Ok(bodies.len() as u64)
 }
 
 fn verify_nested_mcp_structured(

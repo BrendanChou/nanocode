@@ -1,11 +1,11 @@
+use nanocode_durability::BlobUrl;
+use nanocode_tool_host::contract::{ToolOutputBody, ToolOutputContent};
 use serde_json::{Map, Value, json};
 
-use crate::tools::{ToolOutputBody, ToolOutputContent};
-
-pub const EVENT_INLINE_BYTES: usize = 256;
+pub(crate) const EVENT_INLINE_BYTES: usize = 256;
 
 #[must_use]
-pub fn redacted_data_url(mime_type: &str, encoded_bytes: usize) -> String {
+pub(crate) fn redacted_data_url(mime_type: &str, encoded_bytes: usize) -> String {
     format!("data:{mime_type};base64,[omitted base64: {encoded_bytes} bytes]")
 }
 
@@ -32,7 +32,7 @@ fn redact_base64_data_url(url: &str) -> Option<(String, usize)> {
 }
 
 #[must_use]
-pub fn tool_output_body_value(body: &ToolOutputBody, redact: bool) -> Value {
+pub(crate) fn tool_output_body_value(body: &ToolOutputBody, redact: bool) -> Value {
     match body {
         ToolOutputBody::Text(text) => Value::String(text.clone()),
         ToolOutputBody::Content(items) => Value::Array(
@@ -135,8 +135,8 @@ fn enter_value<'a>(value: &'a Value, stack: &mut Vec<RedactFrame<'a>>) -> Option
     }
 }
 
-fn carries_media_url(output: Option<&ToolOutputBody>, candidate: &str) -> bool {
-    let Some(ToolOutputBody::Content(items)) = output else {
+fn carries_media_url(output: &ToolOutputBody, candidate: &str) -> bool {
+    let ToolOutputBody::Content(items) = output else {
         return false;
     };
     items.iter().any(|item| match item {
@@ -151,7 +151,7 @@ fn redacted_entry(
     source: &Map<String, Value>,
     key: &str,
     value: &Value,
-    output: Option<&ToolOutputBody>,
+    output: &ToolOutputBody,
 ) -> Option<(String, usize)> {
     let text = value.as_str()?;
     let kind = source.get("type").and_then(Value::as_str);
@@ -166,7 +166,7 @@ fn redacted_entry(
                     .iter()
                     .any(|name| source.get(*name).is_some_and(Value::is_string))
                 && text.len() > EVENT_INLINE_BYTES
-                && !text.starts_with("nanocode-blob:") =>
+                && !BlobUrl::is_blob_url(text) =>
         {
             Some((redacted_placeholder(text.len()), text.len()))
         }
@@ -175,7 +175,7 @@ fn redacted_entry(
 }
 
 #[must_use]
-pub fn redacted_value(root: &Value, output: Option<&ToolOutputBody>) -> Value {
+pub(crate) fn redacted_value(root: &Value, output: &ToolOutputBody) -> Value {
     let mut stack = Vec::new();
     let mut current = enter_value(root, &mut stack);
     loop {

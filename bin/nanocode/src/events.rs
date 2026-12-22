@@ -1839,11 +1839,9 @@ fn media_label(kind: &str, map: &serde_json::Map<String, Value>, keys: &[&str]) 
         }))
         .find_map(media_name)
         .or_else(|| {
-            ["mimeType", "mime_type"]
-                .into_iter()
-                .filter_map(|key| map.get(key).and_then(Value::as_str))
-                .chain(source.and_then(|source| source.get("media_type").and_then(Value::as_str)))
-                .find(|mime| !mime.is_empty())
+            source
+                .and_then(|source| source.get("media_type").and_then(Value::as_str))
+                .filter(|mime| !mime.is_empty())
         })
         .unwrap_or("attached");
     format!("[{kind}: {name}]")

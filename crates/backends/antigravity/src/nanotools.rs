@@ -111,16 +111,16 @@ impl CodeModeObserver for Observer<'_> {
                     "started_after_ns": call.started_after_ns,
                 });
                 payload["result"] =
-                    nanocode_types::event_media::tool_output_body_value(&call.output, !keep_base64);
+                    crate::event_media::tool_output_body_value(&call.output, !keep_base64);
                 if !crate::sim::mutated(crate::sim::Mutation::NestedResultUnparented) {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
                 if !call.structured_result.is_null() {
                     payload["structured_result"] = match keep_base64 {
                         true => call.structured_result.clone(),
-                        false => nanocode_types::event_media::redacted_value(
+                        false => crate::event_media::redacted_value(
                             &call.structured_result,
-                            Some(&call.output),
+                            &call.output,
                         ),
                     };
                 }
