@@ -101,19 +101,28 @@ impl CodeModeObserver for Observer<'_> {
                 );
             }
             CodeModeUpdate::NestedCallCompleted(call) => {
+                let keep_base64 =
+                    crate::sim::mutated(crate::sim::Mutation::NestedToolResultBase64Kept);
                 let mut payload = json!({
                     "call_id": call.call_id,
                     "tool": call.name,
                     "status": if call.success { "completed" } else { "failed" },
                     "duration_ns": call.duration_ns,
                     "started_after_ns": call.started_after_ns,
-                    "result": call.output,
                 });
+                payload["result"] =
+                    nanocode_types::event_media::tool_output_body_value(&call.output, !keep_base64);
                 if !crate::sim::mutated(crate::sim::Mutation::NestedResultUnparented) {
                     payload["parent_call_id"] = json!(self.parent(&call.call_id));
                 }
                 if !call.structured_result.is_null() {
-                    payload["structured_result"] = call.structured_result.clone();
+                    payload["structured_result"] = match keep_base64 {
+                        true => call.structured_result.clone(),
+                        false => nanocode_types::event_media::redacted_value(
+                            &call.structured_result,
+                            Some(&call.output),
+                        ),
+                    };
                 }
                 crate::driver::emit(self.events, AgentEventKind::ToolResult, payload);
             }

@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-use nanocode_agent_core::events::AgentEventKind;
+use nanocode_agent_core::events::{AgentEvent, AgentEventData, AgentEventKind, ToolEvent};
 use nanocode_durability::{BlobUrl, MemoryBlobStore};
 use nanocode_http::layer::{BoxFuture, Error as HttpError, Request, Response, Sender};
 use nanocode_http::types::StatusCode;
@@ -9,6 +9,7 @@ use nanocode_tool_host::ToolDefinition;
 use nanocode_tool_host::image::{
     Encoding, Format, Image, ImageHistory, Pixels, encode, encode_png,
 };
+use nanocode_types_core::tools::{ToolOutputBody, ToolOutputContent};
 
 use super::*;
 
@@ -119,7 +120,32 @@ struct Fixtures {
     jpeg_b64: String,
     webp_b64: String,
     pdf_b64: String,
+    large_png_b64: String,
+    large_pdf_b64: String,
+    large_audio_b64: String,
     files: Arc<ImageFiles>,
+}
+
+fn add_edge_fixtures(entries: &mut BTreeMap<PathBuf, Vec<u8>>) {
+    entries.insert(
+        PathBuf::from("/sim/corrupt.png"),
+        b"\x89PNG\r\n\x1a\nnot-a-valid-png".to_vec(),
+    );
+    entries.insert(PathBuf::from("/sim/junk.png"), vec![0x00, 0x01, 0x02, 0xFF]);
+    entries.insert(
+        PathBuf::from("/sim/badext.png"),
+        b"<html>404</html>\n".to_vec(),
+    );
+    entries.insert(PathBuf::from("/sim/empty.png"), Vec::new());
+    entries.insert(
+        PathBuf::from("/sim/bm25.txt"),
+        b"BM25 ranking algorithm\nline 2\n".to_vec(),
+    );
+    let mut oversized = vec![0u8; nanocode_backend_antigravity_tools::MAX_IMAGE_BYTES + 1];
+    if let Some(header) = oversized.get_mut(..8) {
+        header.copy_from_slice(b"\x89PNG\r\n\x1a\n");
+    }
+    entries.insert(PathBuf::from("/sim/oversized.png"), oversized);
 }
 
 fn build_fixtures() -> Result<Fixtures, String> {
@@ -162,32 +188,31 @@ fn build_fixtures() -> Result<Fixtures, String> {
     entries.insert(PathBuf::from("/sim/pic.webp"), webp.clone());
     entries.insert(PathBuf::from("/sim/anim.gif"), gif);
     entries.insert(PathBuf::from("/sim/noext_bmp"), bmp);
-    entries.insert(
-        PathBuf::from("/sim/corrupt.png"),
-        b"\x89PNG\r\n\x1a\nnot-a-valid-png".to_vec(),
-    );
-    entries.insert(PathBuf::from("/sim/junk.png"), vec![0x00, 0x01, 0x02, 0xFF]);
-    entries.insert(
-        PathBuf::from("/sim/badext.png"),
-        b"<html>404</html>\n".to_vec(),
-    );
-    entries.insert(PathBuf::from("/sim/empty.png"), Vec::new());
-    entries.insert(
-        PathBuf::from("/sim/bm25.txt"),
-        b"BM25 ranking algorithm\nline 2\n".to_vec(),
-    );
-    let mut oversized = vec![0u8; nanocode_backend_antigravity_tools::MAX_IMAGE_BYTES + 1];
-    if let Some(header) = oversized.get_mut(..8) {
-        header.copy_from_slice(b"\x89PNG\r\n\x1a\n");
-    }
-    entries.insert(PathBuf::from("/sim/oversized.png"), oversized);
+    add_edge_fixtures(&mut entries);
     let pdf = b"%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R >>\n%%EOF\n";
     entries.insert(PathBuf::from("/sim/doc.pdf"), pdf.to_vec());
+    let mut rng = Rng::derive(0, "antigravity inline media");
+    let noise = (0..768)
+        .map(|_| rng.draw().to_le_bytes()[0])
+        .collect::<Vec<_>>();
+    let large_image = Image::new(16, 16, Pixels::Rgb8(noise.clone()))
+        .ok_or("16x16 rgb image dimensions match buffer")?;
+    let large_png = encode_png(&large_image);
+    let large_pdf = [b"%PDF-1.4\n".as_slice(), noise.as_slice()].concat();
+    let large_audio = [b"RIFF".as_slice(), noise.as_slice()].concat();
+    let large_png_b64 = nanocode_sys::base64::STANDARD.encode(&large_png);
+    let large_pdf_b64 = nanocode_sys::base64::STANDARD.encode(&large_pdf);
+    let large_audio_b64 = nanocode_sys::base64::STANDARD.encode(&large_audio);
+    entries.insert(PathBuf::from("/sim/large.png"), large_png);
+    entries.insert(PathBuf::from("/sim/large.pdf"), large_pdf);
     Ok(Fixtures {
         png_b64: nanocode_sys::base64::STANDARD.encode(&png),
         jpeg_b64: nanocode_sys::base64::STANDARD.encode(&jpeg),
         webp_b64: nanocode_sys::base64::STANDARD.encode(&webp),
         pdf_b64: nanocode_sys::base64::STANDARD.encode(pdf),
+        large_png_b64,
+        large_pdf_b64,
+        large_audio_b64,
         files: Arc::new(ImageFiles { entries }),
     })
 }
@@ -279,14 +304,22 @@ async fn run_direct(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
     Ok(calls)
 }
 
-fn tool_results(events: &mut nanocode::AgentEvents) -> Vec<Value> {
+fn tool_result_events(events: &mut nanocode::AgentEvents) -> Vec<(AgentEvent, Value)> {
     let mut results = Vec::new();
     while let Some(event) = events.try_recv() {
         if event.kind == AgentEventKind::ToolResult {
-            results.push(serde_json::from_str(event.payload.get()).unwrap_or(Value::Null));
+            let value = serde_json::from_str(event.payload.get()).unwrap_or(Value::Null);
+            results.push((event, value));
         }
     }
     results
+}
+
+fn tool_results(events: &mut nanocode::AgentEvents) -> Vec<Value> {
+    tool_result_events(events)
+        .into_iter()
+        .map(|(_, value)| value)
+        .collect()
 }
 
 fn verify_direct_events(results: &[Value], fixtures: &Fixtures) -> Result<(), String> {
@@ -710,6 +743,8 @@ const ATTACH: &str = "attach";
 struct Attach {
     image_url: String,
     file_data: String,
+    audio_url: Option<String>,
+    mixed_case_image_url: Option<String>,
 }
 
 impl nanocode::FunctionHandler for Attach {
@@ -720,31 +755,26 @@ impl nanocode::FunctionHandler for Attach {
         _context: nanocode::tools::ToolContext<'a>,
     ) -> nanocode::HostFuture<'a, Result<Value, String>> {
         Box::pin(async move {
-            Ok(json!({"content": [
-                {"type": "input_text", "text": "attached media"},
-                {"type": "input_image", "image_url": self.image_url, "detail": "auto"},
-                {"type": "input_file", "file_data": self.file_data},
-            ]}))
+            let mut items = vec![
+                json!({"type": "input_text", "text": "attached media"}),
+                json!({"type": "input_image", "image_url": self.image_url, "detail": "auto"}),
+                json!({"type": "input_file", "file_data": self.file_data}),
+            ];
+            if let Some(audio_url) = &self.audio_url {
+                items.push(json!({"type": "input_audio", "audio_url": audio_url}));
+            }
+            if let Some(mixed_url) = &self.mixed_case_image_url {
+                items
+                    .push(json!({"type": "input_image", "image_url": mixed_url, "detail": "auto"}));
+            }
+            Ok(json!({"content": items}))
         })
     }
 }
 
-fn inline_media() -> Result<(String, String), String> {
-    let mut rng = Rng::derive(0, "antigravity inline media");
-    let noise = (0..768)
-        .map(|_| rng.draw().to_le_bytes()[0])
-        .collect::<Vec<_>>();
-    let image = Image::new(16, 16, Pixels::Rgb8(noise.clone()))
-        .ok_or("16x16 rgb image dimensions match buffer")?;
-    let pdf = [b"%PDF-1.4\n".as_slice(), noise.as_slice()].concat();
-    Ok((
-        nanocode_sys::base64::STANDARD.encode(encode_png(&image)),
-        nanocode_sys::base64::STANDARD.encode(&pdf),
-    ))
-}
-
-async fn run_inline(kv: &SimSql) -> Result<u64, String> {
-    let (png_b64, pdf_b64) = inline_media()?;
+async fn run_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
+    let png_b64 = &fixtures.large_png_b64;
+    let pdf_b64 = &fixtures.large_pdf_b64;
     let tools = Tools::builder()
         .without_defaults()
         .tool(
@@ -755,6 +785,8 @@ async fn run_inline(kv: &SimSql) -> Result<u64, String> {
                 Arc::new(Attach {
                     image_url: format!("data:image/png;base64,{png_b64}"),
                     file_data: format!("data:application/pdf;base64,{pdf_b64}"),
+                    audio_url: None,
+                    mixed_case_image_url: None,
                 }),
             )
             .content_results(true),
@@ -793,7 +825,7 @@ async fn run_inline(kv: &SimSql) -> Result<u64, String> {
         .map_err(|e| format!("agy inline turn: {e}"))?;
     let results = tool_results(&mut events);
     let bodies = sender.bodies.get();
-    verify_inline(&results, &bodies, &png_b64, &pdf_b64)?;
+    verify_inline(&results, &bodies, png_b64, pdf_b64)?;
     Ok(bodies.len() as u64)
 }
 
@@ -853,12 +885,374 @@ fn verify_inline(
     Ok(())
 }
 
+async fn run_nested_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
+    let read_calls = run_nested_read_inline(kv, fixtures).await?;
+    let mcp_calls = run_nested_mcp_inline(kv, fixtures).await?;
+    Ok(read_calls + mcp_calls)
+}
+
+async fn run_nested_read_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
+    let tools = nanocode::antigravity::host_tools(
+        std::env::temp_dir(),
+        std::env::temp_dir().join("nanocode-sim-agy-nested-img"),
+        Arc::clone(&fixtures.files) as Arc<dyn FileHost>,
+        Arc::new(NoShell),
+    )
+    .map_err(|e| format!("agy nested img host_tools: {e}"))?;
+    let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
+    let code = r#"
+const img = await tools.read_file({ Path: "/sim/large.png" });
+image(img);
+await tools.read_file({ Path: "/sim/large.pdf" });
+"#;
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("saw nested inline media"),
+    ]);
+    let runtime = Nanocode::builder()
+        .tools(tools)
+        .durability(store)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(test_harness(Arc::clone(&sender) as Arc<dyn Sender>, false))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|e| format!("agy nested img runtime: {e}"))?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|e| format!("agy nested img spawn: {e}"))?;
+    agent
+        .prompt(PromptRequest::new("read large media via exec"))
+        .await
+        .map_err(|e| format!("agy nested img admit: {e}"))?
+        .result()
+        .await
+        .map_err(|e| format!("agy nested img turn: {e}"))?;
+    let results = tool_result_events(&mut events);
+    let bodies = sender.bodies.get();
+    verify_nested_read_inline(&results, &bodies, fixtures)?;
+    Ok(bodies.len() as u64)
+}
+
+fn nested_under_exec<'a>(
+    results: &'a [(AgentEvent, Value)],
+    tool: &str,
+) -> Result<Vec<&'a (AgentEvent, Value)>, String> {
+    let exec_call_id = results
+        .iter()
+        .find_map(|(_, value)| {
+            (value["tool"] == "exec" && value.get("parent_call_id").is_none())
+                .then(|| value["call_id"].as_str())
+                .flatten()
+        })
+        .ok_or_else(|| format!("missing top-level exec ToolResult event for nested {tool}"))?;
+    let nested = results
+        .iter()
+        .filter(|(_, value)| {
+            value["tool"] == tool && value["parent_call_id"].as_str() == Some(exec_call_id)
+        })
+        .collect::<Vec<_>>();
+    for (_, value) in &nested {
+        if value["status"].as_str() != Some("completed") || value.get("truncated").is_some() {
+            return Err(format!(
+                "nested {tool} event status/truncated mismatch: {value}"
+            ));
+        }
+    }
+    Ok(nested)
+}
+
+fn has_base64_leak(results: &[(AgentEvent, Value)], needles: &[&str]) -> bool {
+    results.iter().any(|(event, _)| {
+        let payload = event.payload.get();
+        needles.iter().any(|needle| payload.contains(needle))
+    })
+}
+
+fn verify_decoded_image(event: &AgentEvent, expected_url: &str) -> Result<(), String> {
+    match event.data() {
+        Ok(AgentEventData::Tool(ToolEvent::Result(decoded))) => {
+            let ToolOutputBody::Content(items) = &decoded.result else {
+                return Err(format!("decoded PNG result is not content: {decoded:?}"));
+            };
+            let decoded_url = items.get(1).and_then(|item| match item {
+                ToolOutputContent::InputImage { image_url, .. } => Some(image_url.as_str()),
+                _ => None,
+            });
+            if decoded_url != Some(expected_url) {
+                return Err(format!("decoded PNG event URL mismatch: {decoded:?}"));
+            }
+            Ok(())
+        }
+        other => Err(format!(
+            "failed to decode redacted nested PNG ToolResult event: {other:?}"
+        )),
+    }
+}
+
+fn verify_nested_read_model_parts(bodies: &[Value], fixtures: &Fixtures) -> Result<(), String> {
+    let sent = bodies
+        .get(1)
+        .and_then(|body| body.pointer("/contents/2/parts/0/functionResponse/parts"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let whole = [
+        ("image/png", fixtures.large_png_b64.as_str()),
+        ("application/pdf", fixtures.large_pdf_b64.as_str()),
+    ];
+    let kept = sent.iter().zip(whole).all(|(part, (mime, data))| {
+        part["inlineData"]["mimeType"] == mime && part["inlineData"]["data"] == data
+    });
+    if bodies.len() != 2 || sent.len() != whole.len() || !kept {
+        return Err("agy nested inline model request lost its media parts".to_owned());
+    }
+    Ok(())
+}
+
+fn verify_nested_read_inline(
+    results: &[(AgentEvent, Value)],
+    bodies: &[Value],
+    fixtures: &Fixtures,
+) -> Result<(), String> {
+    verify_nested_read_model_parts(bodies, fixtures)?;
+    let png_bytes = fixtures.large_png_b64.len();
+    let pdf_bytes = fixtures.large_pdf_b64.len();
+    let png_url = format!("data:image/png;base64,[omitted base64: {png_bytes} bytes]");
+    let pdf_url = format!("data:application/pdf;base64,[omitted base64: {pdf_bytes} bytes]");
+    let nested = nested_under_exec(results, "read_file")?;
+    let [(png_event, png_val), (pdf_event, pdf_val)] = nested.as_slice() else {
+        return Err(format!(
+            "expected 2 nested read_file events, got {}",
+            nested.len()
+        ));
+    };
+    let expected_png = json!({
+        "type": "input_image",
+        "image_url": png_url,
+        "detail": "auto",
+        "encoded_bytes": png_bytes,
+    });
+    let expected_pdf = json!({
+        "type": "input_file",
+        "file_data": pdf_url,
+        "filename": "large.pdf",
+        "encoded_bytes": pdf_bytes,
+    });
+    if png_val["result"].get(1) != Some(&expected_png)
+        || png_val["structured_result"]["content"].get(0) != Some(&expected_png)
+    {
+        return Err(format!(
+            "nested read_file PNG event is not redacted: {png_val}"
+        ));
+    }
+    if pdf_val["result"].get(1) != Some(&expected_pdf)
+        || pdf_val["structured_result"]["content"].get(0) != Some(&expected_pdf)
+    {
+        return Err(format!(
+            "nested read_file PDF event is not redacted: {pdf_val}"
+        ));
+    }
+    verify_decoded_image(png_event, &png_url)?;
+    if !matches!(
+        pdf_event.data(),
+        Ok(AgentEventData::Tool(ToolEvent::Result(_)))
+    ) {
+        return Err("failed to decode redacted nested PDF ToolResult event".to_owned());
+    }
+    if has_base64_leak(
+        results,
+        &[
+            fixtures.large_png_b64.as_str(),
+            fixtures.large_pdf_b64.as_str(),
+        ],
+    ) {
+        return Err("nested read_file tool result events leaked inline base64".to_owned());
+    }
+    Ok(())
+}
+
+async fn run_nested_mcp_inline(kv: &SimSql, fixtures: &Fixtures) -> Result<u64, String> {
+    let tools = Tools::builder()
+        .without_defaults()
+        .tool(
+            nanocode::FunctionTool::new(
+                ATTACH,
+                "Attach simulated media",
+                json!({"type": "object", "properties": {}}),
+                Arc::new(Attach {
+                    image_url: format!("data:image/png;base64,{}", fixtures.large_png_b64),
+                    file_data: format!(
+                        "data:application/pdf;base64;charset=utf-8,{}",
+                        fixtures.large_pdf_b64
+                    ),
+                    audio_url: Some(format!(
+                        "data:audio/wav;base64,{}",
+                        fixtures.large_audio_b64
+                    )),
+                    mixed_case_image_url: Some(format!(
+                        "DATA:image/png;BASE64,{}",
+                        fixtures.large_png_b64
+                    )),
+                }),
+            )
+            .content_results(true),
+        )
+        .build()
+        .map_err(|e| format!("agy nested mcp tools: {e}"))?;
+    let store = nanocode::session_store(kv.store()).map_err(|e| format!("session store: {e}"))?;
+    let code = "await tools.attach({});";
+    let sender = ScriptedSender::new(vec![
+        finish_chunk(
+            vec![json!({"functionCall": {"name": "exec", "args": {"code": code}}})],
+            Some("STOP"),
+        ),
+        stop_chunk("saw nested mcp media"),
+    ]);
+    let runtime = Nanocode::builder()
+        .tools(tools)
+        .durability(store)
+        .runner_management(false)
+        .workspace(std::env::temp_dir())
+        .google(test_harness(Arc::clone(&sender) as Arc<dyn Sender>, false))
+        .for_backend::<Gemini>()
+        .model("gemini-4-neon")
+        .build()
+        .map_err(|e| format!("agy nested mcp runtime: {e}"))?;
+    let (agent, mut events) = runtime
+        .spawn()
+        .build()
+        .await
+        .map_err(|e| format!("agy nested mcp spawn: {e}"))?;
+    agent
+        .prompt(PromptRequest::new("attach mcp media via exec"))
+        .await
+        .map_err(|e| format!("agy nested mcp admit: {e}"))?
+        .result()
+        .await
+        .map_err(|e| format!("agy nested mcp turn: {e}"))?;
+    let results = tool_result_events(&mut events);
+    verify_nested_mcp_inline(&results, fixtures)?;
+    Ok(sender.bodies.get().len() as u64)
+}
+
+fn verify_nested_mcp_structured(
+    structured: &Value,
+    png_url: &str,
+    png_bytes: usize,
+    audio_bytes: usize,
+) -> Result<(), String> {
+    let mcp = structured["content"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let mcp_image_ok = mcp.get(1).is_some_and(|block| {
+        block["type"] == "image"
+            && block["mimeType"] == "image/png"
+            && block["data"] == format!("[omitted base64: {png_bytes} bytes]")
+            && block["encoded_bytes"] == png_bytes
+    });
+    let mcp_audio_ok = mcp.get(3).is_some_and(|block| {
+        block["type"] == "audio"
+            && block["mimeType"] == "audio/wav"
+            && block["data"] == format!("[omitted base64: {audio_bytes} bytes]")
+            && block["encoded_bytes"] == audio_bytes
+    });
+    let mixed_fallback_ok = mcp.get(4).is_some_and(|block| {
+        block["type"] == "text" && block["text"] == png_url && block["encoded_bytes"] == png_bytes
+    });
+    if !mcp_image_ok || !mcp_audio_ok || !mixed_fallback_ok {
+        return Err(format!(
+            "nested attach structured_result MCP media is not redacted: {structured}"
+        ));
+    }
+    Ok(())
+}
+
+fn verify_nested_mcp_inline(
+    results: &[(AgentEvent, Value)],
+    fixtures: &Fixtures,
+) -> Result<(), String> {
+    let nested = nested_under_exec(results, ATTACH)?;
+    let [(event, value)] = nested.as_slice() else {
+        return Err(format!(
+            "expected 1 nested attach event, got {}",
+            nested.len()
+        ));
+    };
+    let png_bytes = fixtures.large_png_b64.len();
+    let pdf_bytes = fixtures.large_pdf_b64.len();
+    let audio_bytes = fixtures.large_audio_b64.len();
+    let png_url = format!("data:image/png;base64,[omitted base64: {png_bytes} bytes]");
+    let expected_result = [
+        json!({
+            "type": "input_image",
+            "image_url": png_url,
+            "detail": "auto",
+            "encoded_bytes": png_bytes,
+        }),
+        json!({
+            "type": "input_file",
+            "file_data": format!("data:application/pdf;base64,[omitted base64: {pdf_bytes} bytes]"),
+            "encoded_bytes": pdf_bytes,
+        }),
+        json!({
+            "type": "input_audio",
+            "audio_url": format!("data:audio/wav;base64,[omitted base64: {audio_bytes} bytes]"),
+            "encoded_bytes": audio_bytes,
+        }),
+        json!({
+            "type": "input_image",
+            "image_url": png_url,
+            "detail": "auto",
+            "encoded_bytes": png_bytes,
+        }),
+    ];
+    let items = value["result"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if items.get(1..) != Some(expected_result.as_slice()) {
+        return Err(format!(
+            "nested attach result is not redacted: {}",
+            value["result"]
+        ));
+    }
+    verify_nested_mcp_structured(
+        &value["structured_result"],
+        &png_url,
+        png_bytes,
+        audio_bytes,
+    )?;
+    if !matches!(event.data(), Ok(AgentEventData::Tool(ToolEvent::Result(_)))) {
+        return Err("failed to decode redacted nested attach ToolResult event".to_owned());
+    }
+    if has_base64_leak(
+        results,
+        &[
+            fixtures.large_png_b64.as_str(),
+            fixtures.large_pdf_b64.as_str(),
+            fixtures.large_audio_b64.as_str(),
+        ],
+    ) {
+        return Err("nested attach tool result events leaked inline base64".to_owned());
+    }
+    Ok(())
+}
+
 async fn run_all(kv: SimSql) -> Result<u64, String> {
     let fixtures = build_fixtures()?;
     let direct_calls = run_direct(&kv, &fixtures).await?;
     let code_mode_calls = run_code_mode(&kv, &fixtures).await?;
-    let inline_calls = run_inline(&kv).await?;
-    Ok(direct_calls + code_mode_calls + inline_calls)
+    let inline_calls = run_inline(&kv, &fixtures).await?;
+    let nested_calls = run_nested_inline(&kv, &fixtures).await?;
+    Ok(direct_calls + code_mode_calls + inline_calls + nested_calls)
 }
 
 pub(super) fn simulate(seed: u64) -> (u64, Vec<String>) {

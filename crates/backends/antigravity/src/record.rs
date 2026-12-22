@@ -263,8 +263,6 @@ fn media(mime_type: &str, url: String) -> ToolOutputContent {
     }
 }
 
-const EVENT_INLINE_BYTES: usize = 256;
-
 pub(crate) fn event_result(text: &str, parts: &[Part]) -> Value {
     if parts.is_empty() || crate::sim::mutated(crate::sim::Mutation::ToolResultPartsDropped) {
         return Value::String(text.to_owned());
@@ -292,14 +290,11 @@ fn event_text(text: &str) -> Value {
 
 fn event_media(inline: &InlineData) -> Value {
     let bytes = inline.data.len();
-    let omitted = bytes > EVENT_INLINE_BYTES
+    let omitted = bytes > nanocode_types::event_media::EVENT_INLINE_BYTES
         && !nanocode_durability::BlobUrl::is_blob_url(&inline.data)
         && !crate::sim::mutated(crate::sim::Mutation::ToolResultBase64Kept);
     let url = match omitted {
-        true => format!(
-            "data:{};base64,[omitted base64: {bytes} bytes]",
-            inline.mime_type
-        ),
+        true => nanocode_types::event_media::redacted_data_url(&inline.mime_type, bytes),
         false => media_url(inline),
     };
     let mut item = json!(media(&inline.mime_type, url));

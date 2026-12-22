@@ -146,13 +146,14 @@ pub enum AntigravityMutation {
     NestedPdfHidden,
     ToolResultPartsDropped,
     ToolResultBase64Kept,
+    NestedToolResultBase64Kept,
     UnsentCellMoved,
     UnsentCellAnyOutcome,
     CompositeRecoverShortCircuitsUnsent,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 75] = [
+    const ALL: [Self; 76] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -225,6 +226,7 @@ impl AntigravityMutation {
         Self::NestedPdfHidden,
         Self::ToolResultPartsDropped,
         Self::ToolResultBase64Kept,
+        Self::NestedToolResultBase64Kept,
         Self::UnsentCellMoved,
         Self::UnsentCellAnyOutcome,
         Self::CompositeRecoverShortCircuitsUnsent,
@@ -310,6 +312,7 @@ impl AntigravityMutation {
             Self::NestedPdfHidden => "antigravity_nested_pdf_hidden",
             Self::ToolResultPartsDropped => "antigravity_tool_result_parts_dropped",
             Self::ToolResultBase64Kept => "antigravity_tool_result_base64_kept",
+            Self::NestedToolResultBase64Kept => "antigravity_nested_tool_result_base64_kept",
             Self::UnsentCellMoved => "antigravity_unsent_cell_moved",
             Self::UnsentCellAnyOutcome => "antigravity_unsent_cell_any_outcome",
             Self::CompositeRecoverShortCircuitsUnsent => {
@@ -372,6 +375,7 @@ impl AntigravityMutation {
             Self::NestedPdfHidden => Production::NestedPdfHidden,
             Self::ToolResultPartsDropped => Production::ToolResultPartsDropped,
             Self::ToolResultBase64Kept => Production::ToolResultBase64Kept,
+            Self::NestedToolResultBase64Kept => Production::NestedToolResultBase64Kept,
             Self::UnsentCellMoved => Production::UnsentCellMoved,
             Self::UnsentCellAnyOutcome => Production::UnsentCellAnyOutcome,
             Self::CompositeRecoverShortCircuitsUnsent
@@ -519,6 +523,7 @@ impl AntigravityMutation {
             | Self::NestedPdfHidden
             | Self::ToolResultPartsDropped
             | Self::ToolResultBase64Kept
+            | Self::NestedToolResultBase64Kept
             | Self::UnsentCellMoved
             | Self::UnsentCellAnyOutcome
             | Self::LocalSettlementUnlogged
@@ -1693,7 +1698,7 @@ fn simulate(seed: u64, mutation: AntigravityMutation) -> Outcome {
     stats.epochs += 1;
     wrong.extend(environment::simulate(seed));
     let (calls, errors) = read_image::simulate(seed);
-    stats.cases += 3;
+    stats.cases += 5;
     stats.epochs += 1;
     stats.model_calls += calls;
     digest = fnv(digest, &calls.to_le_bytes());

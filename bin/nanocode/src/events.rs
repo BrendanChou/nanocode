@@ -1803,9 +1803,22 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
                 texts.push(crate::rex_mentions::prompt_display(text).to_owned());
             } else if kind.is_some_and(|kind| kind.contains("image")) {
                 texts.push(media_label("image", map, &["path", "image_url", "file_id"]));
-            } else if matches!(kind, Some("input_file" | "file")) {
-                let keys = ["filename", "path", "file_data", "file_url", "file_id"];
-                texts.push(media_label("file", map, &keys));
+            } else if matches!(kind, Some("input_file" | "file" | "document")) {
+                if let Some(text) = map
+                    .get("source")
+                    .and_then(Value::as_object)
+                    .filter(|source| source.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|source| source.get("data").and_then(Value::as_str))
+                {
+                    texts.push(crate::rex_mentions::prompt_display(text).to_owned());
+                } else {
+                    let keys = ["filename", "path", "file_data", "file_url", "file_id"];
+                    texts.push(media_label("file", map, &keys));
+                }
+            } else if kind.is_some_and(|kind| kind.contains("audio")) {
+                texts.push(media_label("audio", map, &["path", "audio_url", "file_id"]));
+            } else if kind == Some("encrypted_content") {
+                texts.push("[encrypted content]".to_owned());
             } else {
                 map.values().for_each(|item| collect_text(item, texts));
             }
@@ -1815,10 +1828,23 @@ fn collect_text(value: &Value, texts: &mut Vec<String>) {
 }
 
 fn media_label(kind: &str, map: &serde_json::Map<String, Value>, keys: &[&str]) -> String {
+    let source = map.get("source").and_then(Value::as_object);
     let name = keys
         .iter()
         .filter_map(|key| map.get(*key).and_then(Value::as_str))
+        .chain(source.into_iter().flat_map(|source| {
+            ["url", "file_id"]
+                .into_iter()
+                .filter_map(|key| source.get(key).and_then(Value::as_str))
+        }))
         .find_map(media_name)
+        .or_else(|| {
+            ["mimeType", "mime_type"]
+                .into_iter()
+                .filter_map(|key| map.get(key).and_then(Value::as_str))
+                .chain(source.and_then(|source| source.get("media_type").and_then(Value::as_str)))
+                .find(|mime| !mime.is_empty())
+        })
         .unwrap_or("attached");
     format!("[{kind}: {name}]")
 }

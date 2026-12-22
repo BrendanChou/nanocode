@@ -466,6 +466,7 @@ default_table='
 1 canary_antigravity_nested_pdf_hidden canary:8 --scenario antigravity_durable --mutation antigravity_nested_pdf_hidden
 1 canary_antigravity_tool_result_parts_dropped canary:8 --scenario antigravity_durable --mutation antigravity_tool_result_parts_dropped
 1 canary_antigravity_tool_result_base64_kept canary:8 --scenario antigravity_durable --mutation antigravity_tool_result_base64_kept
+1 canary_antigravity_nested_tool_result_base64_kept canary:8 --scenario antigravity_durable --mutation antigravity_nested_tool_result_base64_kept
 1 canary_antigravity_unsent_cell_moved canary:8 --scenario antigravity_durable --mutation antigravity_unsent_cell_moved
 1 canary_antigravity_unsent_cell_any_outcome canary:8 --scenario antigravity_durable --mutation antigravity_unsent_cell_any_outcome
 1 canary_antigravity_composite_recover_short_circuits_unsent canary:8 --scenario antigravity_durable --mutation antigravity_composite_recover_short_circuits_unsent

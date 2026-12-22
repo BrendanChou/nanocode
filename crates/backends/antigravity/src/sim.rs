@@ -89,6 +89,7 @@ pub enum Mutation {
     NestedPdfHidden,
     ToolResultPartsDropped,
     ToolResultBase64Kept,
+    NestedToolResultBase64Kept,
     UnsentCellMoved,
     UnsentCellAnyOutcome,
 }

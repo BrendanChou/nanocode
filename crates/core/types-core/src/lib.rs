@@ -4,6 +4,8 @@ pub use identity::BackendId;
 
 use serde::{Deserialize, Serialize};
 use std::{fmt, path::PathBuf, str::FromStr};
+#[doc(hidden)]
+pub mod event_media;
 pub mod events;
 mod fields;
 pub mod preview;
