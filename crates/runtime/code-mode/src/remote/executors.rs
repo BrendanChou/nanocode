@@ -1361,35 +1361,21 @@ impl CodeModeExecutors {
         })
     }
 
-    fn recovery_routes(
-        &self,
-        placement: Placement,
-    ) -> (Vec<(Arc<str>, Arc<dyn CodeModeHost>)>, bool) {
+    fn recovery_routes(&self, placement: Placement) -> Vec<(Arc<str>, Arc<dyn CodeModeHost>)> {
         let mut routes = Vec::new();
-        let mut uncertain = match placement {
-            Placement::Hand(HandRoute {
-                name,
-                host: Some(host),
-            }) => {
-                routes.push((name, host));
-                false
-            }
-            Placement::Hand(HandRoute { host: None, .. }) | Placement::Local => true,
-        };
+        if let Placement::Hand(HandRoute {
+            name,
+            host: Some(host),
+        }) = placement
+        {
+            routes.push((name, host));
+        }
         self.state.read(|state| {
             if let Some(name) = &state.fallback
                 && !routes.iter().any(|(queued, _)| queued == name)
+                && let Some(host) = state.executors.get(name)
             {
-                match state.executors.get(name) {
-                    Some(host) => routes.push((Arc::clone(name), Arc::clone(host))),
-                    None => uncertain = true,
-                }
-            }
-            if let Some(name) = &state.default
-                && !routes.iter().any(|(queued, _)| queued == name)
-                && !state.executors.contains_key(name)
-            {
-                uncertain = true;
+                routes.push((Arc::clone(name), Arc::clone(host)));
             }
             for (name, host) in &state.executors {
                 if host.runs_cells() && !routes.iter().any(|(queued, _)| queued == name) {
@@ -1397,7 +1383,7 @@ impl CodeModeExecutors {
                 }
             }
         });
-        (routes, uncertain)
+        routes
     }
 }
 
@@ -1527,7 +1513,7 @@ impl CodeModeHost for CodeModeExecutors {
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
         Box::pin(async move {
             let placement = self.ready_placement(context.session_id()).await;
-            let (routes, mut uncertain) = self.recovery_routes(placement);
+            let routes = self.recovery_routes(placement);
             let mut unsent = None;
             let mut non_unsent = None;
             for (name, host) in routes {
@@ -1536,7 +1522,7 @@ impl CodeModeHost for CodeModeExecutors {
                         self.record(context.session_id(), Some(&name), &execution);
                         return Ok(Some(execution));
                     }
-                    Ok(None) => uncertain = true,
+                    Ok(None) => {}
                     Err(error) if error.is_unsent() => {
                         if crate::sim::mutated(crate::sim::Mutation::RecoverShortCircuitsUnsent) {
                             return Err(error);
@@ -1544,15 +1530,16 @@ impl CodeModeHost for CodeModeExecutors {
                         unsent.get_or_insert(error);
                     }
                     Err(error) => {
-                        uncertain = true;
                         non_unsent.get_or_insert(error);
                     }
                 }
             }
-            if !uncertain && let Some(error) = unsent {
+            if let Some(error) = non_unsent {
                 return Err(error);
             }
-            if let Some(error) = non_unsent {
+            if crate::sim::mutated(crate::sim::Mutation::CompositeMissReturnsUnsent)
+                && let Some(error) = unsent
+            {
                 return Err(error);
             }
             Ok(None)

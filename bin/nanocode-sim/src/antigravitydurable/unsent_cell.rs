@@ -19,6 +19,7 @@ const STALL: &str = "stall";
 const PRIMARY: &str = "primary";
 const FALLBACK: &str = "fallback";
 const THIRD: &str = "third";
+const ISOLATED: &str = "isolated";
 const DEFAULT_HAND: &str = "default";
 const SELECTED_HAND: &str = "selected";
 const UNKNOWN_MARKER: &str = "outcome is unknown";
@@ -50,7 +51,8 @@ enum Scenario {
     CompositeDisconnectedDefault,
     NativeCompositeFallbackReply,
     CompositeThirdExecutorUnsent,
-    NativeUnsentWithLocalJournal,
+    CompositeDetachedIsolatedHand,
+    NativeCompositeJournaledMiss,
     NativeUnknownWithoutLocalJournal,
 }
 
@@ -312,8 +314,10 @@ struct Spec {
     yield_time_ms: Option<u64>,
 }
 
+pub(super) const CASES: u64 = Scenario::ALL.len() as u64;
+
 impl Scenario {
-    const ALL: [Self; 15] = [
+    const ALL: [Self; 16] = [
         Self::UnsentJournaledKv,
         Self::UnsentExplicitGateLog,
         Self::UnknownNone,
@@ -327,7 +331,8 @@ impl Scenario {
         Self::CompositeDisconnectedDefault,
         Self::NativeCompositeFallbackReply,
         Self::CompositeThirdExecutorUnsent,
-        Self::NativeUnsentWithLocalJournal,
+        Self::CompositeDetachedIsolatedHand,
+        Self::NativeCompositeJournaledMiss,
         Self::NativeUnknownWithoutLocalJournal,
     ];
 
@@ -356,9 +361,13 @@ impl Scenario {
             Self::CompositeThirdExecutorUnsent => {
                 ("call_composite_third_unsent", "turn-composite-third-unsent")
             }
-            Self::NativeUnsentWithLocalJournal => (
-                "call_native_unsent_local_journal",
-                "turn-native-unsent-local-journal",
+            Self::CompositeDetachedIsolatedHand => (
+                "call_composite_detached_isolated",
+                "turn-composite-detached-isolated",
+            ),
+            Self::NativeCompositeJournaledMiss => (
+                "call_native_composite_journaled_miss",
+                "turn-native-composite-journaled-miss",
             ),
             Self::NativeUnknownWithoutLocalJournal => (
                 "call_native_unknown_no_journal",
@@ -372,7 +381,7 @@ impl Scenario {
             Self::UnsentJournaledKv
             | Self::UnsentExplicitGateLog
             | Self::CompositeThirdExecutorUnsent
-            | Self::NativeUnsentWithLocalJournal => {
+            | Self::NativeCompositeJournaledMiss => {
                 "const p = await tools.probe({}); text('fresh:' + p.call_id + ':' + p.runs);"
             }
             Self::UnknownNone | Self::ErrorMessage | Self::ErrorRefused => {
@@ -386,7 +395,8 @@ impl Scenario {
             }
             Self::CompositeUnknownPrimary
             | Self::CompositeDisconnectedFallback
-            | Self::CompositeDisconnectedDefault => {
+            | Self::CompositeDisconnectedDefault
+            | Self::CompositeDetachedIsolatedHand => {
                 "const p = await tools.probe({}); text('composite:' + p.runs);"
             }
             Self::CompositeFallbackReply | Self::NativeCompositeFallbackReply => {
@@ -429,6 +439,7 @@ impl Scenario {
             | Self::CompositeFallbackReply
             | Self::CompositeDisconnectedFallback
             | Self::CompositeDisconnectedDefault
+            | Self::CompositeDetachedIsolatedHand
             | Self::NativeCompositeFallbackReply => HostMode {
                 hang_before_execute: false,
                 gate_before_hang: false,
@@ -446,7 +457,7 @@ impl Scenario {
             | Self::ErrorMessage
             | Self::ErrorRefused
             | Self::CompositeThirdExecutorUnsent
-            | Self::NativeUnsentWithLocalJournal => HostMode {
+            | Self::NativeCompositeJournaledMiss => HostMode {
                 hang_before_execute: true,
                 gate_before_hang: false,
                 hang_after_reply: false,
@@ -479,6 +490,7 @@ impl Scenario {
             | Self::CompositeFallbackReply
             | Self::CompositeDisconnectedFallback
             | Self::CompositeDisconnectedDefault
+            | Self::CompositeDetachedIsolatedHand
             | Self::NativeCompositeFallbackReply => (1, 1),
             Self::UnsentJournaledKv
             | Self::UnsentExplicitGateLog
@@ -486,7 +498,7 @@ impl Scenario {
             | Self::ErrorMessage
             | Self::ErrorRefused
             | Self::CompositeThirdExecutorUnsent
-            | Self::NativeUnsentWithLocalJournal => (0, 0),
+            | Self::NativeCompositeJournaledMiss => (0, 0),
         }
     }
 }
@@ -539,6 +551,29 @@ fn build_disconnected(
         }
         return executors;
     }
+    if scenario == Scenario::CompositeDetachedIsolatedHand {
+        let primary: Arc<str> = Arc::from(PRIMARY);
+        let fallback: Arc<str> = Arc::from(FALLBACK);
+        executors.insert(
+            Arc::clone(&primary),
+            sim_host(empty_journaled_cells(), shared, mode),
+        );
+        executors.insert(
+            Arc::clone(&fallback),
+            sim_host(empty_journaled_cells(), shared, mode),
+        );
+        executors.set_default(Some(primary));
+        executors.set_fallback(Some(fallback));
+        if phase == EpochPhase::First {
+            let isolated: Arc<str> = Arc::from(ISOLATED);
+            executors.insert(
+                Arc::clone(&isolated),
+                sim_host(journaled_cells(cell_store), shared, mode),
+            );
+            executors.select(SESSION, Some(ExecutorSelection::Executor(isolated)));
+        }
+        return executors;
+    }
     let default_hand: Arc<str> = Arc::from(DEFAULT_HAND);
     executors.set_default(Some(Arc::clone(&default_hand)));
     match phase {
@@ -569,7 +604,9 @@ fn build_composite(
 ) -> CodeModeExecutors {
     if matches!(
         scenario,
-        Scenario::CompositeDisconnectedFallback | Scenario::CompositeDisconnectedDefault
+        Scenario::CompositeDisconnectedFallback
+            | Scenario::CompositeDisconnectedDefault
+            | Scenario::CompositeDetachedIsolatedHand
     ) {
         return build_disconnected(scenario, shared, cell_store, phase, mode);
     }
@@ -596,7 +633,7 @@ fn build_composite(
             executors.set_default(Some(primary));
             executors.set_fallback(Some(fallback));
         }
-        Scenario::NativeUnsentWithLocalJournal => {
+        Scenario::NativeCompositeJournaledMiss => {
             let host = sim_host(journaled_cells(cell_store), shared, mode);
             executors.insert(Arc::clone(&primary), host);
             executors.set_default(Some(primary));
@@ -658,7 +695,7 @@ fn build_tools(
     };
     let builder = base_tools(shared, facts);
     let builder = match spec.scenario {
-        Scenario::NativeUnsentWithLocalJournal => {
+        Scenario::NativeCompositeJournaledMiss => {
             let composite = build_composite(spec.scenario, shared, &stores.cell, phase, mode);
             builder
                 .cell_journals(cell_journals(&stores.local))
@@ -678,7 +715,8 @@ fn build_tools(
         | Scenario::CompositeFallbackReply
         | Scenario::CompositeDisconnectedFallback
         | Scenario::CompositeDisconnectedDefault
-        | Scenario::CompositeThirdExecutorUnsent => {
+        | Scenario::CompositeThirdExecutorUnsent
+        | Scenario::CompositeDetachedIsolatedHand => {
             let composite = build_composite(spec.scenario, shared, &stores.cell, phase, mode);
             builder.code_mode_host(composite)
         }
@@ -883,6 +921,7 @@ fn verify_unsent(
 fn verify_moved(
     spec: &Spec,
     shared: &SharedState,
+    expected_recovers: usize,
     expected_execs: u64,
     expected_probes: u64,
 ) -> Result<(), String> {
@@ -898,15 +937,17 @@ fn verify_moved(
         ));
     }
     let recovers = shared.recovers.load(Ordering::Acquire);
+    let recovered_ids = shared.recovered_ids.get();
     let executes = shared.executes.load(Ordering::Acquire);
     let probes = shared.probe_runs.load(Ordering::Acquire);
-    if recovers != 1
-        || *shared.recovered_ids.get() != [call_id]
+    if recovers != expected_recovers as u64
+        || recovered_ids.len() != expected_recovers
+        || !recovered_ids.iter().all(|id| id == call_id)
         || executes != expected_execs
         || probes != expected_probes
     {
         return Err(format!(
-            "{scenario:?} fresh run on unknown: rec={recovers} exec={executes} probes={probes}"
+            "{scenario:?} fresh run on unknown: rec={recovers}/{expected_recovers} exec={executes} probes={probes}"
         ));
     }
     Ok(())
@@ -955,17 +996,19 @@ fn verify_outcome(
     observed: &SecondEvents,
 ) -> Result<(), String> {
     match spec.scenario {
-        Scenario::UnsentJournaledKv
-        | Scenario::UnsentExplicitGateLog
-        | Scenario::NativeUnsentWithLocalJournal => verify_unsent(spec, shared, observed, 1),
-        Scenario::CompositeThirdExecutorUnsent => verify_unsent(spec, shared, observed, 3),
-        Scenario::UnknownNone | Scenario::ErrorMessage | Scenario::ErrorRefused => {
-            verify_moved(spec, shared, 0, 0)
+        Scenario::UnsentJournaledKv | Scenario::UnsentExplicitGateLog => {
+            verify_unsent(spec, shared, observed, 1)
         }
-        Scenario::NativeUnknownWithoutLocalJournal => verify_moved(spec, shared, 0, 1),
+        Scenario::CompositeThirdExecutorUnsent => verify_moved(spec, shared, 3, 0, 0),
+        Scenario::CompositeDetachedIsolatedHand => verify_moved(spec, shared, 2, 1, 1),
+        Scenario::NativeCompositeJournaledMiss => verify_moved(spec, shared, 1, 0, 0),
+        Scenario::UnknownNone | Scenario::ErrorMessage | Scenario::ErrorRefused => {
+            verify_moved(spec, shared, 1, 0, 0)
+        }
+        Scenario::NativeUnknownWithoutLocalJournal => verify_moved(spec, shared, 1, 0, 1),
         Scenario::CompositeUnknownPrimary
         | Scenario::CompositeDisconnectedFallback
-        | Scenario::CompositeDisconnectedDefault => verify_moved(spec, shared, 1, 1),
+        | Scenario::CompositeDisconnectedDefault => verify_moved(spec, shared, 1, 1, 1),
         Scenario::RecordedNestedCall => verify_recorded(spec, shared, None),
         Scenario::RepliedBeforeCrash => verify_recorded(spec, shared, Some("replied:1")),
         Scenario::CompositeFallbackReply | Scenario::NativeCompositeFallbackReply => {
