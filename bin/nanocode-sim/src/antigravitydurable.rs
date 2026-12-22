@@ -150,10 +150,11 @@ pub enum AntigravityMutation {
     UnsentCellAnyOutcome,
     CompositeRecoverShortCircuitsUnsent,
     CompositeMissReturnsUnsent,
+    CompositeRefusalReturnsUnknown,
 }
 
 impl AntigravityMutation {
-    const ALL: [Self; 76] = [
+    const ALL: [Self; 77] = [
         Self::None,
         Self::MovedForgetsResults,
         Self::ReplayReruns,
@@ -230,6 +231,7 @@ impl AntigravityMutation {
         Self::UnsentCellAnyOutcome,
         Self::CompositeRecoverShortCircuitsUnsent,
         Self::CompositeMissReturnsUnsent,
+        Self::CompositeRefusalReturnsUnknown,
     ];
 
     pub fn parse(name: &str) -> Option<Self> {
@@ -318,6 +320,7 @@ impl AntigravityMutation {
                 "antigravity_composite_recover_short_circuits_unsent"
             }
             Self::CompositeMissReturnsUnsent => "antigravity_composite_miss_returns_unsent",
+            Self::CompositeRefusalReturnsUnknown => "antigravity_composite_refusal_returns_unknown",
         }
     }
 
@@ -379,6 +382,7 @@ impl AntigravityMutation {
             Self::UnsentCellAnyOutcome => Production::UnsentCellAnyOutcome,
             Self::CompositeRecoverShortCircuitsUnsent
             | Self::CompositeMissReturnsUnsent
+            | Self::CompositeRefusalReturnsUnknown
             | Self::RoutedSessionIdDropped
             | Self::NeonAliasUnresolved
             | Self::RetryHintKept
@@ -424,6 +428,9 @@ impl AntigravityMutation {
             }
             Self::CompositeMissReturnsUnsent => {
                 nanocode_code_mode::sim::Mutation::CompositeMissReturnsUnsent
+            }
+            Self::CompositeRefusalReturnsUnknown => {
+                nanocode_code_mode::sim::Mutation::CompositeRefusalReturnsUnknown
             }
             _ => nanocode_code_mode::sim::Mutation::None,
         }
@@ -530,7 +537,8 @@ impl AntigravityMutation {
             | Self::UnsentCellAnyOutcome
             | Self::LocalSettlementUnlogged
             | Self::CompositeRecoverShortCircuitsUnsent
-            | Self::CompositeMissReturnsUnsent => Types::None,
+            | Self::CompositeMissReturnsUnsent
+            | Self::CompositeRefusalReturnsUnknown => Types::None,
         }
     }
 

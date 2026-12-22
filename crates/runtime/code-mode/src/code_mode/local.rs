@@ -532,7 +532,7 @@ fn unrecorded(
     call_id: &str,
 ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
     match recovered {
-        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unsent(
+        None if runtime.never_recorded(session_id, call_id) => Err(CodeModeHostError::unrecorded(
             "the cell recorded no call before its host stopped, so none of its calls ran",
         )),
         recovered => Ok(recovered),
